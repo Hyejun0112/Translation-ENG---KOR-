@@ -593,6 +593,7 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                     continue
                 if abs(a.size - b.size) > 0.6 or a.bold != b.bold or a.color != b.color:
                     continue
+                a.segs[-1]["_grp_text"] = a.text  # 문단 전체 낱말 수로 '이어지는 문장' 판단
                 if not x_ok(a.segs, b.segs[0]) or not continues(a.segs[-1], b.segs[0], hedges):
                     continue
                 # 같은 높이에 다른 글이 나란히 있으면(표의 행) 문단이 아니다

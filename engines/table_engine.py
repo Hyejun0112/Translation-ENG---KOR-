@@ -60,7 +60,13 @@ def _starts_like_continuation(text: str) -> bool:
     if not m:
         return False
     w = m.group(1)
-    return w[0].islower() or (len(w) > 1 and w.isupper() and w.lower() in CONT_WORDS)
+    if w[0].islower() or (len(w) > 1 and w.isupper() and w.lower() in CONT_WORDS):
+        return True
+    # 화학식·첨자 기호(P₂O₅, SiO₂, NH₃, O₂, CO₂): 문장 중간에서도 대문자로 시작한다
+    # (Tag 'PS1' 처럼 숫자가 붙은 대문자 낱말과 헷갈리지 않게: 아래 첨자 숫자가 있거나 흔한 화학식만)
+    return bool(re.match(r"[\"'“‘(\[]*(?:(?:[A-Z][a-z]?[₀-₉]*)*[₀-₉](?:[A-Z][a-z]?[₀-₉]*)*"
+                         r"|CO2|SO2|SO3|NOx|NO2|NH3|H2O|H2S|O2|N2|HCl|CaO|MgO|SiO2|Fe2O3|Al2O3|Na2O|K2O|P2O5|PO4|pH)\b",
+                         text))
 
 
 TOC_LINE_RE = re.compile(r"(?:[.·…]\s*){4,}\d{0,4}\s*$")
@@ -68,6 +74,19 @@ TOC_LINE_RE = re.compile(r"(?:[.·…]\s*){4,}\d{0,4}\s*$")
 
 def same_row(a: dict, b: dict) -> bool:
     return abs(a["_oy"] - b["_oy"]) < 0.35 * max(a["_size"], b["_size"], 1.0)
+
+
+# 대문자 명령형 동사로 시작하는 줄 = 새 지시문 ('Increase phosphate dosing' / 'Investigate condensate …').
+# 문장 중간에 줄이 바뀌어 대문자 동사로 시작하는 일은 드물다 (중간의 대문자 낱말은 보통 고유명사·약어)
+IMPERATIVE_START_RE = re.compile(
+    r"^(?:Check|Verify|Ensure|Make|Open|Close|Start|Stop|Increase|Decrease|Reduce|Investigate|Adjust|Keep|Inspect|"
+    r"Clean|Replace|Repair|Remove|Install|Set|Use|Do|Never|Always|Monitor|Measure|Record|Report|Contact|Refer|"
+    r"Wait|Turn|Switch|Press|Select|Lower|Raise|Drain|Fill|Flush|Isolate|Confirm|Test|Restart|Reset|Tighten|"
+    r"Loosen|Lubricate|Calibrate|Follow|Avoid|Apply|Operate|Run|Shut|Vent|Purge|Disconnect|Connect|Release|"
+    r"Lock|Unlock|Warm|Cool|Heat|Limit|Maintain|Observe|Take|Put|Place|Move|Push|Pull|Rotate|Insert|Retighten|"
+    r"Determine|Compare|Correct|Analy[sz]e|Sample|Collect|Notify|Inform)\s")
+CONNECTOR_END_RE = re.compile(r"(?:\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|is|are|be|"
+                              r"that|which|then|if|when|not|nor|than)|[,;:(/&+\-–—])\s*$", re.I)
 
 
 def continues(a: dict, b: dict, hedges=None) -> bool:
@@ -86,6 +105,8 @@ def continues(a: dict, b: dict, hedges=None) -> bool:
     if TOC_LINE_RE.search(a["_text"]) or TOC_LINE_RE.search(b["_text"]):
         return False  # 목차 줄('Title . . . . 11')은 한 줄이 한 항목
     if abs(a["_size"] - b["_size"]) > 0.6:
+        return False
+    if IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"]):
         return False
     if (a.get("_ul", 0.0) >= 0.85) != (b.get("_ul", 0.0) >= 0.85):
         return False
@@ -114,8 +135,10 @@ def continues(a: dict, b: dict, hedges=None) -> bool:
 
 
 def strong_continuation(a: dict, b: dict) -> bool:
-    """글 내용으로 볼 때 이어지는 문장인가 (앞 줄이 문장 끝이 아니고, 다음 줄이 소문자로 시작)"""
-    if len(re.findall(r"[A-Za-z]{2,}", a["_text"])) < 2:
+    """글 내용으로 볼 때 이어지는 문장인가 (앞 줄이 문장 끝이 아니고, 다음 줄이 소문자로 시작)
+    낱말 수는 지금까지 모인 문단 전체(_grp_text)로 센다: 좁은 표 칸에서 'Normally no serious' / 'consequences' /
+    'but boiler water' 처럼 한 낱말짜리 줄이 끼어 있어도 문장이 이어지는 중이면 끊지 않는다."""
+    if len(re.findall(r"[A-Za-z]{2,}", a.get("_grp_text") or a["_text"])) < 2:
         return False  # 기호/한 낱말(⌀D, c₄, 3)은 문장이 아니다
     return not TERMINAL_RE.search(a["_text"]) and _starts_like_continuation(b["_text"])
 
@@ -155,6 +178,7 @@ def line_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]
             if same_row(last, s) and s["bbox"][0] >= last["bbox"][0] and not s.get("_marker"):
                 groups[-1].append(s)  # 같은 줄의 이어지는 조각
                 continue
+            last["_grp_text"] = " ".join(x["_text"] for x in groups[-1])
             if x_ok(groups[-1], s) and continues(last, s, hedges):
                 groups[-1].append(s)
                 continue
@@ -191,6 +215,7 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
             for g in prev:
                 if any(g is m for m in match):
                     continue
+                g[-1]["_grp_text"] = " ".join(x["_text"] for x in g)
                 if (_same_col(g[-1]["bbox"], s["bbox"]) or (len(row) == 1 and x_ok(g, s))) \
                         and continues(g[-1], s, hedges):
                     hit = g
@@ -199,16 +224,24 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
         # 표의 첫 열이 새 항목으로 시작하면(이어지는 문장이 아니면) 그 행은 통째로 새 행
         lead_new = (len(row) > 1 and row[0]["bbox"][0] <= first_x + 3.0
                     and not (match[0] is not None and strong_continuation(match[0][-1], row[0])))
+        # 다른 칸이 분명히 이어지는 문장이면(소문자 시작, 윗줄 문장 미완: 'Feed water dissolved' / 'solids high')
+        # 행 전체를 새 행으로 보지 않는다 → 아래에서 칸마다 판단
+        if lead_new and any(g is not None and strong_continuation(g[-1], s) for s, g in zip(row[1:], match[1:])):
+            lead_new = False
         if lead_new:
             new = [[s] for s in row]
             groups += new
             prev = new
             continue
-        if all(m is not None for m in match):
+        if all(m is not None for m in match) and all(
+                strong_continuation(g[-1], s) or _starts_like_continuation(s["_text"])
+                or CONNECTOR_END_RE.search(g[-1]["_text"]) for s, g in zip(row, match)):
             for s, g in zip(row, match):
                 g.append(s)
             prev = match
             continue
+        # (칸 너비가 좁아 줄마다 꽉 찬 목록은 빈자리로 구분이 안 된다: 대문자로 시작하는 칸은 윗줄이 연결어로
+        #  끝날 때만 이어 붙이고, 그 밖에는 새 항목 - 'Leak into condensate' / 'Make-up water quality')
         cur = []
         for s, g in zip(row, match):
             if g is not None and strong_continuation(g[-1], s):
@@ -239,6 +272,22 @@ def cell_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]
     return groups
 
 
+def _hcover(hedges, y: float, x0: float, x1: float) -> float:
+    """높이 y 의 가로선 조각들이 [x0, x1] 를 덮는 길이 (겹치는 조각은 한 번만)"""
+    segs = sorted((max(xa, x0), min(xb, x1)) for yy, xa, xb in hedges or [] if abs(yy - y) < 2.0 and xb > x0 and xa < x1)
+    total, cur_a, cur_b = 0.0, None, None
+    for a, b in segs:
+        if cur_b is None or a > cur_b + 1.5:  # 1.5pt 이하 틈은 같은 선으로
+            if cur_b is not None:
+                total += cur_b - cur_a
+            cur_a, cur_b = a, b
+        else:
+            cur_b = max(cur_b, b)
+    if cur_b is not None:
+        total += cur_b - cur_a
+    return total
+
+
 def merge_unruled_cells(cells: list[tuple], hedges: list) -> list[tuple]:
     """표 인식이 만든 행 경계 중 실제로 그려진 가로선이 없는 것은 없앤다 (위아래 칸을 하나로).
     선 없이 여백으로만 행을 나눈 표에서 한 문장이 두 칸으로 갈라지는 것을 막는다."""
@@ -250,8 +299,8 @@ def merge_unruled_cells(cells: list[tuple], hedges: list) -> list[tuple]:
             p = merged[-1]
             pr, r = p[0], c[0]
             if (p[1] == c[1] and abs(pr.x0 - r.x0) < 1.5 and abs(pr.x1 - r.x1) < 1.5 and abs(pr.y1 - r.y0) < 1.5):
-                ruled = any(abs(y - r.y0) < 2.0 and min(xb, r.x1) - max(xa, r.x0) > 0.5 * r.width
-                            for y, xa, xb in hedges or [])
+                # 가로선이 열마다 조각으로 그려진 표(196–286, 287–394, 395–573)도 있으므로 조각들의 합으로 본다
+                ruled = _hcover(hedges, r.y0, r.x0, r.x1) > 0.5 * r.width
                 if not ruled:
                     p[0] = pr | r
                     p[4] += 1  # 합쳐진 칸 수 (2 이상 = 가로선 없이 여러 행이 들어 있는 칸)
