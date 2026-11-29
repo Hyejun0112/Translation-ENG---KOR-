@@ -231,9 +231,7 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
             groups += new
             prev = new
             continue
-        if all(m is not None for m in match) and all(
-                strong_continuation(g[-1], s) or _starts_like_continuation(s["_text"])
-                or CONNECTOR_END_RE.search(g[-1]["_text"]) for s, g in zip(row, match)):
+        if all(m is not None for m in match) and all(_col_continues(g[-1], s) for s, g in zip(row, match)):
             for s, g in zip(row, match):
                 g.append(s)
             prev = match
@@ -242,7 +240,7 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
         #  끝날 때만 이어 붙이고, 그 밖에는 새 항목 - 'Leak into condensate' / 'Make-up water quality')
         cur = []
         for s, g in zip(row, match):
-            if g is not None and strong_continuation(g[-1], s):
+            if g is not None and _col_continues(g[-1], s):
                 g.append(s)
                 cur.append(g)
             else:
@@ -250,6 +248,31 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
                 cur.append(groups[-1])
         prev = cur
     return groups
+
+
+_MINOR = {"a", "an", "the", "of", "to", "and", "or", "for", "in", "on", "at", "by", "with", "from", "via", "per", "&"}
+
+
+def _title_case(t: str) -> bool:
+    """제목식 대문자 줄('Poppet Valve to Air Relief', 'Mounting', 'Valve Pipework')"""
+    ws = re.findall(r"[A-Za-z][A-Za-z'\-]*", t)
+    big = [w for w in ws if w.lower() not in _MINOR]
+    return bool(big) and all(w[0].isupper() for w in big) and not all(w.isupper() and len(w) > 1 for w in big)
+
+
+def _col_continues(a: dict, b: dict) -> bool:
+    """표 열에서 b 가 a(같은 열 윗줄)의 줄바꿈인가 - 글 내용으로 판단 (빈자리 판단은 continues 가 이미 함)
+    - 이어지는 문장(윗줄 미완 + 소문자/화학식 시작), 윗줄이 연결어(and, of, to, ',')로 끝남
+    - 넓은 열(150pt 이상)을 꽉 채운 미완 문장 줄 다음 ('… Pumping and Mixing' / 'Module Unit Skid …')
+    - 위아래 모두 제목식 대문자 ('Poppet Valve to Air Relief' / 'Valve Pipework', 'Mounting' / 'Bracket')
+    좁은 열에서 칸을 꽉 채운 목록 항목('Leak into condensate' / 'Make-up water quality')은 새 항목으로 본다."""
+    if strong_continuation(a, b) or _starts_like_continuation(b["_text"]) or CONNECTOR_END_RE.search(a["_text"]):
+        return True
+    left, limit = a.get("_left", a["bbox"][0]), a.get("_limit", a["bbox"][2])
+    colw = max(limit - left, 1.0)
+    if colw >= 150 and (a["bbox"][2] - a["bbox"][0]) >= 0.85 * colw and not TERMINAL_RE.search(a["_text"]):
+        return True
+    return _title_case(a["_text"]) and _title_case(b["_text"]) and not TERMINAL_RE.search(a["_text"])
 
 
 def cell_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]:

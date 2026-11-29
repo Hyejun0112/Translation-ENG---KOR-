@@ -38,7 +38,7 @@ from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_tran
 from engines.scope_engine import A4_AREA, load_scope_keywords, page_scope, smooth_scopes
 from engines.table_engine import (
     cell_merge, column_merge, continues, find_table_cells, is_tabular, line_merge, mark_keep_columns,
-    merge_unruled_cells, x_ok,
+    merge_unruled_cells, strong_continuation, x_ok,
 )
 from engines.translation_engine import Cache
 
@@ -597,9 +597,15 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                 if not x_ok(a.segs, b.segs[0]) or not continues(a.segs[-1], b.segs[0], hedges):
                     continue
                 # 같은 높이에 다른 글이 나란히 있으면(표의 행) 문단이 아니다
-                if any(o is not a and o is not b and o.rect.y1 > b.rect.y0 + 1 and o.rect.y0 < b.rect.y1 - 1
-                       and (o.rect.x1 < b.rect.x0 or o.rect.x0 > b.rect.x1) and re.search(r"\w{2,}", o.text)
-                       for o in units):
+                # 2단 편집 쪽: 윗줄이 단 너비를 꽉 채운 미완 문장이고 아랫줄이 소문자로 이어지면
+                # ('… in accordance with' / 'this documentation …') 옆 단에 글이 있어도 같은 문단이다
+                la = a.segs[-1]
+                colw = max(la.get("_limit", la["bbox"][2]) - la.get("_left", la["bbox"][0]), 1.0)
+                wrapped = (strong_continuation(la, b.segs[0]) and la["bbox"][2] - la["bbox"][0] >= 0.85 * colw
+                           and abs(a.rect.x0 - b.rect.x0) < 2.0 and a.text.strip() != b.text.strip())
+                if not wrapped and any(o is not a and o is not b and o.rect.y1 > b.rect.y0 + 1 and o.rect.y0 < b.rect.y1 - 1
+                                       and (o.rect.x1 < b.rect.x0 or o.rect.x0 > b.rect.x1) and re.search(r"\w{2,}", o.text)
+                                       for o in units):
                     continue
                 target = a
                 break
