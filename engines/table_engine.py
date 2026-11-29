@@ -118,7 +118,8 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     soft = strong_continuation(a, b)
     # 표 칸(옆 열이 있는 줄)이나 덜 찬 줄 다음의 대문자 명령형 줄은 새 지시문. 꽉 찬 본문 줄 다음은 같은 문단의 다음 문장
     if (imperative and IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"])
-            and _lower_word(b["_text"], True)  # 'to select' / 'Open or Close.' 는 문장이 아니라 낱말 나열
+            and _lower_word(re.split(r"[.,;:!?]", b["_text"])[0], True)  # '… to select' / 'Open or Close.' 은 낱말 나열
+            and not re.search(r"\b[A-Z][a-z]+\s*$", a["_text"])  # '… select Closing Torque' / 'Switch Bypass …' 이름이 이어짐
             and (a.get("_rowmate") or b.get("_rowmate") or width < 0.85 * max(limit - left, 1.0))):
         return False
     if pitch > a.get("_pitch", 1.35 * size) + max(1.2, 0.15 * size):
@@ -318,7 +319,8 @@ def _col_continues(a: dict, b: dict) -> bool:
         return True
     left, limit = a.get("_left", a["bbox"][0]), a.get("_limit", a["bbox"][2])
     colw = max(limit - left, 1.0)
-    if colw >= 150 and (a["bbox"][2] - a["bbox"][0]) >= 0.85 * colw and not TERMINAL_RE.search(a["_text"]):
+    if (colw >= 150 and (a["bbox"][2] - a["bbox"][0]) >= 0.85 * colw and not TERMINAL_RE.search(a["_text"])
+            and not a["_text"].rstrip().endswith(")")):  # '… (not furnished with valve)' / 'ENVIRO‐SEAL …' 은 새 부품
         return True
     return _title_case(a["_text"]) and _title_case(b["_text"]) and not TERMINAL_RE.search(a["_text"])
 
