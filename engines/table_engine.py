@@ -106,8 +106,6 @@ def continues(a: dict, b: dict, hedges=None) -> bool:
         return False  # 목차 줄('Title . . . . 11')은 한 줄이 한 항목
     if abs(a["_size"] - b["_size"]) > 0.6:
         return False
-    if IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"]):
-        return False
     if (a.get("_ul", 0.0) >= 0.85) != (b.get("_ul", 0.0) >= 0.85):
         return False
     pitch = b["_oy"] - a["_oy"]
@@ -118,6 +116,10 @@ def continues(a: dict, b: dict, hedges=None) -> bool:
     avail = (limit - left) - width
     filled = width >= 0.6 * max(limit - left, 1.0)
     soft = strong_continuation(a, b)
+    # 표 칸(옆 열이 있는 줄)이나 덜 찬 줄 다음의 대문자 명령형 줄은 새 지시문. 꽉 찬 본문 줄 다음은 같은 문단의 다음 문장
+    if (IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"])
+            and (a.get("_rowmate") or b.get("_rowmate") or width < 0.85 * max(limit - left, 1.0))):
+        return False
     if pitch > a.get("_pitch", 1.35 * size) + max(1.2, 0.15 * size):
         # 줄 간격이 넓은 문단(1.5줄 간격)만 예외. 옆에 다른 열이 있는 줄(표의 행)은 예외 없음
         if not (soft and filled and pitch <= 2.0 * size and not a.get("_rowmate") and not b.get("_rowmate")):
@@ -224,10 +226,6 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
         # 표의 첫 열이 새 항목으로 시작하면(이어지는 문장이 아니면) 그 행은 통째로 새 행
         lead_new = (len(row) > 1 and row[0]["bbox"][0] <= first_x + 3.0
                     and not (match[0] is not None and strong_continuation(match[0][-1], row[0])))
-        # 다른 칸이 분명히 이어지는 문장이면(소문자 시작, 윗줄 문장 미완: 'Feed water dissolved' / 'solids high')
-        # 행 전체를 새 행으로 보지 않는다 → 아래에서 칸마다 판단
-        if lead_new and any(g is not None and strong_continuation(g[-1], s) for s, g in zip(row[1:], match[1:])):
-            lead_new = False
         if lead_new:
             new = [[s] for s in row]
             groups += new
