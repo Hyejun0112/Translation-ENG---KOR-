@@ -366,6 +366,8 @@ def _jong_of(prev: str):
     i = len(prev) - 1
     while i >= 0 and prev[i] in _SKIP_BACK:  # 닫는 괄호/따옴표/문장부호는 건너뜀
         i -= 1
+    while i > 0 and prev[i] == "/" and prev[i - 1].isalnum():  # 주소 끝 '/': '…/service/' 는 'service' 로 읽는다
+        i -= 1
     if i < 0:
         return None
     head = prev[:i + 1]

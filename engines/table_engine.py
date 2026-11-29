@@ -86,10 +86,10 @@ IMPERATIVE_START_RE = re.compile(
     r"Lock|Unlock|Warm|Cool|Heat|Limit|Maintain|Observe|Take|Put|Place|Move|Push|Pull|Rotate|Insert|Retighten|"
     r"Determine|Compare|Correct|Analy[sz]e|Sample|Collect|Notify|Inform)\s")
 CONNECTOR_END_RE = re.compile(r"(?:\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|is|are|be|"
-                              r"that|which|then|if|when|not|nor|than)|[,;:(/&+\-–—])\s*$", re.I)
+                              r"that|which|then|if|when|not|nor|than|see)|[,;:(/&+=\-–—])\s*$", re.I)
 
 
-def continues(a: dict, b: dict, hedges=None) -> bool:
+def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     """b(아래 줄)가 a(윗줄)에서 이어지는 같은 문단/같은 칸의 글인가.
     아래 중 하나라도 해당하면 '새 항목'으로 본다 (잘못 합쳐지면 번역이 섞이고 자리가 틀어진다):
       - b가 글머리표/번호로 시작
@@ -117,7 +117,8 @@ def continues(a: dict, b: dict, hedges=None) -> bool:
     filled = width >= 0.6 * max(limit - left, 1.0)
     soft = strong_continuation(a, b)
     # 표 칸(옆 열이 있는 줄)이나 덜 찬 줄 다음의 대문자 명령형 줄은 새 지시문. 꽉 찬 본문 줄 다음은 같은 문단의 다음 문장
-    if (IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"])
+    if (imperative and IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"])
+            and _lower_word(b["_text"], True)  # 'to select' / 'Open or Close.' 는 문장이 아니라 낱말 나열
             and (a.get("_rowmate") or b.get("_rowmate") or width < 0.85 * max(limit - left, 1.0))):
         return False
     if pitch > a.get("_pitch", 1.35 * size) + max(1.2, 0.15 * size):
@@ -231,7 +232,9 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
             groups += new
             prev = new
             continue
-        if all(m is not None for m in match) and all(_col_continues(g[-1], s) for s, g in zip(row, match)):
+        # 모든 칸이 윗행에서 이어지면 윗행의 줄바꿈 (그림 설명 'BUSHING' / '(KEY 207)', 제목 'Fisher™' / 'CL125 through
+        # CL600'). 단, 어느 칸이든 글 내용으로 새 항목이 분명하면('Leak into condensate' / 'Make-up water quality') 나눈다
+        if all(m is not None for m in match) and not any(_col_new_item(g[-1], s, len(g)) for s, g in zip(row, match)):
             for s, g in zip(row, match):
                 g.append(s)
             prev = match
@@ -240,7 +243,7 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
         #  끝날 때만 이어 붙이고, 그 밖에는 새 항목 - 'Leak into condensate' / 'Make-up water quality')
         cur = []
         for s, g in zip(row, match):
-            if g is not None and _col_continues(g[-1], s):
+            if g is not None and _col_continues(g[-1], s) and not _col_new_item(g[-1], s, len(g)):
                 g.append(s)
                 cur.append(g)
             else:
@@ -250,7 +253,9 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
     return groups
 
 
-_MINOR = {"a", "an", "the", "of", "to", "and", "or", "for", "in", "on", "at", "by", "with", "from", "via", "per", "&"}
+_MINOR = {"a", "an", "the", "of", "to", "and", "or", "for", "in", "on", "at", "by", "with", "from", "via", "per", "&",
+          "through", "thru", "into", "onto", "over", "under", "up", "down", "between", "within", "without", "after",
+          "before", "about", "as", "vs", "upon", "during", "including", "only", "type", "size", "sizes"}
 
 
 def _title_case(t: str) -> bool:
@@ -258,6 +263,49 @@ def _title_case(t: str) -> bool:
     ws = re.findall(r"[A-Za-z][A-Za-z'\-]*", t)
     big = [w for w in ws if w.lower() not in _MINOR]
     return bool(big) and all(w[0].isupper() for w in big) and not all(w.isupper() and len(w) > 1 for w in big)
+
+
+_START_WORD_RE = re.compile(r"^[\"'“‘•\-–]*\s*([A-Za-z][A-Za-z'\-]*)")
+
+
+def _lower_word(t: str, skip_first: bool) -> bool:
+    """제목에 쓰지 않는 소문자 낱말(3글자 이상, 'water', 'furnished', 'address')이 있는가"""
+    ws = re.findall(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z'\-]*", t)
+    if skip_first:
+        ws = ws[1:]
+    return any(len(w) >= 3 and w.islower() and w not in _MINOR for w in ws)
+
+
+_DET_START_RE = re.compile(r"^[\"'“‘•\-–]*\s*(?:The|A|An|This|These|Those|It|Its|If|When|Where|While|Each|Do|Please|"
+                           r"There|They|You|Your|We|Our)\s+[a-z]")
+
+
+def _col_new_item(a: dict, b: dict, nlines: int = 1) -> bool:
+    """표 열에서 b 가 글 내용으로 볼 때 분명히 새 항목인가 (nlines: a 가 속한 묶음의 줄 수)
+    - 윗줄이 문장으로 끝났고(. ! ? ;) 아랫줄이 대문자로 시작 ('Adjust the packing gland.' / 'Inspect the rack …')
+    - 아랫줄이 대문자 관사·대명사로 시작 ('… connected device' / 'The xBPI address …'): 문장 중간이면 소문자다
+    - 한 줄짜리 항목 다음의 문장식 줄 ('Leak into condensate' / 'Make-up water quality',
+      'Lubricant, Lithium Grease (not furnished …)' / 'Sealant, Thread‐Locking (not furnished …)')
+    아닌 것: 제목식('Up Travel' / 'Stop for Sizes …'), 대문자 그림 설명('BUSHING' / '(KEY 207)'), 괄호·숫자·약어로
+    시작하는 줄('MULTIS MS2, use …'), 이름이 이어지는 줄('… to the Main' / 'Menu screen.'),
+    여러 줄로 이어지던 본문 문단 ('… for that particular' / 'Hazardous Area certification.')"""
+    if strong_continuation(a, b) or _starts_like_continuation(b["_text"]) or CONNECTOR_END_RE.search(a["_text"]):
+        return False
+    m = _START_WORD_RE.match(b["_text"])
+    if not m or not m.group(1)[0].isupper() or (len(m.group(1)) > 1 and m.group(1).isupper()):
+        return False
+    if re.search(r"[.!?;]['\")\]]?\s*$", a["_text"]):
+        return True
+    if re.match(r"[A-Z][A-Za-z\-/ ]{0,24}?\s?:\s", b["_text"]):
+        return True  # 'Body : Carbon Steel …' / 'Trim : Stainless Steel' - 이름표:값 항목
+    if _DET_START_RE.match(b["_text"]):
+        return True
+    if nlines > 1:
+        return False
+    last = re.findall(r"[A-Za-z][A-Za-z'\-]*", a["_text"])
+    if last and re.fullmatch(r"[A-Z][a-z]+", last[-1]):
+        return False  # 'The screen will change to the Main' / 'Menu screen.'
+    return _lower_word(b["_text"], True) and _lower_word(a["_text"], False)
 
 
 def _col_continues(a: dict, b: dict) -> bool:

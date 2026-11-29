@@ -102,7 +102,7 @@ def main(argv: list[str]) -> int:
                     t = "".join(sp["text"] for sp in ln["spans"]).strip()
                     if any(fitz.Rect(ln["bbox"]).intersects(r) for r in ann):
                         continue
-                    if re.search(r"[가-힣]", t) or re.search(r"https?://|www\.|@", t):
+                    if re.search(r"[가-힣]", t) or re.search(r"https?://|www\.|@|(?i:\b[\w-]+\.(?:com|net|org|co\.kr|kr|de|jp|cn|io|eu)(?:/|\b))", t):
                         continue
                     if re.search(r"\s[x×*/+=−-]\s", t) and len(re.findall(r"\b[a-z]{3,}\b", t)) <= 4 \
                             and not re.search(r"\b(?:the|and|of|to|is|are|with|for)\b", t):

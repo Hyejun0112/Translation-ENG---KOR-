@@ -1193,7 +1193,8 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
         if len(lines) < 3:
             return False
         wpl = sum(len(re.findall(r"[A-Za-z]{2,}", x["_text"])) for x in lines) / len(lines)
-        cont = sum(1 for a, b in zip(lines, lines[1:]) if continues(a, b, None))
+        # (명령형 줄 규칙은 빼고 본다: 'Connection of …' / 'Connect pipes …' 처럼 새 지시문이 시작돼도 본문 단은 본문 단)
+        cont = sum(1 for a, b in zip(lines, lines[1:]) if continues(a, b, None, imperative=False))
         return wpl >= 4.0 and cont >= 0.5 * (len(lines) - 1)
     is_prose = [prose(r) for r in rests]
     for i in range(len(rests)):
@@ -2814,6 +2815,17 @@ def fix_ocr_tokens(units: list[Unit], extra_text: str = "") -> int:
 FILE_NAME_LINE_RE = re.compile(r"[A-Za-z0-9]_[A-Za-z0-9][^_\n]* [^_\n]*_[A-Za-z0-9]")
 
 
+def _looks_file_name(text: str) -> bool:
+    """줄 대부분이 밑줄로 이은 이름인가. 'Wait until Read_Value_Selected in byte 4 of the read window'
+    처럼 문장 속에 밑줄 변수 이름이 든 경우는 아니다(밑줄 수가 낱말 수의 절반 이상이어야 이름으로 본다)."""
+    t = text.strip()
+    if t.endswith("."):
+        return False
+    words = t.split()
+    unders = t.count("_")
+    return unders >= 2 and unders * 2 >= len(words) - 1
+
+
 def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
     m = LEADER_RE.match(u.text)
     if m and u.kind == "text":
@@ -2825,7 +2837,8 @@ def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
         return
     ptxt, tokens = protector.protect(u.text, tokenize_numbers=len(u.text) <= 80)
     u.ptxt, u.tokens = ptxt, tokens
-    if not u.scope_keep and FILE_NAME_LINE_RE.search(u.text) and not re.search(r"[.!?:]\s+[A-Za-z]", u.text):
+    if (not u.scope_keep and FILE_NAME_LINE_RE.search(u.text) and not re.search(r"[.!?:]\s+[A-Za-z]", u.text)
+            and _looks_file_name(u.text)):
         # 밑줄로 이어 쓴 파일/문서 이름('Table of contents_Check valve_CSD_Chemvalve_14628'):
         # 일부만 번역하면 '목차 contents_Check valve…' 처럼 깨지고 원래 이름으로 찾을 수도 없다 → 줄 전체 원문 유지
         u.scope_keep = "파일/문서 이름(밑줄 연결) → 원문 유지"
