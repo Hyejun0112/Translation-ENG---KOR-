@@ -72,7 +72,8 @@ DEFAULT_KEEP_PATTERNS = [
     r"|kcal/(?:kg|Nm[³3]|h)|kPa|MPa|kVA|kW|rpm|psi[ga]?|bar[ga]|kN|MN|kNm|Nm|lbf(?:\.ft|·ft)?|lb\.?ft|ft\.?lbf?"
     r"|gpm|GPM|gph|GPH|[sSaA]?[cC][fF][mM]|gal/(?:rev|min|h)|liters?/(?:rev|min|h)|l/rev|cc/rev)(?![\w/])",
     # 괄호/대괄호 안에 홀로 쓴 단위 (표 머리글 '[mm]', '[in]', '[dm³/min]', '(°C)', '[%]'): 그대로 둔다
-    r"[\[(](?:[kMmcµμdn]?(?:m|g|l|L|s|N|W|V|A|Pa|J|Hz|bar)|in|ft|lb|lbf|psi[ga]?|°\s?[CF]|[℃℉%]|min|h|rpm|AWG)"
+    # (낱말에 바로 붙은 '(s)' 는 복수형 표시: 'conveyor(s)', 'valve(s)' → 단위가 아니다)
+    r"(?<![A-Za-z])[\[(](?:[kMmcµμdn]?(?:m|g|l|L|s|N|W|V|A|Pa|J|Hz|bar)|in|ft|lb|lbf|psi[ga]?|°\s?[CF]|[℃℉%]|min|h|rpm|AWG)"
     r"(?:[²³23])?(?:/(?:min|s|h|hr|m[²³23]?|kg))?[\])]",
     # 점 세 개/말줄임표 범위 (4...20mA, 0…10 V)
     r"(?<![\w.])\d+(?:[.,]\d+)?\s?(?:\.{2,3}|…)\s?\d+(?:[.,]\d+)?(?:\s?[A-Za-z%°µ][A-Za-z0-9/%°µ]*)?",
@@ -168,12 +169,23 @@ class Glossary:
     def _esc(term: str) -> str:
         return re.escape(term).replace(r"\ ", r"\s+")
 
+    @staticmethod
+    def _is_label(en: str) -> bool:
+        """전부 대문자로 등록한 용어(NOTE, NOTICE, WARNING, PA): 라벨/약어이므로 대문자로 쓴 곳에만 적용.
+        (안 그러면 'Note that …', 'without notice' 같은 문장 속 낱말에도 '참고', '유의사항' 을 강요하게 된다)"""
+        return bool(re.search(r"[A-Z]", en)) and en == en.upper() and len(re.sub(r"[^A-Z]", "", en)) >= 2
+
     def _compile_trans(self):
         if not self.trans:
             return None
-        terms = sorted(self.trans, key=len, reverse=True)
+        labels = sorted((v[0] for v in self.trans.values() if self._is_label(v[0])), key=len, reverse=True)
+        words = sorted((k for k, v in self.trans.items() if not self._is_label(v[0])), key=len, reverse=True)
+        self.label_rx = re.compile(
+            r"(?<![A-Za-z0-9])(?:" + "|".join(self._esc(t) for t in labels) + r")S?(?![A-Za-z0-9])") if labels else None
+        if not words:
+            return None
         return re.compile(
-            r"(?<![A-Za-z0-9])(?:" + "|".join(self._esc(t) for t in terms) + r")(?:s|es)?(?![A-Za-z0-9])",
+            r"(?<![A-Za-z0-9])(?:" + "|".join(self._esc(t) for t in words) + r")(?:s|es)?(?![A-Za-z0-9])",
             re.I,
         )
 
@@ -220,6 +232,14 @@ class Glossary:
             entries.append((en, ko, note))
         return cls(entries)
 
+    def entries(self) -> list[tuple[str, str, str]]:
+        return list(self.trans.values()) + [(k, "KEEP", "영어 유지") for k in self.keep]
+
+    def with_terms(self, extra: list[tuple[str, str, str]]) -> "Glossary":
+        """이 용어집 + 문서 용어(자동). 같은 영어 용어가 이미 있으면 기존(사용자 용어집)이 이긴다."""
+        have = set(self.trans) | {k.lower() for k in self.keep}
+        return Glossary(self.entries() + [e for e in extra if e[0].lower() not in have])
+
     def _lookup(self, matched: str):
         key = re.sub(r"\s+", " ", matched.lower())
         if key in self.trans:
@@ -230,10 +250,11 @@ class Glossary:
         return None
 
     def find(self, text: str) -> list[tuple[str, str, str]]:
-        if not self.rx:
+        rxs = [r for r in (self.rx, getattr(self, "label_rx", None)) if r]
+        if not rxs:
             return []
         seen, out = set(), []
-        for m in self.rx.finditer(text):
+        for m in (m for r in rxs for m in r.finditer(text)):
             e = self._lookup(m.group(0))
             if e and e[0] not in seen:
                 seen.add(e[0])
@@ -407,6 +428,23 @@ def tokens_ok(src_ptxt: str, ko: str) -> bool:
     return Counter(TOKEN_RE.findall(src_ptxt)) == Counter(TOKEN_RE.findall(ko))
 
 
+_NUM_CHECK_RE = re.compile(r"(?<![\d.,])\d+(?:[.,]\d+)*(?![\d])")
+_ORDINAL_RE = re.compile(r"\d+(?:st|nd|rd|th)\b")
+
+
+def numbers_ok(src_ptxt: str, ko: str) -> bool:
+    """보호 토큰 밖의 숫자(참조 번호 '(125)', 쪽 '162', 문장 속 수치 '60')가 번역문에 모두 남았는가.
+    한 자리 숫자와 서수('1st' → '첫 번째')는 한국어로 풀어 쓸 수 있으므로 보지 않는다.
+    천 단위 쉼표('1,000' ↔ '1000')는 같은 숫자로 본다."""
+    rem = _ORDINAL_RE.sub(" ", TOKEN_RE.sub(" ", src_ptxt))
+    need = Counter(n.replace(",", "") for n in _NUM_CHECK_RE.findall(rem)
+                   if len(re.sub(r"\D", "", n)) >= 2)
+    if not need:
+        return True
+    have = Counter(n.replace(",", "") for n in _NUM_CHECK_RE.findall(TOKEN_RE.sub(" ", ko)))
+    return all(have[n] >= c for n, c in need.items())
+
+
 def needs_translation(ptxt: str) -> bool:
     rem = TOKEN_RE.sub(" ", ptxt)
     if re.search(r"[가-힣]", rem) and not re.search(r"[A-Za-z]{3,}", rem):
@@ -437,9 +475,30 @@ def missing_protected(protector: "Protector", text: str, ko: str) -> list[str]:
     ko_ns = _nospace(ko)
     miss = []
     for t, n in need.items():
-        if ko_ns.count(t) < n:
-            miss.append(t)
+        if ko_ns.count(t) >= n or any(ko_ns.count(a) >= n for a in _ko_equivalents(t)):
+            continue
+        miss.append(t)
     return miss
+
+
+_KO_TIME = {"s": "초", "sec": "초", "secs": "초", "second": "초", "seconds": "초", "min": "분", "mins": "분",
+            "minute": "분", "minutes": "분", "h": "시간", "hr": "시간", "hrs": "시간", "hour": "시간", "hours": "시간",
+            "d": "일", "day": "일", "days": "일"}
+
+
+def _ko_equivalents(t: str) -> list[str]:
+    """한국어 번역에서 같은 뜻으로 바뀌어 쓰이는 정상 표기 (Tag 변경 오검출 방지)
+    '720s' → '720초', '4-10' → '4~10', '10min' → '10분', '1,000' → '1000'"""
+    out = []
+    m = re.fullmatch(r"(\d+(?:[.,]\d+)?(?:[-–~]\d+(?:[.,]\d+)?)?)([A-Za-z]+)", t)
+    if m and m.group(2).lower() in _KO_TIME:
+        num = m.group(1)
+        out += [num + _KO_TIME[m.group(2).lower()], re.sub("[-–]", "~", num) + _KO_TIME[m.group(2).lower()]]
+    if re.fullmatch(r"\d+(?:[.,]\d+)?[-–]\d+(?:[.,]\d+)?\S*", t):
+        out += [re.sub("(?<=\\d)[-–](?=\\d)", "~", t), re.sub("(?<=\\d)[-–](?=\\d)", "–", t)]
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", t):
+        out.append(t.replace(",", ""))
+    return out
 
 
 STOP = set("the a an of and or to in on for with by from at as is are be this that these those it its "

@@ -125,6 +125,7 @@ class Config:
     model: str = DEFAULT_MODEL
     tone: str = TONE
     workers: int = API_WORKERS
+    doc_terms: bool = True   # 문서 용어 통일 (자주 나오는 용어를 먼저 번역해 문서 전체에 같은 번역 적용)
     max_chunk_chars: int = MAX_CHUNK_CHARS
     max_chunk_items: int = MAX_CHUNK_ITEMS
     min_scale: float = MIN_FONT_SCALE

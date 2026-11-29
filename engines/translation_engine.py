@@ -11,6 +11,7 @@ translation_engine.py - Claude API 번역 / 번역 메모리
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 import json
 import os
 import re
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Optional
 
 from config import Config
-from engines.glossary_engine import Glossary, clean_text, tokens_ok
+from engines.glossary_engine import STOP, TOKEN_RE, Glossary, clean_text, numbers_ok, tokens_ok
 
 TONES = {
     "formal": "문체: 공손한 설명체. 설명문은 '~합니다', 지시문은 '~하십시오'를 사용합니다.",
@@ -397,17 +398,23 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
         retry = []
         for i, t in items:
             ko = got.get(i)
-            if ko and tokens_ok(t, ko):
+            if ko and tokens_ok(t, ko) and numbers_ok(t, ko):
                 out[t] = ko
             else:
-                retry.append((i, t))
-        for i, t in retry:  # 빠졌거나 보호 토큰이 틀린 문구: 하나씩 최대 2회 재시도
-            ko = None
-            for _ in range(2):  # 쪽마다 반복되는 머리글 같은 문구는 한 번 실패하면 수십 곳이 영어로 남는다
+                retry.append((i, t, ko if (ko and tokens_ok(t, ko)) else None))
+        for i, t, fallback in retry:
+            # 빠졌거나 보호 토큰이 틀린 문구, 숫자가 빠진 문구('60…90 °C/h' → '90 °C/h'): 하나씩 최대 2회 재시도
+            # (쪽마다 반복되는 머리글 같은 문구는 한 번 실패하면 수십 곳이 영어로 남는다)
+            best = fallback
+            for _ in range(2):
                 ko = ask([("0", t)]).get("0")
                 if ko and tokens_ok(t, ko):
-                    break
-            out[t] = ko if (ko and tokens_ok(t, ko)) else None
+                    if numbers_ok(t, ko):
+                        best = ko
+                        break
+                    best = best or ko
+            # 숫자 확인만 끝내 통과 못 한 번역은 쓰되(서수 등 정상적인 풀어쓰기일 수 있음) main 에서 TAG_CHANGED 로 표시
+            out[t] = best
         for t, ko in out.items():
             if ko:
                 cache.put(cache_key(cfg, gloss, t), ko)
@@ -438,6 +445,99 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
     print(" " * 100, end="\r")
     print(f"  번역 완료: {len(missing)}문구, {_fmt_sec(time.time() - t0)}")
     return results
+
+
+# ----------------------------------------------------------------------------
+# 문서 용어 통일: 같은 문서 안에서 'bottom ash' 가 '바닥재'/'바텀 애시' 로, 'PC ash' 가 '회'/'회분'/'애시' 로
+# 묶음마다 달리 번역되는 것을 막는다. 번역 전에 자주 나오는 전문 용어(2~4 낱말)를 한 번 먼저 번역해
+# 문서 용어집으로 만들고, 모든 묶음에 같은 용어집을 적용한다. (용어 번역은 캐시에 남아 다른 문서에도 같게 쓰임)
+# ----------------------------------------------------------------------------
+_TERM_EDGE_STOP = STOP | set(
+    "check make ensure use used using see refer open close start stop set keep take note also only very more most "
+    "such other same both new old high low normal total first second third last next one two three four five "
+    "should would could does do done has have had been being was were page figure fig table chapter section "
+    "item items part type example e.g i.e etc approx about above below via per like well".split())
+_TERM_WORD_RE = re.compile(r"[A-Za-z][A-Za-z\-]*[A-Za-z]|[A-Za-z]")
+
+
+def extract_doc_terms(texts: list[str], gloss: Glossary, top: int = 120, min_count: int = 3) -> list[tuple[str, int]]:
+    """번역할 문구들에서 자주 나오는 전문 용어 후보(2~4 낱말 명사구) [(용어, 출현 수)].
+    - 문장부호·숫자·보호 토큰에서 끊고, 앞뒤가 관사/전치사/동사(check, open …)인 것은 뺀다.
+    - 더 긴 용어와 거의 같이만 나오는 짧은 조각('ash screw')은 긴 용어('bottom ash screw')에 맡긴다.
+    - 사용자 용어집에 이미 있는 용어는 뺀다 (용어집이 이긴다)."""
+    count: Counter = Counter()
+    shown: dict[str, str] = {}
+    for t in texts:
+        seen_here = set()
+        for seg in re.split(r"[^A-Za-z\- ]+", TOKEN_RE.sub(" | ", t)):
+            words = _TERM_WORD_RE.findall(seg)
+            low = [w.lower() for w in words]
+            for n in (2, 3, 4):
+                for i in range(len(low) - n + 1):
+                    g = low[i:i + n]
+                    if g[0] in _TERM_EDGE_STOP or g[-1] in _TERM_EDGE_STOP or any(x in STOP for x in g):
+                        continue
+                    if any(len(x) < 2 for x in g) or all(w.isupper() for w in words[i:i + n]):
+                        continue  # 약어만으로 된 것(DCS PLC)은 원문 유지 대상
+                    k = " ".join(g)
+                    if k in seen_here:
+                        continue
+                    seen_here.add(k)
+                    count[k] += 1
+                    shown.setdefault(k, " ".join(words[i:i + n]))
+    for k in list(count):  # 복수형은 단수형에 합친다 (용어집 적용이 복수형 '-s/-es' 도 잡는다)
+        for suf in ("es", "s"):
+            if k.endswith(suf) and k[: -len(suf)] in count and k in count:
+                count[k[: -len(suf)]] += count.pop(k)
+                break
+    cand = {k: c for k, c in count.items() if c >= min_count}
+    out = []
+    for k, c in sorted(cand.items(), key=lambda x: (-x[1], -len(x[0]))):
+        if gloss.find(k) and any(e[0].lower() == k for e in gloss.find(k)):
+            continue
+        # 더 긴 후보에 거의 다 포함되는 조각은 버린다
+        if any(len(o) > len(k) and f" {k} " in f" {o} " and cand[o] >= 0.8 * c for o in cand):
+            continue
+        out.append((shown[k], c))
+        if len(out) >= top:
+            break
+    return out
+
+
+def build_doc_terms(texts: list[str], backend, gloss: Glossary, cache: "Cache", cfg: Config,
+                    context: str = "") -> list[tuple[str, str, int]]:
+    """문서 용어집 [(영어, 한국어, 출현 수)]. 용어 번역은 'term|모델|용어' 로 캐시 (다른 문서에서도 같은 번역)."""
+    terms = extract_doc_terms(texts, gloss)
+    if not terms or getattr(backend, "name", "") == "mock":
+        return []
+    done: dict[str, str] = {}
+    ask = []
+    for en, _ in terms:
+        hit = cache.get(f"term|{cfg.model}|{en.lower()}")
+        if hit is not None:
+            done[en] = hit
+        else:
+            ask.append(en)
+    for i in range(0, len(ask), 60):
+        part = ask[i:i + 60]
+        items = [(str(k), en) for k, en in enumerate(part)]
+        try:
+            got = backend.translate(items, gloss.find("\n".join(part)), cfg.tone,
+                                    context=(context + " | " if context else "")
+                                    + "term list: translate each item as a short Korean technical noun phrase")
+        except FatalAPIError:
+            raise
+        except Exception as e:  # noqa: BLE001  용어집은 보조 기능: 실패해도 번역은 계속
+            print(f"  ! 문서 용어 통일 단계 건너뜀: {type(e).__name__}", file=sys.stderr)
+            break
+        for k, en in items:
+            ko = clean_text(got.get(k) or "")
+            # 너무 길거나(설명을 붙임) 비었거나 토큰이 섞인 것은 쓰지 않는다
+            if not ko or TOKEN_RE.search(ko) or len(ko) > 3 * len(en) + 6 or "\n" in ko:
+                continue
+            done[en] = ko
+            cache.put(f"term|{cfg.model}|{en.lower()}", ko)
+    return [(en, done[en], c) for en, c in terms if en in done]
 
 
 def _fmt_sec(sec: float) -> str:

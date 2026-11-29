@@ -132,8 +132,8 @@ from engines.pdf_engine import (  # noqa: E402
 )
 from engines.qa_engine import load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
-    MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, file_sha, make_client, tm_get, tm_put,
-    translate_texts,
+    MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
+    tm_put, translate_texts,
 )
 
 logging.getLogger("fontTools").setLevel(logging.ERROR)  # 폰트 서브셋 시 무해한 경고 숨김
@@ -299,7 +299,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-11-24j"
+LAYOUT_VERSION = "2026-11-29a"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -398,6 +398,17 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
         toc_units.append(tu)
     all_units = units + toc_units
 
+    # 문서 용어 통일: 자주 나오는 전문 용어를 먼저 번역해 이 문서의 모든 묶음에 같은 용어로 적용
+    # ('bottom ash' 가 '바닥재'/'바텀 애시' 로 섞이지 않게). 사용자 용어집이 있으면 그쪽이 이긴다.
+    doc_terms: list = []
+    tgloss = gloss
+    if getattr(cfg, "doc_terms", True) and backend.name != "mock":
+        pend_texts = list(dict.fromkeys(u.text for u in all_units if u.status == "PENDING"))
+        doc_terms = build_doc_terms(pend_texts, backend, gloss, cache, cfg, context=doc_context(doc, src))
+        if doc_terms:
+            tgloss = gloss.with_terms([(en, ko, "문서 용어(자동)") for en, ko, _ in doc_terms])
+            print(f"  문서 용어 통일: {len(doc_terms)}개 (Plant_O&M_Glossary.xlsx '문서 용어(자동)' 시트에서 확인·수정)")
+
     # 번역 메모리 먼저 (같은 문구는 다시 API 호출하지 않음)
     use_tm = backend.name != "mock"
     from_tm = 0
@@ -407,7 +418,9 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 if re.search(r"\b\d{1,2}[.)][A-Z]{3,}", u.text):
                     continue  # '1.FUSES:' 처럼 번호+대문자 제목: 예전 보호 규칙으로 저장된 번역은 다시 번역
                 hit = tm_get(cache, u.text)
-                if hit is not None:
+                if hit is not None and doc_terms and any(ko not in hit for en, ko, note in tgloss.find(u.text)
+                                                          if note == "문서 용어(자동)"):
+                    hit = None  # 예전 번역이 문서 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
                     u.ko, u.status = hit, "FROM_TM"
                     from_tm += 1
     pending = list(dict.fromkeys(u.ptxt for u in all_units if u.status == "PENDING"))
@@ -415,7 +428,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     chars = sum(len(t) for t in pending)
     print(f"  페이지 {n_pages} ({describe_classes(classes)}) | 원문유지 페이지 {n_scope} | 텍스트블록 {len(units)}"
           f" | 번역메모리 재사용 {from_tm} | API 번역 {len(pending)}문구 ({chars:,}자)")
-    res = translate_texts(pending, backend, gloss, cache, cfg, label=src.stem[:20],
+    res = translate_texts(pending, backend, tgloss, cache, cfg, label=src.stem[:20],
                           context=doc_context(doc, src)) if pending else {}
 
     for u in all_units:
@@ -513,6 +526,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     checks.append(("번역 실패", "OK" if not cnt["FAILED"] else "확인필요", f"{cnt['FAILED']}건 (원문 유지)"))
     write_log_xlsx(log_path, src.name, all_units, classes, scopes, checks, pages)
     save_doc_terms(src, all_units)
+    if doc_terms:
+        save_doc_glossary(src, doc_terms)
 
     flagged = sum(1 for u in units if u.notes and u.status != "SCOPE_KEEP")
     print(f"  ✔ 완료 {time.time() - t0:.0f}초 | 번역 {cnt['TRANSLATED'] + cnt['OVERRIDE']} | "
@@ -530,6 +545,28 @@ def save_doc_terms(src: Path, units: list[Unit]):
     (d / f"{src.stem}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
+def save_doc_glossary(src: Path, doc_terms: list):
+    """문서 용어(자동)를 문서별로 저장 → 누적 용어집 엑셀의 '문서 용어(자동)' 시트"""
+    d = config.CACHE_DIR / "doc_terms"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{src.stem}.json").write_text(json.dumps(doc_terms, ensure_ascii=False), encoding="utf-8")
+
+
+def load_doc_glossaries() -> list:
+    """[(영어, 한국어, 출현 수 합계, 문서 수)] - 여러 문서에서 모은 문서 용어"""
+    d = config.CACHE_DIR / "doc_terms"
+    agg: dict = {}
+    for f in sorted(d.glob("*.json")) if d.exists() else []:
+        try:
+            for en, ko, n in json.loads(f.read_text(encoding="utf-8")):
+                a = agg.setdefault(en.lower(), [en, ko, 0, 0])
+                a[2] += n
+                a[3] += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return sorted((tuple(v) for v in agg.values()), key=lambda x: -x[2])
+
+
 def update_glossary_xlsx(gloss: Glossary):
     d = config.CACHE_DIR / "doc_texts"
     items = []
@@ -541,7 +578,7 @@ def update_glossary_xlsx(gloss: Glossary):
             continue
     if items:
         path = config.OUTPUT_DIR / config.GLOSSARY_XLSX_NAME
-        write_glossary_xlsx(path, gloss, items)
+        write_glossary_xlsx(path, gloss, items, doc_terms=load_doc_glossaries())
         print(f"  용어집 갱신: {path.name}")
 
 

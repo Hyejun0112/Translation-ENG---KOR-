@@ -2802,6 +2802,11 @@ def fix_ocr_tokens(units: list[Unit], extra_text: str = "") -> int:
     return n
 
 
+# 밑줄 사이에 띄어쓰기가 낀 파일 이름('contents_Check valve_CSD'). 띄어쓰기 없는 'bk212_steamtrap_manual' 은
+# 보호 토큰으로 충분하므로(문장은 번역) 여기서는 보지 않는다
+FILE_NAME_LINE_RE = re.compile(r"[A-Za-z0-9]_[A-Za-z0-9][^_\n]* [^_\n]*_[A-Za-z0-9]")
+
+
 def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
     m = LEADER_RE.match(u.text)
     if m and u.kind == "text":
@@ -2813,6 +2818,10 @@ def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
         return
     ptxt, tokens = protector.protect(u.text, tokenize_numbers=len(u.text) <= 80)
     u.ptxt, u.tokens = ptxt, tokens
+    if not u.scope_keep and FILE_NAME_LINE_RE.search(u.text) and not re.search(r"[.!?:]\s+[A-Za-z]", u.text):
+        # 밑줄로 이어 쓴 파일/문서 이름('Table of contents_Check valve_CSD_Chemvalve_14628'):
+        # 일부만 번역하면 '목차 contents_Check valve…' 처럼 깨지고 원래 이름으로 찾을 수도 없다 → 줄 전체 원문 유지
+        u.scope_keep = "파일/문서 이름(밑줄 연결) → 원문 유지"
     if not u.scope_keep and u.size and u.size < 3.0 and not u.ocr:
         # 그림 속 아주 작은 글자(명판·키 라벨, 0.9~2pt): 번역하면 최소 글자 크기 때문에 원본보다 커져 그림을 덮는다
         u.scope_keep = f"그림 속 아주 작은 글자({u.size:.1f}pt) → 원문 유지"

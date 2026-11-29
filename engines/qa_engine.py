@@ -247,8 +247,10 @@ def write_log_xlsx(path: Path, src_name: str, units: list[Unit], classes: dict, 
         print(f"  ! {path.name} 이(가) 열려 있어 {alt.name} 로 저장했습니다.", file=sys.stderr)
 
 
-def write_glossary_xlsx(path: Path, gloss: Glossary, units: list[Unit], top: int = 300):
-    """Plant_O&M_Glossary.xlsx: 문서에 쓰인 용어집 용어 + 자주 나오는 미등록 용어 후보(ko 칸을 채워 재사용)."""
+def write_glossary_xlsx(path: Path, gloss: Glossary, units: list[Unit], top: int = 300,
+                        doc_terms: Optional[list] = None):
+    """Plant_O&M_Glossary.xlsx: 문서에 쓰인 용어집 용어 + 문서 용어(자동, 번역 통일용) + 자주 나오는 미등록 용어 후보.
+    '문서 용어(자동)' 시트의 ko 를 고쳐 용어집(data/glossary.csv 또는 이 파일)에 넣으면 다음 번역부터 그대로 쓰인다."""
     try:
         import openpyxl
     except ImportError:
@@ -265,7 +267,7 @@ def write_glossary_xlsx(path: Path, gloss: Glossary, units: list[Unit], top: int
     rows1 = [[en, ko, note, n] for (en, ko, note), n in sorted(used.items(), key=lambda x: -x[1])]
     cnt: Counter = Counter()
     example: dict[str, str] = {}
-    known = set(gloss.trans) | {k.lower() for k in gloss.keep}
+    known = set(gloss.trans) | {k.lower() for k in gloss.keep} | {t[0].lower() for t in (doc_terms or [])}
     for t in texts:
         low = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z\-/&]+", t)]
         for n in (1, 2, 3):
@@ -282,6 +284,9 @@ def write_glossary_xlsx(path: Path, gloss: Glossary, units: list[Unit], top: int
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     _xlsx_sheet(wb, "용어집(적용)", ["en", "ko", "note", "출현 수"], rows1, [34, 28, 24, 10])
+    if doc_terms:
+        rows3 = [[en, ko, "문서 용어(자동)", n, docs] for en, ko, n, docs in doc_terms]
+        _xlsx_sheet(wb, "문서 용어(자동)", ["en", "ko", "note", "출현 수", "문서 수"], rows3, [34, 28, 18, 10, 10])
     _xlsx_sheet(wb, "용어 후보(미등록)", ["en", "ko", "note", "출현 수", "예문"], rows2, [30, 24, 16, 10, 70], (5,))
     try:
         wb.save(path)
