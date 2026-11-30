@@ -14,17 +14,19 @@ pdf_engine.py - PDF 레이아웃 유지 텍스트 교체
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import inspect
 import json
 import os
 import math
+import pickle
 import re
 import sys
 import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +35,7 @@ try:
 except ImportError:  # pragma: no cover
     import fitz  # type: ignore
 
+import config
 from config import Config
 from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_translation
 from engines.scope_engine import A4_AREA, load_scope_keywords, page_scope, smooth_scopes
@@ -2598,15 +2601,106 @@ def parse_pages(spec: str, n: int) -> list[int]:
     return sorted({p for p in out if 0 <= p < n})
 
 
+# ─── 페이지 분석 결과 캐시 ────────────────────────────────────────────────
+# "페이지 분석"(prepare_units)은 매 실행 재계산되어 대형 문서에서 가장 오래 걸린다.
+# 그 결과는 '파일 내용 + 설정'만으로 결정되므로, 보호 토큰화(classify_unit) 직전 상태를
+# 캐시해 두고 같은 파일·설정을 다시 돌릴 때 분석을 통째로 건너뛴다.
+# classify_unit/fix_ocr_tokens(용어집·수정번역 반영)은 매번 다시 실행하므로, 용어집이나
+# 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
+# 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
+# (느려질 뿐, 결과는 절대 달라지지 않는다).
+UNITS_CACHE_SCHEMA = 1
+
+
+def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool):
+    """분석 결과 캐시 키. 출력에 영향을 주는 입력을 모두 포함한다(빠지면 '낡은 캐시' 버그)."""
+    if not fhash:
+        return None
+    try:
+        import pymupdf as _fz  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        import fitz as _fz  # type: ignore # noqa: PLC0415
+    unit_fieldsig = ",".join(f.name for f in dataclass_fields(Unit))  # Unit 구조가 바뀌면 자동 무효화
+    try:  # scope 판단에 쓰는 사용자 편집 파일(제목 키워드)이 바뀌면 scopes 가 달라진다 → 키에 포함
+        kw = config.SCOPE_KEYWORDS_FILE.read_bytes() if config.SCOPE_KEYWORDS_FILE.exists() else b""
+    except Exception:  # noqa: BLE001
+        kw = b""
+    ocr_sig = ocr.signature() if (ocr_ok and ocr is not None) else "off"
+    pages_sig = "all" if cfg.pages is None else \
+        hashlib.sha256(",".join(map(str, sorted(cfg.pages))).encode()).hexdigest()[:16]
+    raw = "|".join([
+        f"schema={UNITS_CACHE_SCHEMA}",
+        f"pymupdf={getattr(_fz, 'VersionBind', '?')}",
+        f"mupdf={getattr(_fz, 'VersionFitz', '?')}",
+        f"fields={unit_fieldsig}",
+        f"file={fhash}",
+        f"scope={cfg.scope}",
+        f"ocrmode={cfg.ocr_mode}",
+        f"ocrfig={int(cfg.ocr_figures)}",
+        f"ocr={ocr_sig}",
+        f"pages={pages_sig}",
+        f"kw={hashlib.sha256(kw).hexdigest()[:16]}",
+    ])
+    return "units|" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _units_cache_load(cache: Cache, key: str):
+    """캐시에서 (all_units, classes, n_fig, scopes) 복원. 실패하면 None(→ 재계산)."""
+    try:
+        blob = cache.get_blob(key)
+        if not blob:
+            return None
+        obj = pickle.loads(gzip.decompress(blob))
+        if (isinstance(obj, tuple) and len(obj) == 4
+                and isinstance(obj[0], list) and isinstance(obj[1], dict) and isinstance(obj[3], dict)):
+            return obj
+    except Exception as e:  # noqa: BLE001
+        print(f"  (분석 캐시 무시 - 다시 분석: {type(e).__name__})", file=sys.stderr)
+    return None
+
+
+def _units_cache_store(cache: Cache, key: str, obj) -> None:
+    """(all_units, classes, n_fig, scopes) 압축 저장. 실패해도 조용히 넘어간다."""
+    try:
+        cache.put_blob(key, gzip.compress(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), compresslevel=6))
+    except Exception as e:  # noqa: BLE001
+        print(f"  (분석 캐시 저장 생략: {type(e).__name__})", file=sys.stderr)
+
+
+def _finalize_units(all_units: list, classes: dict, n_fig: int, scopes: dict,
+                    doc, protector: Protector, overrides: dict):
+    """보호 토큰화 단계. 분석 캐시 사용/미사용 양쪽이 반드시 이 한 경로를 거치게 해
+    결과가 갈라지지 않도록 한다(용어집/수정번역은 여기서 매번 새로 반영된다)."""
+    extra = ""
+    if any(u.ocr for u in all_units):
+        # OCR 안 한 쪽 글자층을 철자 참고로 쓴다(원래 per_page 기준과 동일: OCR 단위가 있는 쪽만 제외)
+        ocr_pages = {u.page for u in all_units if u.ocr}
+        try:
+            extra = " ".join(doc[i].get_text()[:30000] for i in range(len(doc)) if i not in ocr_pages)
+        except Exception:  # noqa: BLE001
+            extra = ""
+    fix_ocr_tokens(all_units, extra)
+    for u in all_units:
+        classify_unit(u, protector, overrides)
+    return all_units, classes, n_fig, scopes
+
+
 def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, str],
                   ocr=None, cache: Optional[Cache] = None, fhash: str = "", label: str = ""):
     """페이지 진단 → 네이티브 추출 + (필요 시) OCR → 번역 단위 목록.
     반환: (units, {pno: page_class}, n_figure_regions, {pno: (번역여부, 사유)})"""
     pages = cfg.pages if cfg.pages is not None else list(range(len(doc)))
     load_scope_keywords()
+    ocr_ok = bool(ocr is not None and ocr.available and cfg.ocr_mode != "off" and cache is not None)
+    # 같은 파일·설정을 이미 분석한 적이 있으면 분석을 건너뛰고 캐시 결과를 쓴다
+    units_cache_key = _units_cache_key(cfg, fhash, ocr, ocr_ok) if cache is not None else None
+    if units_cache_key is not None:
+        cached = _units_cache_load(cache, units_cache_key)
+        if cached is not None:
+            print(f"  [{label}] 페이지 분석 결과 캐시 사용 (다시 분석하지 않음)      ")
+            return _finalize_units(cached[0], cached[1], cached[2], cached[3], doc, protector, overrides)
     scopes: dict[int, tuple[bool, str]] = {}
     drawing_counts: dict[int, int] = {}
-    ocr_ok = bool(ocr is not None and ocr.available and cfg.ocr_mode != "off" and cache is not None)
     per_page: dict[int, list[Unit]] = {}
     classes: dict[int, str] = {}
     jobs = []
@@ -2729,18 +2823,11 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             elif cfg.scope != "om":
                 u.scope_keep = ""
             all_units.append(u)
-    extra = ""
-    if any(u.ocr for u in all_units):
-        # 문서 전체의 글자층(OCR 하지 않은 쪽 포함)도 철자 참고로 쓴다 - 일부 쪽만 번역해도 'PUB002-…' 같은 계열을 알 수 있게
-        try:
-            extra = " ".join(doc[i].get_text()[:30000] for i in range(len(doc)) if i not in per_page or
-                             not any(u.ocr for u in per_page.get(i, [])))
-        except Exception:  # noqa: BLE001
-            extra = ""
-    fix_ocr_tokens(all_units, extra)
-    for u in all_units:
-        classify_unit(u, protector, overrides)
-    return all_units, classes, n_fig, scopes
+    # 보호 토큰화 직전 상태(파일·설정만으로 결정됨)를 캐시에 저장 → 다음 실행에서 분석을 건너뛴다.
+    # (classify_unit/fix_ocr_tokens 는 _finalize_units 에서 매번 새로 실행 → 용어집·수정번역 즉시 반영)
+    if units_cache_key is not None:
+        _units_cache_store(cache, units_cache_key, (all_units, classes, n_fig, scopes))
+    return _finalize_units(all_units, classes, n_fig, scopes, doc, protector, overrides)
 
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-_/.]*[A-Za-z0-9]")

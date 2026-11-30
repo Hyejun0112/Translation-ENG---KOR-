@@ -327,6 +327,18 @@ class Cache:
             self.db.execute("INSERT OR REPLACE INTO t VALUES (?,?)", (k, v))
             self.db.commit()
 
+    def get_blob(self, k):
+        """바이너리 값 읽기 (페이지 분석 캐시 등). 없거나 bytes 가 아니면 None."""
+        with self.lock:
+            r = self.db.execute("SELECT v FROM t WHERE k=?", (k,)).fetchone()
+        return bytes(r[0]) if r and isinstance(r[0], (bytes, bytearray)) else None
+
+    def put_blob(self, k, b: bytes):
+        """바이너리 값 저장. TEXT 열에 BLOB 으로 들어가 그대로 돌아온다."""
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO t VALUES (?,?)", (k, sqlite3.Binary(b)))
+            self.db.commit()
+
 
 def tm_key(text: str) -> str:
     """번역 메모리 키: 원문(정리된 텍스트) 기준. 자동 번역과 수정 번역이 같은 메모리를 공유."""
