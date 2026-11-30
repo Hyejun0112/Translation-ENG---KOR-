@@ -88,25 +88,27 @@ class Line:
     words: list
     marker: bool = False   # 줄 맨 앞의 글머리표/로고 조각을 떼어낸 줄 (새 문단의 시작)
 
+    # 아래 좌표 속성은 단어가 하나도 없는 줄(글머리표만 떼어내 비어버린 경우 등)에서도
+    # 예외 없이 0.0을 돌려준다 → min()/max()/median() 빈 인자 오류로 OCR이 중단되지 않게 한다.
     @property
     def x0(self):
-        return min(w.x0 for w in self.words)
+        return min((w.x0 for w in self.words), default=0.0)
 
     @property
     def x1(self):
-        return max(w.x1 for w in self.words)
+        return max((w.x1 for w in self.words), default=0.0)
 
     @property
     def y0(self):
-        return min(w.y0 for w in self.words)
+        return min((w.y0 for w in self.words), default=0.0)
 
     @property
     def y1(self):
-        return max(w.y1 for w in self.words)
+        return max((w.y1 for w in self.words), default=0.0)
 
     @property
     def h(self):
-        return median([w.h for w in self.words])
+        return median([w.h for w in self.words]) if self.words else 0.0
 
     @property
     def text(self):
@@ -533,7 +535,8 @@ def words_to_lines(words: list[Word], gap_factor: float) -> list[Line]:
                 marker = True
             else:
                 break
-        out.append(Line(ws, marker))
+        if ws:  # 글머리표/로고 조각을 떼어낸 뒤 남는 단어가 없으면 빈 줄을 만들지 않는다
+            out.append(Line(ws, marker))  # (빈 줄은 x0/y0에서 min() 빈 인자 오류를 낸다)
     return out
 
 
