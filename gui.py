@@ -94,7 +94,8 @@ class App(tk.Tk):
         self._load_settings()
         for f in initial_files or []:
             self._add(f)
-        self.refresh_input_folder()
+        # 시작 시 input\pdf 폴더를 자동으로 불러오지 않는다 (매번 지난 파일이 뜨는 것 방지).
+        # 필요하면 'PDF 추가'/'폴더 추가'로 직접 넣는다. (refresh_input_folder 메서드는 남겨 둠)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._poll)
         self.after(200, self._front)
