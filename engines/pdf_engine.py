@@ -2612,7 +2612,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 UNITS_CACHE_SCHEMA = 1
 
 
-def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool):
+def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
     """분석 결과 캐시 키. 출력에 영향을 주는 입력을 모두 포함한다(빠지면 '낡은 캐시' 버그)."""
     if not fhash:
         return None
@@ -2640,6 +2640,7 @@ def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool):
         f"ocr={ocr_sig}",
         f"pages={pages_sig}",
         f"kw={hashlib.sha256(kw).hexdigest()[:16]}",
+        f"skip={','.join(map(str, sorted(skip_pages))) if skip_pages else '-'}",
     ])
     return "units|" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -2685,6 +2686,75 @@ def _finalize_units(all_units: list, classes: dict, n_fig: int, scopes: dict,
     return all_units, classes, n_fig, scopes
 
 
+# ─── 분석 중 '조용히 죽는' 페이지 자동 건너뛰기 ──────────────────────────────
+# 일부 PDF 페이지(예: 특정 수식 폰트)는 PyMuPDF 텍스트 추출에서 파이썬이 못 잡는
+# 네이티브 크래시를 낸다 → 프로세스가 통째로 죽어 배치가 멈춘다. 그래서 각 페이지를
+# 분석하기 직전에 "지금 이 페이지 분석 중"을 파일별 기록에 적어 두고, 분석이 끝나면
+# 지운다. 분석 도중 죽으면 그 기록이 남으므로, 다음 실행에서 그 페이지를 '건너뛸
+# 페이지'로 등록하고 원문(영어) 그대로 둔 채 계속 진행한다. (파일마다 독립 → 배치 안전)
+def _analyze_inflight_path(fhash: str):
+    return config.CACHE_DIR / f"analyze_inflight_{fhash}.json"
+
+
+def _analyze_skip_path():
+    return config.CACHE_DIR / "analyze_skip.json"
+
+
+def _analyze_skip_load(fhash: str) -> set:
+    try:
+        d = json.loads(_analyze_skip_path().read_text(encoding="utf-8"))
+        return {int(x) for x in d.get(fhash, [])}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _analyze_skip_add(fhash: str, pno: int) -> None:
+    p = _analyze_skip_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:  # noqa: BLE001
+        d = {}
+    cur = {int(x) for x in d.get(fhash, [])}
+    cur.add(int(pno))
+    d[fhash] = sorted(cur)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(d), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _analyze_inflight_write(fhash: str, pno: int) -> None:
+    try:
+        p = _analyze_inflight_path(fhash)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"page": int(pno)}), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _analyze_inflight_clear(fhash: str) -> None:
+    try:
+        _analyze_inflight_path(fhash).unlink()
+    except FileNotFoundError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _analyze_inflight_take_crashed(fhash: str):
+    """이전 실행이 이 파일 분석 도중 죽었으면 그 페이지 번호를 돌려주고 기록을 지운다."""
+    try:
+        p = _analyze_inflight_path(fhash)
+        if not p.exists():
+            return None
+        d = json.loads(p.read_text(encoding="utf-8"))
+        p.unlink()
+        return int(d["page"])
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, str],
                   ocr=None, cache: Optional[Cache] = None, fhash: str = "", label: str = ""):
     """페이지 진단 → 네이티브 추출 + (필요 시) OCR → 번역 단위 목록.
@@ -2692,8 +2762,20 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     pages = cfg.pages if cfg.pages is not None else list(range(len(doc)))
     load_scope_keywords()
     ocr_ok = bool(ocr is not None and ocr.available and cfg.ocr_mode != "off" and cache is not None)
+    # 분석 도중 네이티브 크래시로 죽었던 페이지는 건너뛴다(원문 유지). 지난 실행이 특정
+    # 페이지 분석 중에 죽었으면, 그 페이지를 '건너뛸 페이지'로 등록한다 → 재실행이 또
+    # 같은 데서 죽는 무한 반복을 막는다.
+    skip_pages: set = set()
+    if fhash:
+        skip_pages = _analyze_skip_load(fhash)
+        crashed = _analyze_inflight_take_crashed(fhash)
+        if crashed is not None and crashed not in skip_pages:
+            _analyze_skip_add(fhash, crashed)
+            skip_pages.add(crashed)
+            print(f"  [{label}] 이전 실행이 p.{crashed + 1} 분석 중 비정상 종료 → 이 페이지는 "
+                  f"원문(영어) 그대로 두고 건너뜁니다")
     # 같은 파일·설정을 이미 분석한 적이 있으면 분석을 건너뛰고 캐시 결과를 쓴다
-    units_cache_key = _units_cache_key(cfg, fhash, ocr, ocr_ok) if cache is not None else None
+    units_cache_key = _units_cache_key(cfg, fhash, ocr, ocr_ok, skip_pages) if cache is not None else None
     if units_cache_key is not None:
         cached = _units_cache_load(cache, units_cache_key)
         if cached is not None:
@@ -2710,6 +2792,12 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         if k == 1 or k == len(pages) or k % 5 == 0:  # 진행 표시 (멈춘 것처럼 보이지 않도록)
             print(f"  [{label}] 페이지 분석 {k}/{len(pages)} ({int(time.time() - t_start)}초)      ",
                   end="\r", flush=True)
+        if pno in skip_pages:  # 분석 중 죽었던 페이지: 건드리지 않고 원문 유지
+            classes[pno] = "native"
+            scopes[pno] = (False, "분석 중 반복 오류로 건너뜀 → 원문 유지")
+            continue
+        if fhash:  # "이 페이지 분석 중" 기록 (여기서 죽으면 다음 실행이 이 페이지를 건너뛴다)
+            _analyze_inflight_write(fhash, pno)
         cls = "forced" if (cfg.ocr_mode == "force" and ocr_ok) else classify_page(page)
         classes[pno] = cls
         if cls == "empty":
@@ -2760,6 +2848,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             for r in figure_regions(page):
                 excl = [tuple(u.rect) for u in units if u.rect.intersects(r)]
                 jobs.append((pno, "figure", r, excl))
+    if fhash:  # 페이지별 분석을 모두 통과 → "분석 중" 기록 해제 (크래시 아님)
+        _analyze_inflight_clear(fhash)
     n_fig = sum(1 for j in jobs if j[1] == "figure")
     if jobs:
         res = run_ocr_jobs(doc, jobs, ocr, cache, fhash, cfg, label=label)
@@ -2795,6 +2885,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         nb_pages, nb_scopes, nb_units = list(pages), dict(scopes), dict(per_page)
         for q in sorted({x for p_ in pages for x in (p_ - 1, p_ + 1)} - sel):
             if not (0 <= q < len(doc)):
+                continue
+            if q in skip_pages:  # 분석 중 죽었던 페이지는 이웃 참고에서도 건드리지 않는다
                 continue
             try:
                 pg = doc[q]
