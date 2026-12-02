@@ -183,6 +183,7 @@ class App(tk.Tk):
         self.v_force = tk.BooleanVar(value=False)
         self.v_scope = tk.BooleanVar(value=True)
         self.v_ocr = tk.BooleanVar(value=True)
+        self.v_strip = tk.BooleanVar(value=False)  # 마크업 전부 지우기 (매번 기본 꺼짐 - 저장 안 함)
         self.v_scale = tk.StringVar(value=f"{round(config.TEXT_SCALE * 100)}%")
         ttk.Label(f2, text="모델").grid(row=0, column=0, sticky="w")
         ttk.Combobox(f2, textvariable=self.v_model, state="readonly", width=40,
@@ -203,6 +204,7 @@ class App(tk.Tk):
                         variable=self.v_scope).pack(side="left")
         ttk.Checkbutton(o, text="스캔 페이지 OCR", variable=self.v_ocr).pack(side="left", padx=14)
         ttk.Checkbutton(o, text="이미 번역된 파일도 다시 만들기", variable=self.v_force).pack(side="left")
+        ttk.Checkbutton(o, text="마크업(주석) 전부 지우기", variable=self.v_strip).pack(side="left", padx=14)
 
         # 3. 실행
         f3 = ttk.Frame(root)
@@ -383,6 +385,8 @@ class App(tk.Tk):
             a += ["--scope", "all"]
         if not self.v_ocr.get():
             a += ["--no-ocr"]
+        if self.v_strip.get():
+            a += ["--strip-annots"]
         a += ["--text-scale", str(self._scale())]
         return a
 

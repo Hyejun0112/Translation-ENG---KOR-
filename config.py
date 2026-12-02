@@ -146,6 +146,7 @@ class Config:
     font_bold: str = ""
     pages: Optional[list[int]] = None
     force: bool = False
+    strip_annots: bool = False   # True: PDF 마크업(주석)을 결과에서 전부 지운다 (복원 생략)
 
 
 # ----------------------------------------------------------------------------

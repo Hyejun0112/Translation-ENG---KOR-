@@ -317,7 +317,7 @@ def make_stamp(src: Path, cfg: Optional[Config]) -> str:
     parts = [_src_sha(src), LAYOUT_VERSION]
     if cfg is not None:
         parts += [f"scale={getattr(cfg, 'text_scale', 1.0):.2f}", f"scope={cfg.scope}", f"ocr={cfg.ocr_mode}",
-                  f"model={cfg.model}"]
+                  f"model={cfg.model}", f"strip_annots={int(getattr(cfg, 'strip_annots', False))}"]
     return "|".join(parts)
 
 
@@ -477,7 +477,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 for u in us:
                     if u.ko:
                         u.notes.append(f"RENDER_FAILED: {e}")
-    restore_annotations(doc, annot_stash)
+    if not cfg.strip_annots:
+        restore_annotations(doc, annot_stash)  # 기본: 마크업 복원. strip_annots 면 복원 생략 → 마크업 제거
     toc_new = [[lvl, (tu.ko or title), pg] for (lvl, title, pg), tu in zip(toc, toc_units)]
     if cfg.pages is None and toc_units and any(t.ko for t in toc_units):
         try:
@@ -671,6 +672,7 @@ class Runner:
         if args.text_scale:
             self.cfg.text_scale = min(100, max(60, args.text_scale)) / 100.0
         self.cfg.force = args.force
+        self.cfg.strip_annots = bool(getattr(args, "strip_annots", False))
         self.gloss = Glossary.load(str(config.glossary_path()) if config.glossary_path() else None)
         self.protector = Protector(load_keep_patterns(str(config.KEEP_PATTERNS_FILE)
                                                       if config.KEEP_PATTERNS_FILE.exists() else None), self.gloss)
@@ -907,6 +909,7 @@ def main(argv=None) -> int:
     ap.add_argument("--mock", action="store_true", help="API 없이 레이아웃 테스트")
     ap.add_argument("--model", help="Claude 모델 (기본: config.DEFAULT_MODEL)")
     ap.add_argument("--scope", choices=["om", "all"], help="om: O&M 대상만(기본) | all: 전부 번역")
+    ap.add_argument("--strip-annots", action="store_true", help="PDF 마크업(주석)을 결과에서 전부 지움")
     ap.add_argument("--no-ocr", action="store_true", help="OCR 사용 안 함")
     ap.add_argument("--text-scale", type=int, help="번역 글자 크기 %% (원문 대비, 60~100, 기본 92)")
     ap.add_argument("--check", action="store_true", help="설치 상태 점검")
