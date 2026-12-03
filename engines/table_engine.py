@@ -434,3 +434,37 @@ def mark_keep_columns(units: list[Unit]):
             if len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 4:
                 continue
             u.scope_keep = f"표 '{headers[(u.tkey[0], u.tkey[2])]}' 열 원문유지"
+
+
+# 표 통째 원문 유지: 부품목록(BOM) 머리글
+QTY_HDR_RE = re.compile(r"^(?:qty\.?|q['’]?ty|quantity|pcs\.?|pieces|nos\.?)$", re.I)
+MAT_HDR_RE = re.compile(r"^(?:materials?|mat(?:l|')?\.?)$", re.I)
+POS_HDR_RE = re.compile(r"^(?:pos(?:ition)?\.?|item|it|no\.?|nr\.?)$", re.I)
+
+
+def mark_keep_tables(units: list[Unit]):
+    """표 전체를 원문 유지한다.
+    (1) 숫자 칸이 80% 이상인 수치표(계수·용량·압력-온도 표): 머리글만 번역되면 'αw max.' → '최대 w' 처럼 깨진다
+    (2) 머리글에 재질(Material) + 수량(Qty)/품번(Pos·Item·IT) 이 있는 부품목록(BOM):
+        일부 칸만 번역되면 'Handle' → '핸들' 처럼 영어·한글이 뒤섞여 보인다
+    칸 안에 설명 문장(소문자 낱말 4개 이상)이 있으면 그 칸만은 번역한다."""
+    tabs: dict = {}
+    for u in units:
+        if u.tkey and u.text.strip():
+            tabs.setdefault(u.tkey[0], []).append(u)
+    for cs in tabs.values():
+        reason = ""
+        if len(cs) >= 10:
+            num = sum(1 for c in cs if re.search(r"\d", c.text) and len(re.sub(r"[\W\d_]", "", c.text)) <= 2)
+            if num >= 0.8 * len(cs):
+                reason = "수치 위주 표 → 원문 유지"
+        if not reason:
+            heads = [re.sub(r"[:\s]+$", "", c.text.strip()) for c in cs if c.tkey[1] == 0]
+            if any(MAT_HDR_RE.match(h) for h in heads) and any(QTY_HDR_RE.match(h) or POS_HDR_RE.match(h) for h in heads):
+                reason = "부품목록 표 → 원문 유지"
+        if not reason:
+            continue
+        for c in cs:
+            if c.scope_keep or len(re.findall(r"\b[a-z]{2,}\b", c.text)) >= 4:
+                continue
+            c.scope_keep = reason

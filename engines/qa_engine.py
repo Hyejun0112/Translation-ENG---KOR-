@@ -167,7 +167,7 @@ STATUS_KO = {
 }
 
 
-SOURCE_KO = {"native": "본문", "native-ocr": "본문(글자깨짐→OCR)", "ocr-page": "OCR(스캔)", "ocr-figure": "OCR(그림)", "toc": "북마크"}
+SOURCE_KO = {"native": "본문", "native-ocr": "본문(글자깨짐→OCR)", "ocr-page": "OCR(스캔)", "ocr-figure": "OCR(그림)", "ocr-outline": "OCR(윤곽선 글자)", "toc": "북마크"}
 
 
 _ILLEGAL_XLSX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")

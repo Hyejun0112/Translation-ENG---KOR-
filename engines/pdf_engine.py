@@ -28,6 +28,7 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field, fields as dataclass_fields
 from pathlib import Path
+from statistics import median
 from typing import Optional
 
 try:
@@ -40,7 +41,7 @@ from config import Config
 from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_translation
 from engines.scope_engine import A4_AREA, load_scope_keywords, page_scope, smooth_scopes
 from engines.table_engine import (
-    cell_merge, column_merge, continues, find_table_cells, is_tabular, line_merge, mark_keep_columns,
+    cell_merge, column_merge, continues, find_table_cells, is_tabular, line_merge, mark_keep_columns, mark_keep_tables,
     merge_unruled_cells, strong_continuation, x_ok,
 )
 from engines.translation_engine import Cache
@@ -1257,6 +1258,7 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     mark_blocked_first_lines(page, units)
     mark_inline_icons(page, units)
     mark_keep_columns(units)
+    mark_keep_tables(units)
     return units
 
 
@@ -1332,6 +1334,151 @@ def build_ocr_engine(cfg: Config):
     return OcrEngine(lang=cfg.ocr_lang, dpi=cfg.ocr_dpi, min_conf=cfg.ocr_min_conf,
                      fig_min_conf=cfg.ocr_fig_min_conf, tesseract_cmd=cfg.tesseract_cmd or None,
                      deskew=cfg.deskew, bullet_re=BULLET_RE)
+
+
+def outlined_text_regions(page, words: Optional[list] = None, min_main: int = 6) -> list:
+    """글자가 텍스트가 아니라 '윤곽선(벡터 도형)'으로 그려진 영역을 찾는다.
+    일부 PDF(제조사 문서를 편집·합본한 것 등)는 목차·주의문·문단 중간 줄을 글자 모양의 채움 도형으로
+    바꿔 넣는다 → 텍스트 추출에 안 잡혀 번역이 통째로 빠진다. 이 영역을 OCR 로 읽어 번역하기 위해 찾는다.
+    판정: 높이 2.5~14pt 의 채움 도형(글자 1개=도형 1개)이 기준선을 맞춰 한 줄에 6개 이상, 높이가 고르고
+    줄이 가로로 길 것. 그림의 잘게 쪼갠 음영 조각(높이 1pt 안팎·들쭉날쭉)은 걸러진다.
+    텍스트 레이어 낱말과 겹치는 도형은 제외(이미 텍스트로 번역되는 자리)."""
+    try:
+        drawings = page.get_drawings()
+        if words is None:
+            words = [fitz.Rect(w[:4]) for w in page.get_text("words")]
+    except Exception:  # noqa: BLE001
+        return []
+    main, tiny = [], []
+    for d in drawings:
+        if d.get("fill") is None:
+            continue
+        r = d["rect"]
+        if not (0.2 <= r.width <= 16 and 0.2 <= r.height <= 18):
+            continue
+        if any(r.intersects(w) for w in words):
+            continue
+        (main if r.height >= 2.5 else tiny).append(fitz.Rect(r))
+    if len(main) < min_main:
+        return []
+    lines: list[dict] = []
+    for g in sorted(main, key=lambda r: r.x0):
+        for ln in lines:
+            h = ln["h"]
+            if abs(g.y1 - ln["y1"]) <= 0.35 * h + 1.0 or (g.y0 >= ln["y0"] - 0.3 * h and g.y1 <= ln["y1"] + 0.45 * h):
+                if -0.5 * h <= g.x0 - ln["rect"].x1 <= 2.0 * h + 1.0:
+                    ln["rect"] |= g
+                    ln["gs"].append(g)
+                    break
+        else:
+            lines.append({"rect": fitz.Rect(g), "y1": g.y1, "y0": g.y0, "h": max(g.height, 3.0), "gs": [g]})
+    good = []
+    for ln in lines:
+        hs = [g.height for g in ln["gs"]]
+        if len(hs) < min_main:
+            continue
+        mh = median(hs)
+        if not (2.5 <= mh <= 14):
+            continue
+        if sum(1 for h in hs if 0.55 * mh <= h <= 1.6 * mh) < 0.6 * len(hs):
+            continue  # 높이가 들쭉날쭉 → 글자가 아니라 그림 조각
+        if ln["rect"].width < 3.0 * mh:
+            continue  # 세로로 쌓인 조각 → 글자 줄이 아님
+        r = fitz.Rect(ln["rect"])
+        for t in tiny:  # 마침표·i 점·하이픈 같은 작은 조각은 줄 범위 안이면 포함
+            if r.y0 - 1 <= t.y0 and t.y1 <= r.y1 + 1.5 and r.x0 - mh <= t.x0 <= r.x1 + mh:
+                r |= t
+        good.append({"rect": r, "h": mh})
+    rects: list = []
+    for ln in sorted(good, key=lambda l: (l["rect"].y0, l["rect"].x0)):  # 세로로 이어지는 줄 → 문단
+        r = ln["rect"]
+        for k, b in enumerate(rects):
+            vgap = r.y0 - b.y1
+            xov = min(r.x1, b.x1) - max(r.x0, b.x0)
+            if -2 <= vgap <= 1.4 * ln["h"] + 3 and xov > 0.3 * min(r.width, b.width):
+                rects[k] = b | r  # (fitz.Rect 의 |= 는 목록 안 원소를 바꾸지 않으므로 직접 넣는다)
+                break
+        else:
+            rects.append(fitz.Rect(r))
+    merged = True
+    while merged:  # 서로 겹치는 영역 합치기
+        merged = False
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                if rects[i].intersects(rects[j]):
+                    rects[i] |= rects[j]
+                    del rects[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return [r + (-1.5, -1.5, 1.5, 1.5) for r in rects]
+
+
+OCR_GE_RE = re.compile(r"(?<![\w.,])2\s(?=\d{1,3}(?:[.,]\d+)?\s?%)")  # OCR 'x 2 85%' → '≥ 85%'
+
+# 데이터시트/사양서 계열로 원문유지된 페이지만 '설명 문장은 번역' 예외 대상.
+# (목록·BOM·인증서·보고서·도면 계열은 지금처럼 페이지 통째로 원문 유지)
+DS_PROSE_REASON_RE = re.compile(
+    r"data\s*sheets?|instrument\s+specification|specification\s+sheet|technical\s+data|performance\s+data|"
+    r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|데이터시트/양식", re.I)
+_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
+
+
+def _is_prose(u) -> bool:
+    """표 칸이 아닌 '문장': 3낱말 이상이고 소문자로 시작하는 낱말이 2개 이상 (DIN EN 1092-1, Steel, EPDM 같은
+    코드·짧은 항목·대문자 라벨은 해당 없음)."""
+    if u.cell is not None or u.tkey or u.rotated or u.kind != "text":
+        return False
+    if re.search(r"www\.|https?://|@\w", u.text, re.I):
+        return False  # 머리말·바닥글의 URL·이메일 줄
+    ws = _WORD_RE.findall(u.text)
+    return len(ws) >= 3 and sum(1 for w in ws if w[0].islower()) >= 2
+
+
+def datasheet_prose_ids(units: list) -> set:
+    """데이터시트 페이지에서 번역할 문구(id): 설명 문장 + 그 바로 위 짧은 소제목('Technical Specifications')."""
+    prose = [u for u in units if _is_prose(u)]
+    ids = {id(u) for u in prose}
+    for h in units:
+        if id(h) in ids or h.cell is not None or h.tkey or h.rotated or not h.size:
+            continue
+        if not (h.bold and h.text[:1].isupper()):
+            continue  # 소제목은 굵고 대문자로 시작 ('weight' 같은 표 머리글, 'Ps (bar)' 같은 축 라벨 제외)
+        ws = _WORD_RE.findall(h.text)
+        if not (1 <= len(ws) <= 4) or len(h.text) > 40 or re.search(r"\d", h.text):
+            continue
+        for p in prose:  # 바로 아래(같은 단, 2.5줄 이내)에 설명 문장이 오면 소제목
+            gap = p.rect.y0 - h.rect.y1
+            xov = min(h.rect.x1, p.rect.x1) - max(h.rect.x0, p.rect.x0)
+            if -1 <= gap <= 2.5 * h.size and (xov > 0 or abs(p.rect.x0 - h.rect.x0) < 15):
+                ids.add(id(h))
+                break
+    return ids
+
+
+def snap_outline_sizes(units: list) -> None:
+    """윤곽선 글자(OCR) 줄의 글자 크기를 바로 위/아래 같은 단 본문 크기에 맞춘다.
+    원본에서 문단 중간 줄만 윤곽선으로 붙여 넣으면서 크기가 조금 커진 경우(6.4pt 본문 사이 8.2pt 줄)
+    번역문 크기가 들쭉날쭉해지는 것을 막는다. 굵기가 같고 크기 차이가 ±30% 안쪽일 때만(제목은 그대로)."""
+    nat = [x for x in units if not x.ocr and x.size and not x.rotated]
+    for u in units:
+        if u.source != "ocr-outline" or not u.size:
+            continue
+        best = None
+        for n in nat:
+            if bool(n.bold) != bool(u.bold):
+                continue
+            xov = min(u.rect.x1, n.rect.x1) - max(u.rect.x0, n.rect.x0)
+            if xov < 0.5 * min(u.rect.width, n.rect.width):
+                continue
+            gap = max(n.rect.y0 - u.rect.y1, u.rect.y0 - n.rect.y1)
+            if gap > 2.5 * max(u.size, n.size):
+                continue
+            if best is None or gap < best[0]:
+                best = (gap, n)
+        if best and 0.72 <= best[1].size / u.size <= 1.3:
+            u.size = best[1].size
 
 
 def run_ocr_jobs(doc, jobs: list, ocr, cache: Cache, fhash: str, cfg: Config, label: str = "") -> dict:
@@ -1424,7 +1571,7 @@ def mark_ocr_logos(units: list[Unit], page_rect) -> None:
     로고: 쪽 위 18% 또는 아래 12% 안, 1~2낱말, 그 쪽 OCR 글자 크기 중앙값의 2배 이상인 블록이
     서로 상자가 겹치게 쌓여 있다 (예: 'Minebea' 와 'intec' 이 한 덩어리 로고) → 번역하면 서로 겹치고 로고가 망가진다.
     큰 쪽 제목('Standard specifications')은 홀로 있으므로 해당하지 않는다."""
-    ocr = [u for u in units if u.source == "ocr-page" and u.size]
+    ocr = [u for u in units if u.source in ("ocr-page", "ocr-outline") and u.size]
     if len(ocr) < 3:
         return
     sizes = sorted(u.size for u in ocr)
@@ -2268,7 +2415,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     # 1) 배치 계산 (원본 위치/폭/높이 기준)
     plans = []
     ink = None
-    if any(u.source == "ocr-page" for u in todo):
+    if any(u.source in ("ocr-page", "ocr-outline") for u in todo):
         try:
             ink = InkMap(page)  # 리댁션/패치 전 원본 이미지 기준
         except Exception:  # noqa: BLE001
@@ -2291,7 +2438,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         fname = "OMKOB" if use_bold else "OMKO"
         left, right = free_span(u, units, vedges, page.rect)
         bgv = None
-        if ink is not None and u.source == "ocr-page" and u.cell is None:
+        if ink is not None and u.source in ("ocr-page", "ocr-outline") and u.cell is None:
             # 스캔 쪽: 옆의 로고/그림/선 위로 번역문이 번지지 않게 빈 배경까지만 넓힌다
             bg = tuple(u.bg) if u.bg else (1, 1, 1)
             bgv = int(round(255 * (0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2])))
@@ -2609,7 +2756,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 1
+UNITS_CACHE_SCHEMA = 2  # 2: 윤곽선 글자 OCR 추가
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -2786,6 +2933,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     per_page: dict[int, list[Unit]] = {}
     classes: dict[int, str] = {}
     jobs = []
+    outline_jobs: set = set()  # 윤곽선 글자 영역 OCR 작업 번호
     t_start = time.time()
     for k, pno in enumerate(pages, 1):
         page = doc[pno]
@@ -2848,6 +2996,24 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             for r in figure_regions(page):
                 excl = [tuple(u.rect) for u in units if u.rect.intersects(r)]
                 jobs.append((pno, "figure", r, excl))
+        if ocr_ok:
+            # 윤곽선(벡터 도형)으로 그려진 글자: 텍스트 추출에 안 잡혀 번역이 빠지므로 그 영역만 OCR 한다.
+            # 제외 영역은 문구 상자가 아니라 '낱말' 상자로 준다 (문단 상자가 중간의 윤곽선 줄까지 덮는 경우가 있음)
+            try:
+                pwords = [fitz.Rect(w[:4]) for w in page.get_text("words")]
+                regs = outlined_text_regions(page, pwords)
+                for r in regs:
+                    # OCR 엔진은 '이미지 높이의 20% 넘는 글자'를 잡음으로 버린다(전체 페이지용 규칙)
+                    # → 한 줄짜리 영역은 위아래로 넉넉히(최소 70pt) 넓혀 넘기고, 넓힌 범위에 들어온
+                    #   진짜 텍스트 낱말과 다른 윤곽선 영역은 제외해 중복으로 읽지 않게 한다
+                    padv = max(6.0, (70.0 - r.height) / 2)
+                    clip = (r + (-6, -padv, 6, padv)) & page.rect
+                    excl = [tuple(w) for w in pwords if w.intersects(clip)]
+                    excl += [tuple(o) for o in regs if o is not r and o.intersects(clip)]
+                    outline_jobs.add(len(jobs))
+                    jobs.append((pno, "page", clip, excl))
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! p.{pno + 1} 윤곽선 글자 검출 실패: {e}", file=sys.stderr)
     if fhash:  # 페이지별 분석을 모두 통과 → "분석 중" 기록 해제 (크래시 아님)
         _analyze_inflight_clear(fhash)
     n_fig = sum(1 for j in jobs if j[1] == "figure")
@@ -2865,7 +3031,15 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                     continue
                 if b.cell is None and b.conf < 90 and len(re.sub(r"[^A-Za-z]", "", b.text)) < 3:
                     continue  # 표 밖에 홀로 있는 한두 글자 조각
-                per_page.setdefault(pno, []).append(block_to_unit(pno, b))
+                u = block_to_unit(pno, b)
+                u.text = OCR_GE_RE.sub("≥ ", u.text)  # Tesseract 가 '≥ 85%' 의 ≥ 를 '2' 로 읽는 경우
+                if i in outline_jobs:
+                    if not re.search(r"[A-Za-z]{2,}", b.text):
+                        continue  # 윤곽선 영역에서 낱말이 안 나옴(숫자/그림 조각) → 원본 그대로
+                    u.source = "ocr-outline"  # 텍스트층이 없는 자리 → 리댁션 없이 패치로만 덮는다
+                per_page.setdefault(pno, []).append(u)
+        for pno in {j[0] for j in (jobs[k] for k in outline_jobs)}:
+            snap_outline_sizes(per_page.get(pno, []))
     for pno in pages:
         mark_ocr_logos(per_page.get(pno, []), doc[pno].rect)
     all_units: list[Unit] = []
@@ -2908,9 +3082,13 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     for pno in pages:
         us = per_page[pno]
         ok, why = scopes[pno]
+        # 데이터시트/사양서 페이지라도 표 밖의 설명 문장(Technical Specifications·Utilisation 아래 글 등)은 번역
+        prose = datasheet_prose_ids(us) if (not ok and cfg.scope == "om" and DS_PROSE_REASON_RE.search(why or "")) else set()
+        if prose:
+            scopes[pno] = (False, f"{why} → 표 밖 설명 문장 {len(prose)}개는 번역")
         for i, u in enumerate(us):
             u.idx = i
-            if not ok:
+            if not ok and id(u) not in prose:
                 u.scope_keep = why
             elif cfg.scope != "om":
                 u.scope_keep = ""
@@ -2965,7 +3143,7 @@ def fix_ocr_tokens(units: list[Unit], extra_text: str = "") -> int:
 
     n = 0
     for u in units:
-        if not (u.ocr or u.source in ("native-ocr", "ocr-page", "ocr-figure")):
+        if not (u.ocr or u.source in ("native-ocr", "ocr-page", "ocr-figure", "ocr-outline")):
             continue
         changes = []
 
