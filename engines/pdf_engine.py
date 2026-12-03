@@ -1570,6 +1570,22 @@ def _page_char_boxes(page) -> list:
     return out
 
 
+def column_right(u, units: list, page_rect, hedges=None) -> float:
+    """이 문구가 속한 단의 오른쪽 끝: 같은 단(이 문구 오른쪽 끝보다 왼쪽에서 시작하는) 원문 글자나 단 폭 가로선
+    (표 테두리·구분선, 쪽 폭 40% 이상)이 가장 멀리 간 오른쪽 끝. 머리말·바닥글(쪽 위/아래 8%)은 제외
+    → 2단 편집에서 왼쪽 단 글이 오른쪽 단 빈자리로 번지지 않는다."""
+    H, W = page_rect.height, page_rect.width
+    top, bot = page_rect.y0 + 0.08 * H, page_rect.y1 - 0.08 * H
+    xs = [o.rect.x1 for o in units
+          if o is not u and not o.ocr and o.text and not o.rotated and o.rect.x0 < u.rect.x1 - 5
+          and o.rect.y0 > top and o.rect.y1 < bot and o.rect.x1 <= page_rect.x1 - 12]
+    near = 10 * max(u.size, 6.0)  # 이 문단 근처(위아래 글자 10줄 이내)의 표·구분선만 — 먼 곳의 전체 폭 띠는 제외
+    xs += [x1 for y, x0, x1 in (hedges or [])
+           if top < y < bot and x1 - x0 >= 0.4 * W and x0 < u.rect.x1 - 5 and x1 <= page_rect.x1 - 12
+           and u.rect.y0 - near < y < u.rect.y1 + near]
+    return max([u.rect.x1] + xs)
+
+
 def is_garbled_text(t: str) -> bool:
     """글자 코드표가 깨진 글꼴에서 나온 문자열: 영어 문서에 나올 일 없는 라틴 확장 문자(Ă ƌ ď Ž Ŷ ...)가
     3개 이상이고 글자 중 15% 이상 ('We reserve ƌŝŐŚƚƐ ĨŽƌ all ƚŚĞ ...', 'ZWd& ; ĂƌďŽŶͬ')."""
@@ -2068,12 +2084,19 @@ def _shrink_fit(text, font, width, height, start, lo, tol=0.35, hang=0.0, first_
 
 
 def fit_text(text, font, w0, h0, box_w, box_h, orig_size, cfg: Config, hang: float = 0.0, first_w: float = 0.0,
-             line_lim=None):
+             line_lim=None, fill_w: float = 0.0):
     """원래 박스 → 폭 확장 → 폭+높이 확장(셀 바닥/다음 글자 직전까지) 순서로 92%, 85%까지 축소해 시도,
     그래도 안 되면 확장 박스에서 하한(min_scale/min_size)까지 축소.
     반환: (크기, 줄 목록, 맞음여부, 사용폭)"""
     lo = min(orig_size, max(cfg.min_size, orig_size * cfg.min_scale))
     W, H = max(box_w, w0), max(box_h, h0)
+    if fill_w > w0:
+        # 일반 본문 문단: 원래 크기 그대로 단 오른쪽 끝까지 채워 원래 높이 안에 들어가면 그대로 쓴다
+        # (원문 줄 끝에서 일찍 끊겨 오른쪽이 비거나, 넓히기 전에 먼저 줄이고·아래로 밀리는 것 방지)
+        s, ls, ok = _shrink_fit(text, font, fill_w, h0, orig_size, orig_size, hang=hang, first_w=first_w,
+                                line_lim=line_lim)
+        if ok:
+            return s, ls, ok, fill_w
     for tier in (0.92, 0.85):  # 약간 축소 → 폭/높이 확장 → 조금 더 축소 순
         mid = max(lo, orig_size * tier)
         for w, h in ((w0, h0), (W, h0), (W, H)):
@@ -2581,6 +2604,10 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
 
     # 1) 배치 계산 (원본 위치/폭/높이 기준)
     plans = []
+    try:
+        img_rects = [fitz.Rect(i["bbox"]) for i in page.get_image_info()]
+    except Exception:  # noqa: BLE001
+        img_rects = []
     ink = None
     if any(u.source in ("ocr-page", "ocr-outline", "ocr-image") for u in todo):
         try:
@@ -2631,8 +2658,18 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             box_w = min(box_w, u.rect.width + 0.5)
         lim_fn = _obstacle_limit(u, box_w) if u.obstacles else None
         hang = u.hang if u.align == "left" and not u.leader else 0.0
+        fill_w = 0.0
+        if (not u.ocr and u.cell is None and u.align == "left" and not u.rotated and not u.obstacles
+                and not u.leader and not hang and not u.first_w and not u.tab):
+            cap = column_right(u, units, page.rect, hedges)
+            for im in img_rects:  # 오른쪽 그림 앞에서 멈춘다 (그림 위로 번지지 않게)
+                if im.x0 >= u.rect.x1 - 1 and min(im.y1, u.rect.y1 + u.size) - max(im.y0, u.rect.y0) > 0:
+                    cap = min(cap, im.x0 - 4)
+            fill_w = min(box_w, cap - u.rect.x0)
+            if fill_w <= u.rect.width + 2:
+                fill_w = 0.0
         size, lines, ok, _w = fit_text(u.ko, font, u.rect.width, u.rect.height, box_w,
-                                       bottom - u.rect.y0, base, cfg, hang, u.first_w, lim_fn)
+                                       bottom - u.rect.y0, base, cfg, hang, u.first_w, lim_fn, fill_w)
         # 배치도 줄바꿈 때와 같은 폭으로 아이콘 앞/뒤를 판단한다
         u._lim = (lambda k, sz, _f=lim_fn, _ww=_w: _f(k, sz, _ww)) if lim_fn else None
         u.used_size = size
