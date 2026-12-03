@@ -2777,7 +2777,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 3  # 2: 윤곽선 글자 OCR / 3: 인코딩 깨짐 유지·데이터시트 예외 보정·수치표 70%
+UNITS_CACHE_SCHEMA = 4  # 2: 윤곽선 글자 OCR / 3: 인코딩 깨짐 유지·데이터시트 예외 보정·수치표 70% / 4: 로고 제외
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
