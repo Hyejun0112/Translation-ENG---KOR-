@@ -1455,6 +1455,91 @@ def clean_ocr_image_text(t: str) -> str:
     return t.strip()
 
 
+def merge_image_cells(units: list) -> list:
+    """표 그림에서 같은 칸('Refractory Condition' / '& Operating Status')이 두 덩어리로 읽힌 것을 읽는 순서대로
+    하나로 합친다 → 따로 번역돼 칸 안에서 줄이 어긋나는 것을 막는다. 반환: 합쳐져 없어진 단위들."""
+    gone = []
+    groups: dict = {}
+    for u in units:
+        if u.cell is None:
+            continue
+        key = (u.page, round(u.cell.x0), round(u.cell.y0), round(u.cell.x1), round(u.cell.y1))
+        groups.setdefault(key, []).append(u)
+    for us in groups.values():
+        if len(us) < 2:
+            continue
+        us.sort(key=lambda u: (u.rect.y0, u.rect.x0))
+        head = us[0]
+        for v in us[1:]:
+            head.text = f"{head.text} {v.text}".strip()
+            head.rect |= v.rect
+            head.ocr_lines += v.ocr_lines
+            head.uls += v.uls
+            head.conf = min(head.conf, v.conf)
+            head.notes += [n for n in v.notes if n not in head.notes]
+            gone.append(v)
+    return gone
+
+
+_NUMTOK_RE = re.compile(r"^[^A-Za-z]*$|^[^A-Za-z]*\d|^(?:mm|cm|m|kg|bar|mbar|kPa|MPa|psi|°C|°F|h|min|s|L)\W*$", re.I)
+
+
+def split_numeric_image_unit(page, u, ocr) -> list:
+    """표 그림의 숫자 든 칸을 '글자 낱말 묶음' 단위로 쪼갠다. 숫자·부호·단위 낱말(<, 10, mm, 60%, ≤)은 단위로
+    만들지 않아 원본 그림 그대로 남고, 사이의 글자 묶음('Width', 'Residual thickness', 'or exposed stud pin')만
+    번역해 그 자리에 덮어 쓴다. 낱말 위치를 못 얻으면 [] (→ 칸 전체 원문 유지)."""
+    if ocr is None:
+        return []
+    box = (u.cell or u.rect) + (1.0, 1.0, -1.0, -1.0)
+    try:
+        import cv2  # noqa: PLC0415
+        dpi = ocr.dpi
+        gray = cv2.cvtColor(ocr.render(page, clip=box, dpi=dpi), cv2.COLOR_RGB2GRAY)
+        words = ocr._tess(gray, 6)
+    except Exception:  # noqa: BLE001
+        return []
+    sc = dpi / 72.0
+    ws = []
+    for w in words:
+        t = (w.text or "").strip()
+        if not t:
+            continue
+        r = fitz.Rect(box.x0 + w.x0 / sc, box.y0 + w.y0 / sc, box.x0 + w.x1 / sc, box.y0 + w.y1 / sc)
+        ws.append((r, t))
+    if not ws:
+        return []
+    ws.sort(key=lambda x: (round(x[0].y1 / max(u.size, 4.0)), x[0].x0))
+    segs, cur = [], []
+    for r, t in ws:
+        is_txt = not _NUMTOK_RE.match(t) and re.search(r"[A-Za-z]{2,}", t)
+        joinable = cur and re.fullmatch(r"[:/,&\-–]+", t)  # 낱말 사이 ':' '/' ',' 는 묶음에 포함
+        same_line = cur and abs(r.y1 - cur[-1][0].y1) < 0.6 * max(r.height, cur[-1][0].height)
+        if (is_txt or joinable) and (not cur or same_line):
+            cur.append((r, t))
+        else:
+            if cur:
+                segs.append(cur)
+            cur = [(r, t)] if is_txt else []
+    if cur:
+        segs.append(cur)
+    out = []
+    for sg in segs:
+        while sg and re.fullmatch(r"[:/,&\-–]+", sg[-1][1]):  # 끝에 남은 구두점은 원본 그대로
+            sg = sg[:-1]
+        if not sg or not re.search(r"[A-Za-z]{2,}", " ".join(t for _, t in sg)):
+            continue
+        rr = fitz.Rect(sg[0][0])
+        for r, _ in sg[1:]:
+            rr |= r
+        v = Unit(page=u.page, idx=0, rect=fitz.Rect(rr), text=clean_text(" ".join(t for _, t in sg)), size=u.size,
+                 color=0, bold=u.bold, origin_y=rr.y1 - 0.18 * rr.height, align="left", ocr=True, source="ocr-image",
+                 conf=u.conf, cell=rr + (-1.6, -1.6, 1.6, 1.6), fg=u.fg, bg=u.bg)
+        v.ocr_lines = [tuple(rr)]
+        v.notes = list(u.notes)
+        out.append(v)
+    return out
+
+
 def keep_image_numeric_cells(units: list) -> None:
     """표·문서 그림(저해상도 스크린샷)에서 숫자가 든 칸은 번역하지 않고 원본 그림 그대로 둔다.
     작은 부호(<, ≤, ≥)를 OCR 이 '=' 로 읽거나 빼먹어('Width < 10 mm' → 'Width = 10 mm') 점검 기준이
@@ -1468,6 +1553,21 @@ def keep_image_numeric_cells(units: list) -> None:
         if any(v.page == u.page and (v is u or (u.cell is not None and v.cell is not None and same(u.cell, v.cell)))
                and re.search(r"\d", v.text) for v in units):
             u.scope_keep = "그림 속 수치·부호 → 원문 유지 (OCR 오인식 위험, 필요하면 '수정 번역(입력)' 열에 입력)"
+
+
+def _page_char_boxes(page) -> list:
+    """쪽의 글자 하나하나 상자 (지우기 경계를 글자 단위로 정할 때)."""
+    out = []
+    try:
+        for bl in page.get_text("rawdict", flags=TEXT_FLAGS).get("blocks", []):
+            for ln in bl.get("lines", []):
+                for sp in ln.get("spans", []):
+                    for ch in sp.get("chars", []):
+                        if ch.get("c", "").strip():
+                            out.append(fitz.Rect(ch["bbox"]))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
 def is_garbled_text(t: str) -> bool:
@@ -2597,6 +2697,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     except Exception:  # noqa: BLE001
         page_words = []
     vclips: dict[int, list] = {}  # 문구별 줄마다 (위 한계, 아래 한계): 2차 지우기도 같은 한계를 지킨다
+    page_chars = None  # 글자 단위 상자 (필요할 때만 읽음)
     for u in todo:
         if not u.ocr:
             # 문구 전체 상자가 아니라 '원문 줄마다, 글자가 실제로 찍힌 영역'만 지운다
@@ -2623,7 +2724,23 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
                         inside = max(0.0, min(wr.x1, lr.x1) - max(wr.x0, lr.x0))
                         if inside >= 0.5 * wr.width:
                             continue
-                        if (wr.x0 + wr.x1) / 2 > (r.x0 + r.x1) / 2:
+                        right = (wr.x0 + wr.x1) / 2 > (r.x0 + r.x1) / 2
+                        # 띄어쓰기 없이 붙은 '⑥If' 처럼 낱말 하나가 줄 밖 기호와 이 줄 첫 글자를 함께 품으면,
+                        # 낱말 전체를 피하면 이 줄의 'If' 가 안 지워져 한글과 겹친다 → 글자 단위로 줄 밖 글자만 피한다
+                        if page_chars is None:
+                            page_chars = _page_char_boxes(page)
+                        chs = [c for c in page_chars if c.intersects(wr)
+                               and min(c.y1, lr.y1) - max(c.y0, lr.y0) > 0.3 * min(c.height, lr.height)]
+                        if chs:
+                            if right:
+                                out = [c for c in chs if (c.x0 + c.x1) / 2 > lr.x1 - 0.1]
+                                if out:
+                                    r.x1 = min(r.x1, min(c.x0 for c in out) - 0.1)
+                            else:
+                                out = [c for c in chs if (c.x0 + c.x1) / 2 < lr.x0 + 0.1]
+                                if out:
+                                    r.x0 = max(r.x0, max(c.x1 for c in out) + 0.1)
+                        elif right:
                             r.x1 = min(r.x1, wr.x0 - 0.1)
                         else:
                             r.x0 = max(r.x0, wr.x1 + 0.1)
@@ -2691,6 +2808,13 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         # 원문 글자 줄마다 덮는다 (문구 상자 전체를 칠하면, 상자가 그림까지 넓게 잡힌 경우 그림이 지워진다)
         src = [fitz.Rect(r) + (-1.2, -1.2, 1.2, 1.2) for r in u.ocr_lines] or [fitz.Rect(u.rect) + (-1.2, -1.2, 1.2, 1.2)]
         patches = src + [area + (-0.6, -0.6, 0.6, 0.6)] + [ul["rect"] + (-0.6, -0.6, 0.6, 0.6) for ul in u.uls]
+        if u.source == "ocr-image" and u.cell is not None:
+            # 표 그림 칸: OCR 줄 상자가 첫 글자를 덜 잡으면('during' 의 d) 글자 조각이 남는다 → 칸 안쪽 전체를 덮는다.
+            # 같은 칸에 번역 안 하는 다른 글이 있으면(원문 유지 칸) 덮지 않는다
+            inner = u.cell + (1.5, 1.5, -1.5, -1.5)
+            if not inner.is_empty and not any(v is not u and not v.ko and (v.rect & inner).get_area() > 0
+                                              for v in units):
+                patches.append(inner)
         for patch in patches:  # 원본 밑줄도 덮는다 (번역문 폭에 맞춰 4단계에서 다시 그림)
             if u.cell is not None:
                 patch &= (u.cell + (1.5, 1.5, -1.5, -1.5))
@@ -2823,7 +2947,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 6  # 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 8  # 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -3114,7 +3238,9 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 # (모음이 든 3글자 이상 낱말이 2개 미만이면서 신뢰도 78 미만 → 원본 그림 그대로 둔다)
                 good = [w for w in re.findall(r"[A-Za-z]{3,}", b.text) if re.search(r"[aeiouyAEIOUY]", w)]
                 if b.conf < 78 and len(good) < 2:
-                    continue
+                    # 표 그림의 칸 안 한 낱말('Required', 신뢰도 66)은 잡음이 아니다 → 60 이상이면 살린다
+                    if not (i in textimg_jobs and b.cell is not None and good and b.conf >= 60):
+                        continue
                 if b.cell is None and b.conf < 90 and len(re.sub(r"[^A-Za-z]", "", b.text)) < 3:
                     continue  # 표 밖에 홀로 있는 한두 글자 조각
                 u = block_to_unit(pno, b)
@@ -3132,6 +3258,20 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 per_page.setdefault(pno, []).append(u)
         for pno in {j[0] for j in (jobs[k] for k in outline_jobs)}:
             snap_outline_sizes(per_page.get(pno, []))
+        for u in merge_image_cells(img_units):  # 같은 칸에서 따로 읽힌 조각 → 하나로 (줄 어긋남 방지)
+            if u in per_page.get(u.page, []):
+                per_page[u.page].remove(u)
+            if u in img_units:
+                img_units.remove(u)
+        # 숫자가 든 칸: 저해상도 그림의 부호(<, ≤, ≥)는 OCR 로 믿을 수 없다 → 글자 부분만 번역하고
+        # 부호·숫자 부분은 원본 그림 픽셀 그대로 둔다 ('Width < 10 mm' → '폭' + 원본 '< 10 mm')
+        for u in [x for x in img_units if re.search(r"\d", x.text)]:
+            segs = split_numeric_image_unit(doc[u.page], u, ocr)
+            if segs:
+                per_page[u.page].remove(u)
+                img_units.remove(u)
+                per_page[u.page].extend(segs)
+                img_units.extend(segs)
         keep_image_numeric_cells(img_units)
     for pno in pages:
         mark_ocr_logos(per_page.get(pno, []), doc[pno].rect)
