@@ -78,7 +78,7 @@ def visually_same(a, b, dpi: int = 50, limit: int = 12) -> bool:
 
 def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                   src: Optional[Path] = None, pages: Optional[list[int]] = None,
-                  draw_delta: Optional[dict] = None) -> tuple[list[str], list]:
+                  draw_delta: Optional[dict] = None, strip_annots: bool = False) -> tuple[list[str], list]:
     """출력 PDF를 다시 열어 최종 검사. 반환: (경고 목록, [(항목, 결과, 상세)])"""
     warn: list[str] = []
     checks: list = []
@@ -135,6 +135,8 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                 ka = sorted(x.type[1] for x in (a.annots() or []))
                 kb = sorted(x.type[1] for x in (b.annots() or []))
                 n_annot += len(ka)
+                if strip_annots:  # '마크업 전부 지우기': 마크업은 0개, 링크는 원본 그대로여야 정상
+                    ka = [t for t in ka if t == "Widget"]
                 if ka != kb or len(a.get_links()) != len(b.get_links()):
                     annot_bad.append(pno + 1)
             checks.append(("페이지 순서", "OK" if not order_bad else "확인필요", "원본과 같은 순서로 저장"))
@@ -149,7 +151,8 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                 if draw_bad:
                     warn.append(f"선/도형 개수가 달라진 페이지(표·그림 확인): {draw_bad[:20]}")
             checks.append(("주석/링크 유지", "OK" if not annot_bad else "확인필요",
-                           f"Markup·스탬프 {n_annot}개 원본 그대로 (주석 안의 글자는 번역하지 않음)" if not annot_bad
+                           (f"Markup·스탬프 {n_annot}개 삭제(옵션), 링크 원본 그대로" if strip_annots
+                            else f"Markup·스탬프 {n_annot}개 원본 그대로 (주석 안의 글자는 번역하지 않음)") if not annot_bad
                            else f"주석/링크 개수 다름: {annot_bad[:20]}"))
             if annot_bad:
                 warn.append(f"주석(Markup/스탬프)·링크가 달라진 페이지: {annot_bad[:20]}")

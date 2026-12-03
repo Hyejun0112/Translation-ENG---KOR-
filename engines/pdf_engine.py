@@ -209,7 +209,10 @@ ZAPF_ASCII = {"l": "●", "m": "❍", "n": "■", "o": "❏", "p": "❐", "q": "
 SYMBOL_ASCII = {**dict(zip("abgdezhqiklmnxprstufcywjJDFGLPQSWXY",
                             "αβγδεζηθικλμνξπρστυφχψωϕϑΔΦΓΛΠΘΣΩΞΨ")), "o": "ο", "A": "Α", "B": "Β", "E": "Ε"}
 WINGDINGS_PUA = {0xF0A7: "▪", 0xF06E: "■", 0xF0FC: "✓", 0xF0D8: "➢", 0xF09F: "•", 0xF0B7: "•", 0xF06C: "●",
-                 0xF071: "❑", 0xF0A8: "◻", 0xF0E0: "→", 0xF076: "❖"}
+                 0xF071: "❑", 0xF0A8: "◻", 0xF0E0: "→", 0xF076: "❖",
+                 0xF0F0: "⇨", 0xF0FB: "✗", 0xF0FD: "☒", 0xF0FE: "☑", 0xF0E8: "➔", 0xF06F: "□"}
+# Wingdings 2 가 ASCII 코드로 찍힌 경우 ('R' = ☑ 체크된 상자, 'P' = ✓, 'O' = ✗)
+WINGDINGS2_ASCII = {"R": "☑", "P": "✓", "O": "✗"}
 
 
 ICON_RUN_RE = re.compile(r"[\ue000-\uf8ff]+(?:[ \u00a0]*\d{1,4}(?![\w.]))?")
@@ -343,6 +346,12 @@ def _fix_span(s: dict) -> dict:
     fl = (s.get("font") or "").lower().split("+")[-1]
     if "dingbat" in fl and any(c.isascii() and not c.isspace() for c in t):
         t = "".join(ZAPF_ASCII.get(c, c) for c in t)  # ZapfDingbats 'n' = ■, 'l' = ●, '4' = ✔
+    elif "wingdings2" in fl.replace(" ", "").replace("-", ""):
+        t = "".join(WINGDINGS2_ASCII.get(c, c) for c in t)
+    elif "wingding" in fl and any(" " < c < "\u0100" for c in t):
+        # Wingdings 가 사용자 정의 영역(U+F0xx) 대신 라틴 문자 코드로 찍힌 경우: 'ü' = ✓, 'ð' = ⇨ (참조 화살표)
+        # → 그대로 두면 한글 글꼴로 다시 그릴 때 'ü (ð 7.5.1절…' 처럼 엉뚱한 글자로 찍힌다
+        t = "".join(WINGDINGS_PUA.get(0xF000 + ord(c), c) if " " < c < "\u0100" else c for c in t)
     elif fl in ("symbol", "symbolmt", "symbol-regular") and any(c.isascii() and c.isalpha() for c in t):
         t = "".join(SYMBOL_ASCII.get(c, c) for c in t)  # Symbol 'm' = μ, 'W' = Ω, 'j' = φ
     if any(0xF000 <= ord(c) <= 0xF0FF for c in t):
@@ -1603,6 +1612,47 @@ DS_PROSE_REASON_RE = re.compile(
     r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|표 칸의 대문자 항목", re.I)
 # ('데이터시트/양식 페이지 (표제 'X')' 는 X 가 위 키워드일 때만 해당 — 표제가 'Certificates'·'P&ID' 면 제외)
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
+FORM_FIELD_RE = re.compile(r"^[^:]{1,45}:\s*[^:]{0,45}$")  # '칸 이름: 값' (값이 없어도 됨)
+SUBDOC_PAGE_RE = re.compile(r"\bPage\s*:?\s*(\d{1,3})\s*/\s*(\d{1,3})\b", re.I)
+
+
+def unify_subdoc_scopes(pages: list, per_page: dict, scopes: dict, doc) -> None:
+    """머리말에 'Page: k / N' 이 있고 머리말이 같은 연속 쪽(합본 안의 데이터시트 등)은 한 문서로 본다.
+    그중 한 쪽이라도 데이터시트/사양서 계열로 원문유지됐으면 묶음 전체를 같은 사유로 맞춘다
+    → 같은 문서 안에서 어떤 쪽은 머리 정보가 번역되고 어떤 쪽은 영어로 남는 일을 막는다
+    (같은 문서의 '앞뒤 쪽 원문유지'·'도면' 판정 쪽, 제목 키워드가 없어 통째 번역된 마지막 쪽 포함)."""
+    sig: dict = {}
+    for p in pages:
+        H = doc[p].rect.height
+        head = " ".join(u.text for u in per_page.get(p, []) if u.rect.y1 < doc[p].rect.y0 + 0.25 * H)
+        m = SUBDOC_PAGE_RE.search(head)
+        if not m:
+            continue
+        words = set(re.findall(r"[a-z]{3,}", SUBDOC_PAGE_RE.sub("", head).lower()))
+        sig[p] = (words, int(m.group(2)), int(m.group(1)))
+
+    def same(a, b):  # 머리말 낱말이 대부분 같다 (쪽 제목 'Data sheet'/'Speed curve' 정도만 달라도 같은 문서)
+        wa, wb = sig[a][0], sig[b][0]
+        return bool(wa and wb) and len(wa & wb) >= 0.7 * min(len(wa), len(wb)) and sig[a][1] == sig[b][1]
+
+    groups, cur = [], []
+    for p in pages:
+        if p in sig and cur and same(cur[-1], p) and sig[p][2] == sig[cur[-1]][2] + 1 and p == cur[-1] + 1:
+            cur.append(p)
+            continue
+        if len(cur) >= 2:
+            groups.append(cur)
+        cur = [p] if p in sig else []
+    if len(cur) >= 2:
+        groups.append(cur)
+    for g in groups:
+        ds = next((scopes[p][1] for p in g if not scopes[p][0] and DS_PROSE_REASON_RE.search(scopes[p][1] or "")), None)
+        if not ds:
+            continue
+        base = re.sub(r"\s*\(같은 문서.*$", "", ds)
+        for p in g:
+            if scopes[p][0] or not DS_PROSE_REASON_RE.search(scopes[p][1] or ""):
+                scopes[p] = (False, f"{base} (같은 문서 {sig[p][2]}/{sig[p][1]}쪽)")
 
 
 def _is_prose(u) -> bool:
@@ -1616,6 +1666,10 @@ def _is_prose(u) -> bool:
     if u.cell is not None or u.tkey:
         return len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 4
     ws = _WORD_RE.findall(u.text)
+    if FORM_FIELD_RE.match(u.text.strip()) and len(ws) <= 6 \
+            and len(re.findall(r"\b[a-z]{2,}\b", u.text.split(":", 1)[1])) < 2:
+        return False  # 양식 칸 이름('Customer item no.:', 'Communication dated: 12/06/2024'): 문장이 아니다
+        #             ('Note: Do not exceed limits.' 처럼 콜론 뒤가 문장이면 문장으로 본다)
     return len(ws) >= 3 and sum(1 for w in ws if w[0].islower()) >= 2
 
 
@@ -2279,6 +2333,22 @@ def detach_annotations(doc) -> dict:
         except Exception:  # noqa: BLE001
             continue
     return stash
+
+
+def strip_markup_annotations(doc) -> int:
+    """마크업 주석(Bluebeam 마크업·스탬프·메모·도형·밑줄 등)만 지운다. 링크(목차·상호참조)와 양식 입력란은 남긴다.
+    반환: 지운 개수."""
+    keep = {getattr(fitz, "PDF_ANNOT_LINK", 1), getattr(fitz, "PDF_ANNOT_WIDGET", 19)}
+    n = 0
+    for page in doc:
+        try:
+            for a in list(page.annots() or []):
+                if a.type[0] not in keep:
+                    page.delete_annot(a)
+                    n += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return n
 
 
 def restore_annotations(doc, stash: dict) -> None:
@@ -2984,7 +3054,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 8  # 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 12  # 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -3349,6 +3419,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         smooth_scopes(sorted(nb_pages), nb_scopes, nb_units)
         for p_ in pages:
             scopes[p_] = nb_scopes[p_]
+    if cfg.scope == "om":
+        unify_subdoc_scopes(pages, per_page, scopes, doc)
     for pno in pages:
         us = per_page[pno]
         ok, why = scopes[pno]
@@ -3444,6 +3516,8 @@ def fix_ocr_tokens(units: list[Unit], extra_text: str = "") -> int:
 # 밑줄 사이에 띄어쓰기가 낀 파일 이름('contents_Check valve_CSD'). 띄어쓰기 없는 'bk212_steamtrap_manual' 은
 # 보호 토큰으로 충분하므로(문장은 번역) 여기서는 보지 않는다
 FILE_NAME_LINE_RE = re.compile(r"[A-Za-z0-9]_[A-Za-z0-9][^_\n]* [^_\n]*_[A-Za-z0-9]")
+# 띄어쓰기 없이 밑줄 2개 이상으로 이은 이름 한 덩어리 ('100023-A1HLC++++-MDA3353_Cust_Cover')
+FILE_NAME_TOKEN_RE = re.compile(r"\S*[A-Za-z0-9]_[A-Za-z0-9]\S*_[A-Za-z0-9]\S*")
 
 
 def _looks_file_name(text: str) -> bool:
@@ -3457,6 +3531,10 @@ def _looks_file_name(text: str) -> bool:
     return unders >= 2 and unders * 2 >= len(words) - 1
 
 
+# 그림 속 힘·모멘트 기호 라벨만 있는 줄 ('My Mx', '[+] Fz', 'Fres d', 'Fx s'): 'My'가 영어 낱말처럼 보여도 기호
+SYMBOL_LABEL_RE = re.compile(r"(?:\[[+\-]\]\s*)?[A-Z](?:[xyz]|res|[0-9])\s?[sd]?(?:\s+[A-Z](?:[xyz]|res|[0-9])\s?[sd]?)*")
+
+
 def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
     m = LEADER_RE.match(u.text)
     if m and u.kind == "text":
@@ -3468,8 +3546,8 @@ def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
         return
     ptxt, tokens = protector.protect(u.text, tokenize_numbers=len(u.text) <= 80)
     u.ptxt, u.tokens = ptxt, tokens
-    if (not u.scope_keep and FILE_NAME_LINE_RE.search(u.text) and not re.search(r"[.!?:]\s+[A-Za-z]", u.text)
-            and _looks_file_name(u.text)):
+    if (not u.scope_keep and ((FILE_NAME_LINE_RE.search(u.text) and not re.search(r"[.!?:]\s+[A-Za-z]", u.text)
+                               and _looks_file_name(u.text)) or FILE_NAME_TOKEN_RE.fullmatch(u.text.strip()))):
         # 밑줄로 이어 쓴 파일/문서 이름('Table of contents_Check valve_CSD_Chemvalve_14628'):
         # 일부만 번역하면 '목차 contents_Check valve…' 처럼 깨지고 원래 이름으로 찾을 수도 없다 → 줄 전체 원문 유지
         u.scope_keep = "파일/문서 이름(밑줄 연결) → 원문 유지"
@@ -3478,7 +3556,7 @@ def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
         u.scope_keep = f"그림 속 아주 작은 글자({u.size:.1f}pt) → 원문 유지"
     if u.scope_keep:
         u.status = "SCOPE_KEEP"
-    elif u.symbol or not needs_translation(ptxt):
+    elif u.symbol or not needs_translation(ptxt) or SYMBOL_LABEL_RE.fullmatch(u.text.strip()):
         u.status = "KEEP"
     elif u.rotated and not (abs(u.dirn[0]) < 0.01 and abs(abs(u.dirn[1]) - 1.0) < 0.01):
         u.status = "ROTATED_SKIPPED"  # 90° 가 아닌 비스듬한 글자: 원본 그대로

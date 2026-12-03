@@ -120,6 +120,10 @@ from collections import Counter  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from typing import Optional  # noqa: E402
 
+# Bluebeam 마크업 요약 북마크 제목 (예: "User:홍길동[Power] Commented Page : 81")
+MARKUP_BOOKMARK_RE = re.compile(r"\bCommented\s+Page\s*:\s*\d+", re.I)
+
+
 import config  # noqa: E402
 from config import Config  # noqa: E402
 from engines.glossary_engine import (  # noqa: E402
@@ -128,7 +132,7 @@ from engines.glossary_engine import (  # noqa: E402
 from engines.pdf_engine import (  # noqa: E402
     Unit, build_fonts, build_ocr_engine, classify_unit, clean_text, describe_classes, detach_annotations, fitz,
     draw_layout_debug, parse_pages, prepare_units, remap_toc, render_page, restore_annotations, select_pages_safe,
-    save_pdf_safe,
+    save_pdf_safe, strip_markup_annotations,
 )
 from engines.qa_engine import load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
@@ -390,10 +394,21 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     # 북마크(목차): 전체 번역이면 모두, 일부 페이지만 번역하면 그 페이지의 북마크만 (새 쪽 번호로 다시 연결)
     sel = set(pages)
     toc = [t for t in doc.get_toc(simple=True) if cfg.pages is None or (t[2] - 1) in sel]
+    n_toc_dropped = 0
+    if cfg.strip_annots:
+        # Bluebeam 이 마크업마다 만든 북마크('User:홍길동[Power] Commented Page : 81')는 마크업과 함께 지운다
+        n_toc_dropped = sum(1 for t in toc if MARKUP_BOOKMARK_RE.search(t[1]))
+        toc = [t for t in toc if not MARKUP_BOOKMARK_RE.search(t[1])]
+        prev = 0
+        for t in toc:  # 지운 자리 때문에 수준이 갑자기 깊어지지 않게 (set_toc 조건)
+            t[0] = 1 if prev == 0 else min(max(1, t[0]), prev + 1)
+            prev = t[0]
     toc_units = []
     for lvl, title, pg in toc:
         tu = Unit(page=pg - 1, idx=-1, rect=fitz.Rect(), text=clean_text(title), size=0, color=0,
                   bold=False, origin_y=0, kind="toc", source="toc")
+        if MARKUP_BOOKMARK_RE.search(title):
+            tu.scope_keep = "마크업(코멘트) 북마크 → 원문 유지"  # 사람 이름·쪽 번호뿐, 번역할 내용 없음
         classify_unit(tu, protector, overrides)
         toc_units.append(tu)
     all_units = units + toc_units
@@ -480,10 +495,14 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 for u in us:
                     if u.ko:
                         u.notes.append(f"RENDER_FAILED: {e}")
-    if not cfg.strip_annots:
-        restore_annotations(doc, annot_stash)  # 기본: 마크업 복원. strip_annots 면 복원 생략 → 마크업 제거
+    restore_annotations(doc, annot_stash)  # 주석·링크 원본 그대로 복원
+    n_stripped = strip_markup_annotations(doc) if cfg.strip_annots else 0  # 옵션: 마크업만 삭제(링크·양식 유지)
+    if n_stripped:
+        print(f"  마크업 주석 {n_stripped}개 삭제 (링크·양식 입력란은 유지)")
     toc_new = [[lvl, (tu.ko or title), pg] for (lvl, title, pg), tu in zip(toc, toc_units)]
-    if cfg.pages is None and toc_units and any(t.ko for t in toc_units):
+    if n_toc_dropped:
+        print(f"  마크업 북마크 {n_toc_dropped}개 삭제")
+    if cfg.pages is None and (n_toc_dropped or (toc_units and any(t.ko for t in toc_units))):
         try:
             doc.set_toc(toc_new)
         except Exception as e:  # noqa: BLE001
@@ -515,7 +534,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     doc.close()
 
     # 최종 검사 + 로그
-    warns, checks = verify_output(dst, len(pages), translated_pages, src, pages, draw_delta)
+    warns, checks = verify_output(dst, len(pages), translated_pages, src, pages, draw_delta,
+                                  strip_annots=cfg.strip_annots)
     for w in warns:
         print(f"  ! 검사: {w}", file=sys.stderr)
     cnt = Counter(u.status for u in all_units)

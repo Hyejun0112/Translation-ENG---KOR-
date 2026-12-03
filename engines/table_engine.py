@@ -165,6 +165,11 @@ def x_ok(group: list[dict], b: dict) -> bool:
     if re.fullmatch(r"\(?\d{1,4}\)?\s?[*†‡]?", a["_text"].strip()):
         return False  # 부품 번호('70*', '239')만 있는 조각: 아래 줄은 옆 칸(부품명)의 둘째 줄이다
     if dx > 0:
+        at = a["_text"].strip()
+        if (a["bbox"][2] < b["bbox"][0] - 0.5 * size and re.search(r"[A-Za-z]{3,}", at)
+                and not at.endswith(":") and not a.get("_marker") and not BULLET_RE.match(at)):
+            # 왼쪽 여백의 항목 이름('Motor', 'Shaft coupling')만 있는 줄: 오른쪽 아래 줄은 옆 문단의 다음 줄이다
+            return False
         return dx <= 4.0 * size  # 글머리표/번호/'NOTE:' 뒤 내어쓰기
     first_bullet = bool(group[0].get("_marker") or BULLET_RE.match(group[0]["_text"]))
     mx = group[0].get("_marker_x0")
