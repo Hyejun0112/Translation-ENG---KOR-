@@ -1350,6 +1350,7 @@ def outlined_text_regions(page, words: Optional[list] = None, min_main: int = 6)
     except Exception:  # noqa: BLE001
         return []
     main, tiny = [], []
+    dark: list = []  # 검정 계열 글자 상자 (로고·브랜드 문구 구분용)
     for d in drawings:
         if d.get("fill") is None:
             continue
@@ -1359,6 +1360,10 @@ def outlined_text_regions(page, words: Optional[list] = None, min_main: int = 6)
         if any(r.intersects(w) for w in words):
             continue
         (main if r.height >= 2.5 else tiny).append(fitz.Rect(r))
+        if r.height >= 2.5:
+            fill = d.get("fill") or ()
+            if fill and max(fill[:3]) <= 0.25:
+                dark.append(fitz.Rect(r))
     if len(main) < min_main:
         return []
     lines: list[dict] = []
@@ -1412,7 +1417,14 @@ def outlined_text_regions(page, words: Optional[list] = None, min_main: int = 6)
                     break
             if merged:
                 break
-    return [r + (-1.5, -1.5, 1.5, 1.5) for r in rects]
+    out = []
+    for r in rects:
+        # 본문 윤곽선 글자는 검정. 회색·브랜드 색이 섞인 영역은 로고·슬로건·인증 마크
+        # ('Part of your business', 'DNVGL.COM/AF') → 번역해서 덮으면 로고가 망가지므로 제외
+        n = sum(1 for g in main if r.contains(g))
+        if n and sum(1 for g in dark if r.contains(g)) >= 0.85 * n:
+            out.append(r + (-1.5, -1.5, 1.5, 1.5))
+    return out
 
 
 def is_garbled_text(t: str) -> bool:
