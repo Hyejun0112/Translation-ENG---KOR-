@@ -421,6 +421,9 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 if hit is not None and doc_terms and any(ko not in hit for en, ko, note in tgloss.find(u.text)
                                                           if note == "문서 용어(자동)"):
                     hit = None  # 예전 번역이 문서 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
+                # (예전엔 아래 두 줄이 위 if 안에 들어가 있어, 다시 번역해야 할 문구가 '번역 없음'인 채
+                #  FROM_TM 으로 표시돼 API 번역에서 빠지고 영어로 남았다 — 배치 실행에서 누락의 주원인)
+                if hit is not None:
                     u.ko, u.status = hit, "FROM_TM"
                     from_tm += 1
     pending = list(dict.fromkeys(u.ptxt for u in all_units if u.status == "PENDING"))

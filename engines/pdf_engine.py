@@ -1415,13 +1415,22 @@ def outlined_text_regions(page, words: Optional[list] = None, min_main: int = 6)
     return [r + (-1.5, -1.5, 1.5, 1.5) for r in rects]
 
 
+def is_garbled_text(t: str) -> bool:
+    """글자 코드표가 깨진 글꼴에서 나온 문자열: 영어 문서에 나올 일 없는 라틴 확장 문자(Ă ƌ ď Ž Ŷ ...)가
+    3개 이상이고 글자 중 15% 이상 ('We reserve ƌŝŐŚƚƐ ĨŽƌ all ƚŚĞ ...', 'ZWd& ; ĂƌďŽŶͬ')."""
+    ext = len(re.findall(r"[\u0100-\u024f]", t))
+    letters = len(re.findall(r"[A-Za-z\u00c0-\u024f]", t))
+    return ext >= 3 and ext >= 0.15 * max(1, letters)
+
+
 OCR_GE_RE = re.compile(r"(?<![\w.,])2\s(?=\d{1,3}(?:[.,]\d+)?\s?%)")  # OCR 'x 2 85%' → '≥ 85%'
 
 # 데이터시트/사양서 계열로 원문유지된 페이지만 '설명 문장은 번역' 예외 대상.
 # (목록·BOM·인증서·보고서·도면 계열은 지금처럼 페이지 통째로 원문 유지)
 DS_PROSE_REASON_RE = re.compile(
     r"data\s*sheets?|instrument\s+specification|specification\s+sheet|technical\s+data|performance\s+data|"
-    r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|데이터시트/양식", re.I)
+    r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|표 칸의 대문자 항목", re.I)
+# ('데이터시트/양식 페이지 (표제 'X')' 는 X 가 위 키워드일 때만 해당 — 표제가 'Certificates'·'P&ID' 면 제외)
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 
 
@@ -2756,7 +2765,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 2  # 2: 윤곽선 글자 OCR 추가
+UNITS_CACHE_SCHEMA = 3  # 2: 윤곽선 글자 OCR / 3: 인코딩 깨짐 유지·데이터시트 예외 보정·수치표 70%
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -3092,6 +3101,10 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 u.scope_keep = why
             elif cfg.scope != "om":
                 u.scope_keep = ""
+            if not u.scope_keep and not u.ocr and is_garbled_text(u.text):
+                # 글자 코드표가 깨진 글꼴: 화면엔 정상이지만 추출하면 'ĂƌďŽŶ' 같은 문자 → 다시 그리면 깨진 글자가
+                # 그대로 찍힌다. 손대지 않으면 원본 글꼴로 정상 표시되므로 원문 유지
+                u.scope_keep = "글자 인코딩 깨짐(원본 글꼴) → 원문 유지"
             all_units.append(u)
     # 보호 토큰화 직전 상태(파일·설정만으로 결정됨)를 캐시에 저장 → 다음 실행에서 분석을 건너뛴다.
     # (classify_unit/fix_ocr_tokens 는 _finalize_units 에서 매번 새로 실행 → 용어집·수정번역 즉시 반영)
