@@ -1427,6 +1427,49 @@ def outlined_text_regions(page, words: Optional[list] = None, min_main: int = 6)
     return out
 
 
+def text_image_regions(page, min_white: float = 0.6) -> list:
+    """표·문서를 스크린샷으로 붙인 큰 그림: 폭 25%·높이 8% 이상이고 흰 배경이 60% 이상.
+    현장 사진은 흰 배경이 0~45% 라 제외된다 (내화물 정비 매뉴얼: 점검표 82%·70%, 사진 0~45%)."""
+    out = []
+    W, H = page.rect.width, page.rect.height
+    for im in page.get_image_info():
+        r = fitz.Rect(im["bbox"]) & page.rect
+        if r.is_empty or r.width < 0.25 * W or r.height < 0.08 * H:
+            continue
+        try:
+            s = page.get_pixmap(clip=r, dpi=40, colorspace=fitz.csGRAY).samples
+        except Exception:  # noqa: BLE001
+            continue
+        if s and sum(s.count(bytes([v])) for v in range(225, 256)) >= min_white * len(s):
+            out.append(r)
+    return out
+
+
+def clean_ocr_image_text(t: str) -> str:
+    """표 스크린샷 OCR 잡음 정리: 칸 테두리선을 읽은 '|', 물음표 앞 따옴표('operation’?'), 괄호 '{'."""
+    t = re.sub(r"^[\s|]+|[\s|]+$", "", t)
+    t = re.sub(r"\s*\|\s*", " ", t) if t.count("|") == 1 else t
+    t = re.sub(r"[’'`‘]\s*\?", "?", t)
+    if "{" in t and "}" not in t:  # 짝 없는 '{' 는 '(' 오인식: 이미 여는 괄호가 충분하면 지운다
+        t = t.replace("{", "(" if t.count("(") < t.count(")") else "")
+    return t.strip()
+
+
+def keep_image_numeric_cells(units: list) -> None:
+    """표·문서 그림(저해상도 스크린샷)에서 숫자가 든 칸은 번역하지 않고 원본 그림 그대로 둔다.
+    작은 부호(<, ≤, ≥)를 OCR 이 '=' 로 읽거나 빼먹어('Width < 10 mm' → 'Width = 10 mm') 점검 기준이
+    틀리게 번역될 위험이 있다. 같은 칸의 다른 줄도 함께 원문 유지(한 칸 안에서 한글·영어 섞임 방지)."""
+    def same(a, b) -> bool:  # 같은 칸: 칸 경계가 거의 같다 (겹친 넓이가 둘 다의 80% 이상)
+        i = (a & b).get_area()
+        return i > 0.8 * a.get_area() and i > 0.8 * b.get_area()
+
+    for u in units:
+        box = u.cell or u.rect
+        if any(v.page == u.page and (v is u or (u.cell is not None and v.cell is not None and same(u.cell, v.cell)))
+               and re.search(r"\d", v.text) for v in units):
+            u.scope_keep = "그림 속 수치·부호 → 원문 유지 (OCR 오인식 위험, 필요하면 '수정 번역(입력)' 열에 입력)"
+
+
 def is_garbled_text(t: str) -> bool:
     """글자 코드표가 깨진 글꼴에서 나온 문자열: 영어 문서에 나올 일 없는 라틴 확장 문자(Ă ƌ ď Ž Ŷ ...)가
     3개 이상이고 글자 중 15% 이상 ('We reserve ƌŝŐŚƚƐ ĨŽƌ all ƚŚĞ ...', 'ZWd& ; ĂƌďŽŶͬ')."""
@@ -1595,7 +1638,7 @@ def mark_ocr_logos(units: list[Unit], page_rect) -> None:
     로고: 쪽 위 18% 또는 아래 12% 안, 1~2낱말, 그 쪽 OCR 글자 크기 중앙값의 2배 이상인 블록이
     서로 상자가 겹치게 쌓여 있다 (예: 'Minebea' 와 'intec' 이 한 덩어리 로고) → 번역하면 서로 겹치고 로고가 망가진다.
     큰 쪽 제목('Standard specifications')은 홀로 있으므로 해당하지 않는다."""
-    ocr = [u for u in units if u.source in ("ocr-page", "ocr-outline") and u.size]
+    ocr = [u for u in units if u.source in ("ocr-page", "ocr-outline", "ocr-image") and u.size]
     if len(ocr) < 3:
         return
     sizes = sorted(u.size for u in ocr)
@@ -2439,7 +2482,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     # 1) 배치 계산 (원본 위치/폭/높이 기준)
     plans = []
     ink = None
-    if any(u.source in ("ocr-page", "ocr-outline") for u in todo):
+    if any(u.source in ("ocr-page", "ocr-outline", "ocr-image") for u in todo):
         try:
             ink = InkMap(page)  # 리댁션/패치 전 원본 이미지 기준
         except Exception:  # noqa: BLE001
@@ -2462,7 +2505,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         fname = "OMKOB" if use_bold else "OMKO"
         left, right = free_span(u, units, vedges, page.rect)
         bgv = None
-        if ink is not None and u.source in ("ocr-page", "ocr-outline") and u.cell is None:
+        if ink is not None and u.source in ("ocr-page", "ocr-outline", "ocr-image") and u.cell is None:
             # 스캔 쪽: 옆의 로고/그림/선 위로 번역문이 번지지 않게 빈 배경까지만 넓힌다
             bg = tuple(u.bg) if u.bg else (1, 1, 1)
             bgv = int(round(255 * (0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2])))
@@ -2780,7 +2823,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 5  # 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 6  # 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -2958,6 +3001,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     classes: dict[int, str] = {}
     jobs = []
     outline_jobs: set = set()  # 윤곽선 글자 영역 OCR 작업 번호
+    textimg_jobs: set = set()  # 표·문서 그림 OCR 작업 번호
+    img_units: list = []  # 표·문서 그림에서 읽은 문구
     t_start = time.time()
     for k, pno in enumerate(pages, 1):
         page = doc[pno]
@@ -3023,6 +3068,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         if ocr_ok:
             # 윤곽선(벡터 도형)으로 그려진 글자: 텍스트 추출에 안 잡혀 번역이 빠지므로 그 영역만 OCR 한다.
             # 제외 영역은 문구 상자가 아니라 '낱말' 상자로 준다 (문단 상자가 중간의 윤곽선 줄까지 덮는 경우가 있음)
+            pwords: list = []
             try:
                 pwords = [fitz.Rect(w[:4]) for w in page.get_text("words")]
                 regs = outlined_text_regions(page, pwords)
@@ -3038,11 +3084,27 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                     jobs.append((pno, "page", clip, excl))
             except Exception as e:  # noqa: BLE001
                 print(f"  ! p.{pno + 1} 윤곽선 글자 검출 실패: {e}", file=sys.stderr)
+            # 표·문서를 통째로 찍어 붙인 그림(점검표 스크린샷 등): 흰 배경 위주인 큰 그림만 OCR 한다.
+            # 사진(흰 배경 적음)은 건드리지 않고, 글자가 적은 도식은 OCR 뒤 낱말 수로 다시 거른다.
+            try:
+                fig_rects = [fitz.Rect(j[2]) for j in jobs if j[0] == pno and j[1] == "figure"]
+                for r in text_image_regions(page):
+                    if any((r & f).get_area() > 0.8 * r.get_area() for f in fig_rects):
+                        continue  # '그림 속 글자 번역' 옵션으로 이미 OCR 하는 그림
+                    textimg_jobs.add(len(jobs))
+                    jobs.append((pno, "page", r, [tuple(w) for w in pwords if w.intersects(r)]))
+            except Exception as e:  # noqa: BLE001
+                print(f"  ! p.{pno + 1} 표 그림 검출 실패: {e}", file=sys.stderr)
     if fhash:  # 페이지별 분석을 모두 통과 → "분석 중" 기록 해제 (크래시 아님)
         _analyze_inflight_clear(fhash)
     n_fig = sum(1 for j in jobs if j[1] == "figure")
     if jobs:
         res = run_ocr_jobs(doc, jobs, ocr, cache, fhash, cfg, label=label)
+        for i in textimg_jobs:  # 글자가 적은 그림(도식·사진 라벨)은 버린다 → 원본 그림 그대로
+            nw = sum(len([w for w in re.findall(r"[A-Za-z]{3,}", b.text) if re.search(r"[aeiouyAEIOUY]", w)])
+                     for b in res.get(i, []) if b.conf >= 75)
+            if nw < 15:
+                res[i] = []
         for i, (pno, mode, clip, excl) in enumerate(jobs):
             if mode == "words":
                 assign_ocr_words(per_page.get(pno, []), res.get(i, []))
@@ -3061,9 +3123,16 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                     if not re.search(r"[A-Za-z]{2,}", b.text):
                         continue  # 윤곽선 영역에서 낱말이 안 나옴(숫자/그림 조각) → 원본 그대로
                     u.source = "ocr-outline"  # 텍스트층이 없는 자리 → 리댁션 없이 패치로만 덮는다
+                elif i in textimg_jobs:
+                    u.source = "ocr-image"  # 표·문서 그림: 그림 위에 패치로 덮는다
+                    u.text = clean_ocr_image_text(u.text)
+                    if not u.text:
+                        continue
+                    img_units.append(u)
                 per_page.setdefault(pno, []).append(u)
         for pno in {j[0] for j in (jobs[k] for k in outline_jobs)}:
             snap_outline_sizes(per_page.get(pno, []))
+        keep_image_numeric_cells(img_units)
     for pno in pages:
         mark_ocr_logos(per_page.get(pno, []), doc[pno].rect)
     all_units: list[Unit] = []
@@ -3171,7 +3240,7 @@ def fix_ocr_tokens(units: list[Unit], extra_text: str = "") -> int:
 
     n = 0
     for u in units:
-        if not (u.ocr or u.source in ("native-ocr", "ocr-page", "ocr-figure", "ocr-outline")):
+        if not (u.ocr or u.source in ("native-ocr", "ocr-page", "ocr-figure", "ocr-outline", "ocr-image")):
             continue
         changes = []
 
