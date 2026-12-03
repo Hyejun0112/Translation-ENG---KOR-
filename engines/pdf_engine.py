@@ -1447,12 +1447,15 @@ _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 
 
 def _is_prose(u) -> bool:
-    """표 칸이 아닌 '문장': 3낱말 이상이고 소문자로 시작하는 낱말이 2개 이상 (DIN EN 1092-1, Steel, EPDM 같은
-    코드·짧은 항목·대문자 라벨은 해당 없음)."""
-    if u.cell is not None or u.tkey or u.rotated or u.kind != "text":
+    """'문장': 3낱말 이상이고 소문자로 시작하는 낱말이 2개 이상 (DIN EN 1092-1, Steel, EPDM 같은
+    코드·짧은 항목·대문자 라벨은 해당 없음). 표 칸은 다른 표 규칙과 같은 기준(소문자 낱말 4개 이상)일 때만
+    ('* Suggested materials after 2 years service' 같은 표 아래 각주, 표 안 설명 칸)."""
+    if u.rotated or u.kind != "text":
         return False
     if re.search(r"www\.|https?://|@\w", u.text, re.I):
         return False  # 머리말·바닥글의 URL·이메일 줄
+    if u.cell is not None or u.tkey:
+        return len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 4
     ws = _WORD_RE.findall(u.text)
     return len(ws) >= 3 and sum(1 for w in ws if w[0].islower()) >= 2
 
@@ -2777,7 +2780,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 4  # 2: 윤곽선 글자 OCR / 3: 인코딩 깨짐 유지·데이터시트 예외 보정·수치표 70% / 4: 로고 제외
+UNITS_CACHE_SCHEMA = 5  # 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
