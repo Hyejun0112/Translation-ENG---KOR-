@@ -403,6 +403,10 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
             n_real = sum(1 for x in cur if x["text"].strip())
             bullet = not segs and n_real == 1 and bool(BULLET_CH_RE.match(last["text"].strip()))
             col = gap > 0.3 * size and sum(1 for c in (cols or []) if abs(nx - c) < 0.6) >= 2
+            if col and not segs and n_real == 1 and MARKER_RE.match(last["text"].strip()):
+                # 번호 항목('4. Gently drive …')의 둘째·셋째 줄이 글자 시작 위치에 맞춰 내어 쓴 것: 열이 아니다
+                # (나누면 번호만 원문 글꼴·크기로 남아 다른 번호보다 커 보인다)
+                col = False
             # 문장 중간의 아이콘(키 모양·소프트키 그림)이 사이에 있으면 열이 아니라 한 문장: 나누지 않는다
             # (번역문은 mark_inline_icons 로 등록된 아이콘 자리를 피해 줄을 바꾼다)
             ic = None
@@ -511,12 +515,19 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
     if not text:
         return None
     w = Counter()
+    alnum = Counter()  # 굵기 비율은 글자·숫자로만 센다 ('::Data Sheet:: | ::Chapter 3:' 의 일반체 기호는 빼고)
     for ln in g:
         for s in ln["spans"]:
             if s["text"].strip():
                 bold = bool(s["flags"] & 16) or "bold" in s["font"].lower()
                 w[(round(s["size"], 1), s["color"], bold)] += len(s["text"].strip())
+                alnum[bold] += sum(1 for ch in s["text"] if ch.isalnum())
     (size, color, bold), _ = w.most_common(1)[0]
+    if bold:
+        # 앞머리만 굵은 문장('For version with one mechanical seal only: Slide thrower …'): 번역하면 어순이 바뀌어
+        # 굵은 부분만 따로 표시할 수 없다 → 거의 전부 굵을 때만 굵게 (아니면 문장 전체가 굵어 보인다)
+        if alnum[True] < 0.8 * (alnum[True] + alnum[False]):
+            bold = False
     first = g[0]["spans"][0]
     rotated = any(abs(ln["dir"][0]) < 0.99 for ln in g)
     align = "left"
@@ -3054,7 +3065,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 12  # 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 14  # 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
