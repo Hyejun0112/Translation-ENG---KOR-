@@ -79,7 +79,7 @@ def visually_same(a, b, dpi: int = 50, limit: int = 12) -> bool:
 def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                   src: Optional[Path] = None, pages: Optional[list[int]] = None,
                   draw_delta: Optional[dict] = None, strip_annots: bool = False,
-                  img_delta: Optional[dict] = None) -> tuple[list[str], list]:
+                  img_delta: Optional[dict] = None, draw_removed: Optional[dict] = None) -> tuple[list[str], list]:
     """출력 PDF를 다시 열어 최종 검사. 반환: (경고 목록, [(항목, 결과, 상세)])"""
     warn: list[str] = []
     checks: list = []
@@ -127,10 +127,17 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                 # 선/도형(표 괘선·그림의 선·박스)이 하나도 빠지지 않았는지: 개수 변화는 다시 그린 밑줄만큼만 허용
                 if draw_delta is not None:
                     try:
-                        def ndraw(pg):  # 쪽 밖의 보이지 않는 선(글자 외곽선 굵기 고정용)은 세지 않는다
-                            return sum(1 for d_ in pg.get_cdrawings() if fitz.Rect(d_["rect"]).intersects(pg.rect + (-50, -50, 50, 50)))
-                        na, nb = ndraw(a), ndraw(b)
-                        if nb - na != draw_delta.get(pno, 0) and not visually_same(a, b):
+                        def sig(pg):  # 쪽 안의 선·도형 (쪽 밖의 보이지 않는 선 = 글자 외곽선 굵기 고정용은 제외)
+                            c = Counter()
+                            for d_ in pg.get_cdrawings():
+                                r_ = fitz.Rect(d_["rect"])
+                                if r_.intersects(pg.rect + (-50, -50, 50, 50)):
+                                    c[(round(r_.x0), round(r_.y0), round(r_.x1), round(r_.y1), d_.get("type"))] += 1
+                            return c
+                        # 원본의 선·도형이 결과에 그대로 있는지 하나씩 비교 (새로 그린 배경 패치·밑줄은 '추가'라 상관없음).
+                        # 빠진 것이 프로그램이 일부러 지운 수(원래 밑줄·네모 번호 테두리·마크업)보다 많으면 확인필요
+                        lost = sum((sig(a) - sig(b)).values())
+                        if lost > (draw_removed or {}).get(pno, 0) and not visually_same(a, b):
                             draw_bad.append(pno + 1)
                     except Exception:  # noqa: BLE001
                         pass
@@ -149,8 +156,8 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                            "페이지별 이미지 개수 동일" if not img_bad else f"이미지 개수 다름: {img_bad[:20]}"))
             if draw_delta is not None:
                 checks.append(("표 괘선/도형 유지", "OK" if not draw_bad else "확인필요",
-                               "페이지별 선·도형 개수 동일 (밑줄은 번역문 폭에 맞춰 다시 그림)" if not draw_bad
-                               else f"선/도형 개수 다름: {draw_bad[:20]}"))
+                               "원본의 선·도형이 모두 그대로 있음 (밑줄은 번역문 폭에 맞춰 다시 그림)" if not draw_bad
+                               else f"원본 선/도형이 빠진 쪽: {draw_bad[:20]}"))
                 if draw_bad:
                     warn.append(f"선/도형 개수가 달라진 페이지(표·그림 확인): {draw_bad[:20]}")
             checks.append(("주석/링크 유지", "OK" if not annot_bad else "확인필요",

@@ -499,6 +499,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     translated_pages: set[int] = set()
     draw_delta: dict[int, int] = {}  # 페이지별 선/도형 개수 변화 예상값 (밑줄 다시 그리기 등)
     img_delta: dict[int, int] = {}   # 페이지별 그림 개수 변화 예상값 (평면화 마크업의 서명 그림 삭제)
+    draw_removed: dict[int, int] = {}  # 페이지별 일부러 지운 선·도형 수 (원래 밑줄·네모 번호 테두리·마크업)
     # 페이지에 평면화돼 박힌 검토 마크업(의견 상자·서명·날짜): 렌더링 전에 위치를 찾아 둔다 (옵션일 때 삭제)
     flat_mk = {}
     if cfg.strip_annots:
@@ -518,6 +519,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
             try:
                 st = render_page(doc[pno], us, fonts, cfg) or {}
                 draw_delta[pno] = st.get("drawn", 0) - st.get("ul_removed", 0)
+                draw_removed[pno] = st.get("ul_removed", 0)
                 if any(u.ko for u in us):
                     translated_pages.add(pno)
             except Exception as e:  # noqa: BLE001
@@ -553,6 +555,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
             nd1, ni1 = _counts(doc[pno])
             if nd0 != nd1:
                 draw_delta[pno] = draw_delta.get(pno, 0) - (nd0 - nd1)
+                draw_removed[pno] = draw_removed.get(pno, 0) + max(0, nd0 - nd1)
             if ni0 != ni1:
                 img_delta[pno] = ni0 - ni1
         except Exception:  # noqa: BLE001
@@ -595,7 +598,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
 
     # 최종 검사 + 로그
     warns, checks = verify_output(dst, len(pages), translated_pages, src, pages, draw_delta,
-                                  strip_annots=cfg.strip_annots, img_delta=img_delta)
+                                  strip_annots=cfg.strip_annots, img_delta=img_delta, draw_removed=draw_removed)
     for w in warns:
         print(f"  ! 검사: {w}", file=sys.stderr)
     cnt = Counter(u.status for u in all_units)
@@ -613,7 +616,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     for u in units:
         if u.scope_keep or u.kind != "text":
             continue
-        sentence = len(re.findall(r"\b[a-z]{3,}\b", u.text)) >= 3
+        # 원문에 이미 한글이 있는 줄(한·영 병기 목차 '1. 개요 (Overview) --- 3')은 번역이 원문과 같아도 누락이 아니다
+        sentence = len(re.findall(r"\b[a-z]{3,}\b", u.text)) >= 3 and not re.search(r"[가-힣]", u.text)
         render_failed = any(n.startswith("RENDER_FAILED") for n in u.notes)
         if ((u.status in ("FAILED", "PENDING", "FROM_TM") and not u.ko) or (u.status == "UNCHANGED" and sentence)
                 or render_failed):

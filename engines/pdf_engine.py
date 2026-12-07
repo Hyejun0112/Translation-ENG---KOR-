@@ -339,12 +339,18 @@ def split_icon_spans(page, d: dict) -> None:
             ln["spans"] = new
 
 
+RKSJ_UNIT_FIX = {"\u060f": "MΩ", "\u060e": "kΩ"}
+
+
 def _fix_span(s: dict) -> dict:
     """글자 조각 보정: (1) Symbol/Wingdings 사용자 정의 글자를 표준 글자로,
     (2) 앞쪽 공백(스페이스로 들여쓴 줄, '•' 뒤의 공백)만큼 시작 위치를 오른쪽으로 옮긴다
         → 번역문이 들여쓰기 없이 왼쪽으로 당겨지지 않게"""
     t = s["text"]
     fl = (s.get("font") or "").lower().split("+")[-1]
+    if ("rksj" in fl or "90ms" in fl) and any(c in RKSJ_UNIT_FIX for c in t):
+        # 일본어 CID 글꼴(HYGoThic-Medium-90msp-RKSJ)의 단위 기호가 아랍 문자 코드로 읽힌다: '؏' = ㏁(MΩ), '؎' = ㏀(kΩ)
+        t = "".join(RKSJ_UNIT_FIX.get(c, c) for c in t)
     if "dingbat" in fl and any(c.isascii() and not c.isspace() for c in t):
         t = "".join(ZAPF_ASCII.get(c, c) for c in t)  # ZapfDingbats 'n' = ■, 'l' = ●, '4' = ✔
     elif "wingdings2" in fl.replace(" ", "").replace("-", ""):
@@ -535,11 +541,10 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
                 w[(round(s["size"], 1), s["color"], bold)] += len(s["text"].strip())
                 alnum[bold] += sum(1 for ch in s["text"] if ch.isalnum())
     (size, color, bold), _ = w.most_common(1)[0]
-    if bold:
-        # 앞머리만 굵은 문장('For version with one mechanical seal only: Slide thrower …'): 번역하면 어순이 바뀌어
-        # 굵은 부분만 따로 표시할 수 없다 → 거의 전부 굵을 때만 굵게 (아니면 문장 전체가 굵어 보인다)
-        if alnum[True] < 0.8 * (alnum[True] + alnum[False]):
-            bold = False
+    if alnum[True] + alnum[False]:
+        # 굵기는 글자·숫자로만 정한다: 앞머리만 굵은 문장('For version … only: Slide thrower …')은 보통 글씨,
+        # 굵은 제목 뒤 보통 글씨 점선('2. Safety Instructions……')은 굵은 글씨 (점선 개수에 끌려가지 않게)
+        bold = alnum[True] >= 0.8 * (alnum[True] + alnum[False])
     first = g[0]["spans"][0]
     rotated = any(abs(ln["dir"][0]) < 0.99 for ln in g)
     align = "left"
@@ -1211,6 +1216,71 @@ def split_heading_number_spans(page, d: dict) -> None:
             ln["spans"] = [a, b2] + spans[1:]
 
 
+def drop_hidden_spans(page, d: dict) -> int:
+    """다른 불투명 도형(흰 상자 등)에 완전히 덮여 화면에 안 보이는 글자를 추출에서 뺀다.
+    문서를 고칠 때 예전 글('14.9 HLE5 …')을 흰 상자로 가리고 새 글('14.9.2 HLE6 …')을 위에 쓴 쪽:
+    가려진 글까지 번역하면 번역문이 맨 위에 그려져 두 번역이 겹쳐 보인다. 반환: 뺀 조각 수."""
+    def cover_box(x) -> bool:
+        """글자를 가리는 상자: 아주 밝은 색(흰색·연회색·연한 바탕색) 불투명 '사각형 하나'.
+        (노란 형광펜은 비쳐 보이고, 표 괘선 묶음은 외곽 상자만 크지 실제로는 가는 선이라 제외)"""
+        f = x.get("fill")
+        if f is None or len(f) < 3 or (x.get("fill_opacity") not in (None, 1, 1.0) and x.get("fill_opacity", 1) < 0.99):
+            return False
+        if min(f[:3]) < 0.85:  # 흰색·연회색·아주 연한 바탕색(연하늘 상자) - 노란 형광펜(파랑 0)은 제외
+            return False
+        items = x.get("items") or []
+        if not items or len(items) > 1 or items[0][0] not in ("re", "qu"):
+            return False
+        return abs(fitz.Rect(x["rect"])) <= 0.3 * abs(page.rect)
+
+    try:
+        fills = [x for x in page.get_drawings() if cover_box(x)]
+    except Exception:  # noqa: BLE001
+        return 0
+    if not fills or len(fills) > 6000:
+        return 0
+    try:
+        trace = page.get_texttrace()
+    except Exception:  # noqa: BLE001
+        return 0
+    hidden = []
+    for t in trace:
+        r = fitz.Rect(t["bbox"])
+        if r.is_empty or abs(r) <= 0:
+            continue
+        sq = t.get("seqno", -1)
+        if any(x.get("seqno", -1) > sq and abs(fitz.Rect(x["rect"]) & r) >= 0.85 * abs(r) for x in fills
+               if fitz.Rect(x["rect"]).intersects(r)):
+            txt = re.sub(r"\s+", "", "".join(chr(c[0]) for c in t["chars"]))
+            if txt:
+                hidden.append((r, txt, re.sub(r"^[A-Z]{6}\+", "", t.get("font", "") or "")))
+    if not hidden:
+        return 0
+    n = 0
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            keep = []
+            for sp in ln.get("spans", []):
+                st = re.sub(r"\s+", "", sp["text"])
+                sr = fitz.Rect(sp["bbox"])
+                sf = re.sub(r"^[A-Z]{6}\+", "", sp.get("font", "") or "")
+                # 같은 글이 가려진 옛 글꼴과 보이는 새 글꼴로 겹쳐 있기도 하다 → 글꼴까지 같아야 가려진 조각
+                if st and any((st in ht or ht in st) and hf == sf and abs(sr & hr) >= 0.6 * max(abs(sr), 1e-6)
+                              for hr, ht, hf in hidden if hr.intersects(sr)):
+                    n += 1
+                    continue
+                keep.append(sp)
+            ln["spans"] = keep
+        if "lines" in b:
+            b["lines"] = [ln for ln in b["lines"] if any(sp["text"].strip() for sp in ln.get("spans", []))]
+            for ln in b["lines"]:  # 남은 조각에 맞춰 줄 상자 다시 계산
+                r = fitz.Rect(ln["spans"][0]["bbox"])
+                for sp in ln["spans"][1:]:
+                    r |= fitz.Rect(sp["bbox"])
+                ln["bbox"] = tuple(r)
+    return n
+
+
 def mark_stroked_spans(page, d: dict) -> None:
     """채움+외곽선('2 Tr')으로 굵게 보이게 그린 글자(글꼴 이름엔 Bold 가 없음)를 굵은 글씨로 표시한다.
     표시하지 않으면 'Basic requirements', 'WARNING' 같은 굵은 소제목이 번역 후 보통 글씨가 된다."""
@@ -1269,6 +1339,7 @@ def join_bullet_lines(d: dict) -> None:
 def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출."""
     d = page.get_text("dict", flags=TEXT_FLAGS)
+    drop_hidden_spans(page, d)
     split_icon_spans(page, d)
     split_heading_number_spans(page, d)
     mark_stroked_spans(page, d)
@@ -2623,6 +2694,30 @@ def _saturated(c) -> bool:
         return False
 
 
+_DOC_BODY_FAMS: dict = {}
+
+
+def _doc_body_font_families(doc, fam) -> set:
+    """문서 전체에서 검정(본문) 글자에 쓰인 한글 글꼴 계열 (문서마다 한 번만 계산)"""
+    key = (id(doc), getattr(doc, "name", ""), len(doc))
+    if key in _DOC_BODY_FAMS:
+        return _DOC_BODY_FAMS[key]
+    fams: set = set()
+    for pg in doc:
+        try:
+            for t in pg.get_texttrace():
+                f = t.get("font", "")
+                if _KO_FONT_RE.search(f) and not _saturated(t.get("color")) and \
+                        sum(1 for c in t["chars"] if chr(c[0]).isalnum()) >= 3:
+                    fams.add(fam(f))
+        except Exception:  # noqa: BLE001
+            continue
+    if len(_DOC_BODY_FAMS) > 20:
+        _DOC_BODY_FAMS.clear()
+    _DOC_BODY_FAMS[key] = fams
+    return fams
+
+
 def flattened_markup(page) -> dict:
     """페이지 내용에 '평면화'되어 박힌 검토 마크업 (주석이 아니라 지울 수 없던 것):
     영어 문서에 한글 글꼴(NanumGothic 등)·빨강/파랑 글자로 쓴 검토 의견('Please apply minor comments in rev.0',
@@ -2634,7 +2729,19 @@ def flattened_markup(page) -> dict:
         trace = page.get_texttrace()
     except Exception:  # noqa: BLE001
         return out
+    def fam(f):  # 글꼴 계열 (굵기 표시 제외): 'MalgunGothicBold' → 'malgungothic'
+        return re.sub(r"[-,]?(?:bold|italic|regular|light|medium|semibold)$", "", (f or "").lower())
+
+    # 이 페이지에서 검정(본문) 글자에 쓰인 글꼴 계열: 한국 업체가 만든 영어 문서는 본문도 한글 글꼴(BatangChe,
+    # Malgun Gothic)이고 빨간 주의 문구도 같은 글꼴이다 → 그런 글꼴의 색 글자는 검토 의견이 아니라 문서 내용
+    body_fams = {fam(t.get("font")) for t in trace if not _saturated(t.get("color"))
+                 and any(chr(c[0]).isalnum() for c in t["chars"])}
+    cand = {fam(t.get("font")) for t in trace if _KO_FONT_RE.search(t.get("font", "")) and _saturated(t.get("color"))}
+    if not cand - body_fams:
+        return out
+    body_fams |= _doc_body_font_families(page.parent, fam)  # 문서 다른 쪽 본문에 쓰인 글꼴도 문서 글꼴
     anchors = [t for t in trace if _KO_FONT_RE.search(t.get("font", "")) and _saturated(t.get("color"))
+               and fam(t.get("font")) not in body_fams
                and not any(0xAC00 <= c[0] <= 0xD7A3 or 0x3130 <= c[0] <= 0x318F for c in t["chars"])
                and any(chr(c[0]).isalnum() for c in t["chars"])]
     if not anchors:
@@ -2882,10 +2989,14 @@ def _place_lines(u: Unit, font, size: float, lines: list[str]):
     area = None
     if u.leader and lines and u.align == "left":
         # 목차: 한글 제목 뒤를 원래 점선 끝(쪽번호 앞)까지 점으로 채운다
-        num = (" " + u.leader_num) if u.leader_num else ""
+        nr = getattr(u, "_num_rect", None)
+        # 쪽번호 원래 글자를 남길 수 있으면 다시 그리지 않고 점선을 그 바로 앞에서 끝낸다
+        # (번호가 따로 저장된 줄과 같은 글꼴·크기·위치 → 목차 번호 열이 한 줄로 맞는다)
+        num = "" if nr is not None else ((" " + u.leader_num) if u.leader_num else "")
+        x_lim = (nr.x0 - 0.3 * size) if nr is not None else u.rect.x1
         x_end = u.rect.x0 + font.text_length(lines[-1], fontsize=size)
         dot = font.text_length(".", fontsize=size) or 1.0
-        n = int((u.rect.x1 - x_end - font.text_length(num, fontsize=size) - dot) / dot)
+        n = int((x_lim - x_end - font.text_length(num, fontsize=size) - dot) / dot)
         if n >= 3:
             lines = lines[:-1] + [lines[-1] + " " + "." * (n - 1) + num]
         elif num:
@@ -3183,6 +3294,26 @@ def render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             u.ko = ko
 
 
+def _leader_num_rect(page, u: Unit):
+    """목차 줄 끝 쪽번호 글자들의 상자 (원래 글자를 지우지 않고 남기기 위해). 못 찾으면 None."""
+    try:
+        ln = (u.lines or [(u.rect.x0, u.rect.y0, u.rect.x1, u.rect.y1)])[-1]
+        raw = page.get_text("rawdict", clip=fitz.Rect(ln[:4]) + (-0.5, -0.5, 0.5, 0.5))
+        chars = [c for b in raw.get("blocks", []) for l in b.get("lines", []) for s in l.get("spans", [])
+                 for c in s.get("chars", []) if c["c"].strip()]
+    except Exception:  # noqa: BLE001
+        return None
+    chars.sort(key=lambda c: c["bbox"][0])
+    num = u.leader_num.strip()
+    tail = chars[-len(num):] if len(chars) >= len(num) else []
+    if not tail or "".join(c["c"] for c in tail) != num:
+        return None
+    r = fitz.Rect(tail[0]["bbox"])
+    for c in tail[1:]:
+        r |= fitz.Rect(c["bbox"])
+    return r
+
+
 def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     stats = {"ul_removed": 0, "drawn": 0}
     # 번역해도 원문과 같은 문구(사람 이름·날짜·코드 등)는 지우고 다시 쓰지 않고 원본 글꼴 그대로 둔다
@@ -3208,6 +3339,9 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         return stats
     vedges, hedges = page_edges(page)  # 리댁션 전에 계산(원본 도형 기준)
     has_text_layer = bool(page.get_text("text").strip())
+    for u in todo:  # 목차 줄 끝의 쪽번호: 원래 글자 그대로 둔다 (점선은 번호 바로 앞까지)
+        if u.leader and u.leader_num and not u.ocr and not u.rotated:
+            u._num_rect = _leader_num_rect(page, u)
 
     # 1) 배치 계산 (원본 위치/폭/높이 기준)
     plans = []
@@ -3354,9 +3488,12 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             src_lines = u.lines or [(u.rect.x0, u.rect.y0, u.rect.x1, u.rect.y1, u.origin_y, u.size)]
             own = [fitz.Rect(l[:4]) for l in src_lines]
             vc = vclips.setdefault(id(u), [])
+            nr = getattr(u, "_num_rect", None)
             for ln in src_lines:
                 ink = _line_ink(ln) if (u.size and not u.rotated) else fitz.Rect(ln[:4])
                 r = fitz.Rect(ink.x0 + 0.3, ink.y0 + 0.2, ink.x1 - 0.3, max(ink.y1 - 0.2, ink.y0 + 0.6))
+                if nr is not None and ln is src_lines[-1]:
+                    r.x1 = min(r.x1, nr.x0 - 0.3)  # 목차 쪽번호는 원래 글자 그대로 남긴다
                 top, bot = -1e9, 1e9
                 if not u.rotated and u.source != "native-ocr":
                     top, bot = _spare_rows(r, fitz.Rect(ln[:4]), own, page_words)
@@ -3621,7 +3758,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 40  # 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 47  # 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
