@@ -3704,28 +3704,58 @@ def _analyze_skip_path():
     return config.CACHE_DIR / "analyze_skip.json"
 
 
-def _analyze_skip_load(fhash: str) -> set:
+def _analyze_skip_read() -> dict:
     try:
-        d = json.loads(_analyze_skip_path().read_text(encoding="utf-8"))
-        return {int(x) for x in d.get(fhash, [])}
+        return json.loads(_analyze_skip_path().read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
-        return set()
+        return {}
 
 
-def _analyze_skip_add(fhash: str, pno: int) -> None:
-    p = _analyze_skip_path()
+def _analyze_skip_write(d: dict) -> None:
     try:
-        d = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    except Exception:  # noqa: BLE001
-        d = {}
-    cur = {int(x) for x in d.get(fhash, [])}
-    cur.add(int(pno))
-    d[fhash] = sorted(cur)
-    try:
+        p = _analyze_skip_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(d), encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
+
+
+def _analyze_skip_entry(d: dict, fhash: str) -> dict:
+    """{"v": 분석 버전, "crash": {쪽: 연속으로 멈춘 횟수}, "skip": [건너뛸 쪽]}.
+    예전 형식(쪽 목록)이나 분석 버전이 바뀐 기록은 버린다 → 코드가 바뀌면 건너뛰던 쪽도 다시 분석해 본다."""
+    e = d.get(fhash)
+    if not isinstance(e, dict) or e.get("v") != UNITS_CACHE_SCHEMA:
+        e = {"v": UNITS_CACHE_SCHEMA, "crash": {}, "skip": []}
+    return e
+
+
+def _analyze_skip_load(fhash: str) -> set:
+    return {int(x) for x in _analyze_skip_entry(_analyze_skip_read(), fhash).get("skip", [])}
+
+
+def _analyze_crash_note(fhash: str, pno: int) -> bool:
+    """분석 도중 프로그램이 멈춘 쪽을 기록. 같은 쪽에서 연속 2번 멈췄을 때만 True(건너뛰기).
+    (중지 버튼·창 닫기·절전으로 끊긴 것도 '멈춤'으로 남으므로, 한 번만으로는 건너뛰지 않는다)"""
+    d = _analyze_skip_read()
+    e = _analyze_skip_entry(d, fhash)
+    n = int(e["crash"].get(str(pno), 0)) + 1
+    e["crash"] = {str(pno): n}  # 연속 기록만: 다른 쪽에서 멈추면 이전 쪽 횟수는 초기화
+    skip = n >= 2
+    if skip:
+        e["skip"] = sorted(set(e.get("skip", [])) | {int(pno)})
+    d[fhash] = e
+    _analyze_skip_write(d)
+    return skip
+
+
+def _analyze_crash_reset(fhash: str) -> None:
+    """분석이 끝까지 정상으로 끝나면 '연속 멈춤' 횟수를 지운다 (건너뛰기로 확정된 쪽은 유지)."""
+    d = _analyze_skip_read()
+    e = d.get(fhash)
+    if isinstance(e, dict) and e.get("crash"):
+        e["crash"] = {}
+        d[fhash] = e
+        _analyze_skip_write(d)
 
 
 def _analyze_inflight_write(fhash: str, pno: int) -> None:
@@ -3774,10 +3804,12 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         skip_pages = _analyze_skip_load(fhash)
         crashed = _analyze_inflight_take_crashed(fhash)
         if crashed is not None and crashed not in skip_pages:
-            _analyze_skip_add(fhash, crashed)
-            skip_pages.add(crashed)
-            print(f"  [{label}] 이전 실행이 p.{crashed + 1} 분석 중 비정상 종료 → 이 페이지는 "
-                  f"원문(영어) 그대로 두고 건너뜁니다")
+            if _analyze_crash_note(fhash, crashed):
+                skip_pages.add(crashed)
+                print(f"  [{label}] ! p.{crashed + 1} 분석 중 프로그램이 연속 2번 멈췄습니다 → 이 페이지는 "
+                      f"원문(영어) 그대로 두고 건너뜁니다 (최종검사 시트에 표시)")
+            else:
+                print(f"  [{label}] 지난 실행이 p.{crashed + 1} 분석 중 끊겼습니다(중지·창 닫기 등) → 다시 분석합니다")
     # 같은 파일·설정을 이미 분석한 적이 있으면 분석을 건너뛰고 캐시 결과를 쓴다
     units_cache_key = _units_cache_key(cfg, fhash, ocr, ocr_ok, skip_pages) if cache is not None else None
     if units_cache_key is not None:
@@ -3887,6 +3919,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 print(f"  ! p.{pno + 1} 표 그림 검출 실패: {e}", file=sys.stderr)
     if fhash:  # 페이지별 분석을 모두 통과 → "분석 중" 기록 해제 (크래시 아님)
         _analyze_inflight_clear(fhash)
+        _analyze_crash_reset(fhash)
     n_fig = sum(1 for j in jobs if j[1] == "figure")
     if jobs:
         res = run_ocr_jobs(doc, jobs, ocr, cache, fhash, cfg, label=label)

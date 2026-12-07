@@ -374,6 +374,14 @@ def make_chunks(texts: list[str], cfg: Config) -> list[list[str]]:
     return chunks
 
 
+def untranslated_sentence(src: str, ko: str) -> bool:
+    """번역문에 한글이 하나도 없고 원문이 영어 '문장'(소문자 낱말 3개 이상)인가 = 번역되지 않고 돌아온 것.
+    (회사명·주소·코드·제품명처럼 원래 그대로 두는 문구는 소문자 낱말이 거의 없어 해당하지 않는다)"""
+    if not ko or re.search(r"[가-힣]", ko):
+        return False
+    return len(re.findall(r"\b[a-z]{3,}\b", re.sub(r"\[\[K\d+\]\]", " ", src))) >= 3
+
+
 def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cfg: Config,
                     label: str = "", context: str = "") -> dict[str, Optional[str]]:
     """ptxt(토큰화된 원문) → 한글(토큰 포함). 실패 시 None. context: 문서 제목(짧은 문구의 뜻 고르기용)"""
@@ -381,7 +389,7 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
     missing = []
     for t in texts:
         hit = cache.get(cache_key(cfg, gloss, t))
-        if hit is not None:
+        if hit is not None and not untranslated_sentence(t, hit):  # 영어 그대로 저장된 예전 결과는 다시 번역
             results[t] = hit
         else:
             missing.append(t)
@@ -410,21 +418,23 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
         retry = []
         for i, t in items:
             ko = got.get(i)
-            if ko and tokens_ok(t, ko) and numbers_ok(t, ko):
+            if ko and tokens_ok(t, ko) and numbers_ok(t, ko) and not untranslated_sentence(t, ko):
                 out[t] = ko
             else:
                 retry.append((i, t, ko if (ko and tokens_ok(t, ko)) else None))
         for i, t, fallback in retry:
-            # 빠졌거나 보호 토큰이 틀린 문구, 숫자가 빠진 문구('60…90 °C/h' → '90 °C/h'): 하나씩 최대 2회 재시도
+            # 빠졌거나 보호 토큰이 틀린 문구, 숫자가 빠진 문구('60…90 °C/h' → '90 °C/h'),
+            # 영어 문장을 그대로 돌려준 문구: 하나씩 최대 2회 재시도
             # (쪽마다 반복되는 머리글 같은 문구는 한 번 실패하면 수십 곳이 영어로 남는다)
             best = fallback
             for _ in range(2):
                 ko = ask([("0", t)]).get("0")
                 if ko and tokens_ok(t, ko):
-                    if numbers_ok(t, ko):
+                    if numbers_ok(t, ko) and not untranslated_sentence(t, ko):
                         best = ko
                         break
-                    best = best or ko
+                    if not best or (untranslated_sentence(t, best) and not untranslated_sentence(t, ko)):
+                        best = ko
             # 숫자 확인만 끝내 통과 못 한 번역은 쓰되(서수 등 정상적인 풀어쓰기일 수 있음) main 에서 TAG_CHANGED 로 표시
             out[t] = best
         for t, ko in out.items():

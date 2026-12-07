@@ -137,6 +137,7 @@ from engines.pdf_engine import (  # noqa: E402
 from engines.qa_engine import load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
     MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
+    untranslated_sentence,
     tm_put, translate_texts,
 )
 
@@ -446,6 +447,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 if re.search(r"\b\d{1,2}[.)][A-Z]{3,}", u.text):
                     continue  # '1.FUSES:' 처럼 번호+대문자 제목: 예전 보호 규칙으로 저장된 번역은 다시 번역
                 hit = tm_get(cache, u.text)
+                if hit is not None and untranslated_sentence(u.text, hit):
+                    hit = None  # 예전에 영어 문장 그대로 저장된 번역 → 다시 번역
                 if hit is not None and doc_terms and any(ko not in hit for en, ko, note in tgloss.find(u.text)
                                                           if note == "문서 용어(자동)"):
                     hit = None  # 예전 번역이 문서 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
@@ -602,6 +605,26 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     checks.append(("Tag/숫자/단위 유지", "OK" if not n_tag else "확인필요", f"변경 의심 {n_tag}건"))
     checks.append(("글꼴에 없는 글자", "OK" if not n_glyph else "확인필요", f"{n_glyph}건 (깨짐 방지를 위해 원문 유지)"))
     checks.append(("번역 실패", "OK" if not cnt["FAILED"] else "확인필요", f"{cnt['FAILED']}건 (원문 유지)"))
+    # 번역 누락 의심: 번역 대상인데 영어로 남은 문장 (실패·응답 누락·영어 그대로 돌아옴·그리기 실패)
+    miss = []
+    for u in units:
+        if u.scope_keep or u.kind != "text":
+            continue
+        sentence = len(re.findall(r"\b[a-z]{3,}\b", u.text)) >= 3
+        render_failed = any(n.startswith("RENDER_FAILED") for n in u.notes)
+        if ((u.status in ("FAILED", "PENDING", "FROM_TM") and not u.ko) or (u.status == "UNCHANGED" and sentence)
+                or render_failed):
+            miss.append(u)
+            u.notes.append("번역 누락 의심(영어로 남음) - 수정 번역 칸에 입력하거나 다시 실행")
+    pg_miss = sorted({u.page + 1 for u in miss})
+    checks.append(("번역 누락 의심", "OK" if not miss else "확인필요",
+                   f"{len(miss)}건" + (f" (p.{', '.join(map(str, pg_miss[:30]))}{' …' if len(pg_miss) > 30 else ''})"
+                                      if miss else " (번역 대상 문장은 모두 한글)")))
+    if miss:
+        print(f"  ! 번역 누락 의심 {len(miss)}건 (p.{', '.join(map(str, pg_miss[:15]))}) → 로그 '비고'에 표시", file=sys.stderr)
+    skipped = sorted(p + 1 for p, (ok_, why_) in scopes.items() if (why_ or "").startswith("분석 중 반복 오류"))
+    checks.append(("분석 건너뛴 페이지", "OK" if not skipped else "확인필요",
+                   "없음" if not skipped else f"p.{', '.join(map(str, skipped))} (분석 중 프로그램이 연속으로 멈춰 원문 유지)"))
     write_log_xlsx(log_path, src.name, all_units, classes, scopes, checks, pages)
     save_doc_terms(src, all_units)
     if doc_terms:
