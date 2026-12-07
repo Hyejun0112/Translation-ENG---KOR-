@@ -438,13 +438,21 @@ def numbers_ok(src_ptxt: str, ko: str) -> bool:
     """보호 토큰 밖의 숫자(참조 번호 '(125)', 쪽 '162', 문장 속 수치 '60')가 번역문에 모두 남았는가.
     한 자리 숫자와 서수('1st' → '첫 번째')는 한국어로 풀어 쓸 수 있으므로 보지 않는다.
     천 단위 쉼표('1,000' ↔ '1000')는 같은 숫자로 본다."""
-    rem = _ORDINAL_RE.sub(" ", TOKEN_RE.sub(" ", src_ptxt))
+    rem = _join_thousands(_ORDINAL_RE.sub(" ", TOKEN_RE.sub(" ", src_ptxt)))
     need = Counter(n.replace(",", "") for n in _NUM_CHECK_RE.findall(rem)
                    if len(re.sub(r"\D", "", n)) >= 2)
     if not need:
         return True
-    have = Counter(n.replace(",", "") for n in _NUM_CHECK_RE.findall(TOKEN_RE.sub(" ", ko)))
+    have = Counter(n.replace(",", "") for n in _NUM_CHECK_RE.findall(_join_thousands(TOKEN_RE.sub(" ", ko))))
     return all(have[n] >= c for n, c in need.items())
+
+
+# 띄어 쓴 천 단위('6 000 psi', '10 000'): 숫자 하나로 본다 → '6'이 빠진 '000 psi' 번역을 잡아낸다
+_THOUSANDS_SP_RE = re.compile(r"(?<![\d.,])(\d{1,3})(?:[ \u00a0\u202f\u2009](\d{3}))+(?![\d])")
+
+
+def _join_thousands(t: str) -> str:
+    return _THOUSANDS_SP_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f\u2009]", "", m.group(0)), t)
 
 
 def needs_translation(ptxt: str) -> bool:
