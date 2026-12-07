@@ -87,7 +87,12 @@ def is_prose_page(units: list[Unit]) -> bool:
         return False
     prose = [u for u in body if len(u.text.split()) >= 8 and not u.rotated]
     # 표 칸이 대부분인 페이지(데이터시트)는 표 밖의 몇 문장만으로 '문장 위주'라고 보지 않는다
-    return len(prose) >= 3 and len(prose) / len(body) >= 0.3 and len(prose) >= 0.1 * len(units)
+    if len(prose) >= 3 and len(prose) / len(body) >= 0.3 and len(prose) >= 0.1 * len(units):
+        return True
+    # '항목 이름 | 설명' 두 칸 배치의 매뉴얼 쪽('CE mark | The device meets …'): 설명 문장이 표 칸 안에 있다 →
+    # 칸 안 문장까지 세어 문장이 많으면 매뉴얼 본문 (데이터시트·인증서 양식은 13% 이하, 이런 쪽은 20% 이상)
+    prose_all = [u for u in units if u.kind == "text" and len(u.text.split()) >= 8 and not u.rotated]
+    return len(prose_all) >= 8 and len(prose_all) >= 0.2 * len(units)
 
 
 TOC_LINE_RE = re.compile(r"(?:[.·…]\s*){4,}\s*\d*\s*$")
