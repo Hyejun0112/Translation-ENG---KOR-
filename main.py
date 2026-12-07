@@ -132,7 +132,7 @@ from engines.glossary_engine import (  # noqa: E402
 from engines.pdf_engine import (  # noqa: E402
     Unit, build_fonts, build_ocr_engine, classify_unit, clean_text, describe_classes, detach_annotations, fitz,
     draw_layout_debug, parse_pages, prepare_units, remap_toc, render_page, restore_annotations, select_pages_safe,
-    save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup,
+    save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup, UNITS_CACHE_SCHEMA,
 )
 from engines.qa_engine import load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
@@ -317,7 +317,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-11-29e"
+LAYOUT_VERSION = "2026-12-07a"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -332,7 +332,10 @@ def _src_sha(src: Path) -> str:
 
 def make_stamp(src: Path, cfg: Optional[Config]) -> str:
     """원본 내용 + 결과에 영향을 주는 설정 → 이 값이 같아야 '이미 번역됨'으로 본다"""
-    parts = [_src_sha(src), LAYOUT_VERSION]
+    # 분석 버전(UNITS_CACHE_SCHEMA)도 넣는다: 코드가 바뀌면 '다시 만들기'를 안 눌러도 새 코드로 다시 만든다
+    # (예전엔 같은 원본·설정이면 건너뛰어, 코드를 받아도 결과 폴더에 예전 번역본이 그대로 남았다.
+    #  번역문은 번역 메모리에서 다시 쓰므로 비용은 거의 들지 않는다)
+    parts = [_src_sha(src), LAYOUT_VERSION, f"analysis={UNITS_CACHE_SCHEMA}"]
     if cfg is not None:
         parts += [f"scale={getattr(cfg, 'text_scale', 1.0):.2f}", f"scope={cfg.scope}", f"ocr={cfg.ocr_mode}",
                   f"model={cfg.model}", f"strip_annots={int(getattr(cfg, 'strip_annots', False))}"]
