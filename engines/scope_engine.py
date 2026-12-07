@@ -144,7 +144,14 @@ DRAWING_BLOCK_RE = [re.compile(p) for p in (
     r"\bBaugruppe\b", r"Die\s+Zeichnung\s+bleibt\s+unser",
 )]
 
-KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면")
+# 인증서·성적서 문서의 제목 (매뉴얼 안의 'Certificates and approvals' 절 제목은 제외)
+CERT_DOC_RE = re.compile(
+    r"\b(?:certificate|bescheinigung|zertifikat|zeugnis|werkszeugnis|abnahmepr[üu]fzeugnis|pr[üu]fbericht|"
+    r"declaration\s+of\s+conformity|konformit[äa]tserkl[äa]rung|test\s+report|inspection\s+report|"
+    r"inspection\s+certificate|mill\s+certificate|material\s+certificate|type\s+examination)\b|성적서|인증서", re.I)
+CERT_SECTION_RE = re.compile(r"certificates?\s+(?:and|&)\s+approvals|approvals\s+and\s+certificates", re.I)
+
+KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면", "인증서/성적서")
 
 
 def smooth_scopes(pages: list[int], scopes: dict, units_by_page: dict) -> None:
@@ -188,6 +195,11 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     if why:
         return True, why
     title = REFERENCE_RE.sub(" ", page_title_text(page, units))
+    head_title = " | ".join(title.split(" | ")[:3])  # 맨 위 제목 몇 줄만 ('Glossary' 쪽의 용어 'Certificate of …' 제외)
+    cm = CERT_DOC_RE.search(head_title)
+    if cm and not CERT_SECTION_RE.search(head_title):
+        # 인증서·성적서·적합성 선언서: 문장이 많아도 번역하지 않는다 (사용자 요청: 성적서는 통째로 원문 유지)
+        return False, f"인증서/성적서 '{cm.group(0)}' → 번역 제외(원문 유지)"
     m = EXCLUDE_TITLE_RE.search(title)
     if m and not re.search(r"contents|목차", title, re.I):
         if is_prose_page(units):

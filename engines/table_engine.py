@@ -191,8 +191,9 @@ def x_ok(group: list[dict], b: dict) -> bool:
         return False  # 부품 번호('70*', '239')만 있는 조각: 아래 줄은 옆 칸(부품명)의 둘째 줄이다
     if dx > 0:
         at = a["_text"].strip()
-        if (a["bbox"][2] < b["bbox"][0] - 0.5 * size and re.search(r"[A-Za-z]{3,}", at)
-                and not at.endswith(":") and not a.get("_marker") and not BULLET_RE.match(at)):
+        short_label = bool(re.fullmatch(r"[A-Za-z0-9]{1,3}[.)]?", at))  # 범례 기호 'U', 'E', '8a', '1)'
+        if (a["bbox"][2] < b["bbox"][0] - 0.5 * size and (re.search(r"[A-Za-z]{3,}", at) or short_label)
+                and not at.endswith(":") and not a.get("_marker") and (short_label or not BULLET_RE.match(at))):
             # 왼쪽 여백의 항목 이름('Motor', 'Shaft coupling')만 있는 줄: 오른쪽 아래 줄은 옆 문단의 다음 줄이다
             return False
         return dx <= 4.0 * size  # 글머리표/번호/'NOTE:' 뒤 내어쓰기
@@ -407,13 +408,40 @@ def merge_unruled_cells(cells: list[tuple], hedges: list) -> list[tuple]:
             pr, r = p[0], c[0]
             if (p[1] == c[1] and abs(pr.x0 - r.x0) < 1.5 and abs(pr.x1 - r.x1) < 1.5 and abs(pr.y1 - r.y0) < 1.5):
                 # 가로선이 열마다 조각으로 그려진 표(196–286, 287–394, 395–573)도 있으므로 조각들의 합으로 본다
-                ruled = _hcover(hedges, r.y0, r.x0, r.x1) > 0.5 * r.width
+                # 표 인식의 행 경계가 실제 가로선과 몇 pt 어긋나기도 한다(경계 300pt, 선 305.5pt) → 두 칸 높이에 맞춰
+                # 경계 근처(최대 6pt)의 가로선도 찾는다. 못 찾으면 두 행이 한 칸으로 합쳐져 칸 이름이 둘로 갈라진다
+                tol = min(6.0, 0.45 * min(pr.height, r.height))
+                ys = {round(y, 1) for y, xa, xb in hedges if abs(y - r.y0) <= tol} | {r.y0}
+                ruled = any(_hcover(hedges, y, r.x0, r.x1) > 0.5 * r.width for y in ys)
                 if not ruled:
                     p[0] = pr | r
                     p[4] += 1  # 합쳐진 칸 수 (2 이상 = 가로선 없이 여러 행이 들어 있는 칸)
                     continue
         merged.append(c)
     return [tuple(c) for c in merged]
+
+
+def extend_last_column(cells: list[tuple], hedges: list, page_w: float) -> list[tuple]:
+    """세로선 없이 가로선만 있는 표: 마지막(오른쪽) 열 칸의 오른쪽 끝이 그 열의 가장 긴 영어 글 끝으로 잡힌다
+    ('Bimetal coil' 칸이 340pt 에서 끝나는데 표의 가로선은 546pt 까지) → 번역문이 좁은 칸에서 세로로 접힌다.
+    그 칸의 위·아래 가로선이 더 오른쪽까지 그어져 있으면 칸을 가로선 끝까지 넓힌다."""
+    if not cells or not hedges:
+        return cells
+    by_t: dict = {}
+    for c in cells:
+        by_t.setdefault(c[1], []).append(c)
+    out = []
+    for c in cells:
+        r = fitz.Rect(c[0])
+        tmax = max(fitz.Rect(x[0]).x1 for x in by_t[c[1]])
+        if abs(r.x1 - tmax) < 1.5:
+            ends = [xb for y, xa, xb in hedges
+                    if (abs(y - r.y0) < 4.0 or abs(y - r.y1) < 4.0) and xa <= r.x0 + 3.0 and xb > r.x1 + 8.0]
+            if ends:
+                r.x1 = min(max(ends), page_w)
+                c = (r,) + tuple(c[1:])
+        out.append(c)
+    return out
 
 
 def find_table_cells(page) -> list[tuple]:

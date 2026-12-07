@@ -42,7 +42,7 @@ from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_tran
 from engines.scope_engine import A4_AREA, load_scope_keywords, page_scope, smooth_scopes
 from engines.table_engine import (
     cell_merge, column_merge, continues, find_table_cells, is_tabular, line_merge, mark_keep_columns, mark_keep_tables,
-    merge_unruled_cells, strong_continuation, x_ok,
+    merge_unruled_cells, strong_continuation, x_ok, extend_last_column,
 )
 from engines.translation_engine import Cache
 
@@ -1276,6 +1276,7 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     join_bullet_lines(d)
     vedges, hedges, thin = page_geometry(page)
     cells = merge_unruled_cells(find_table_cells(page) if table_cells is None else table_cells, hedges)
+    cells = extend_last_column(cells, hedges, page.rect.x1)
     units: list[Unit] = []
     seen = set()
     cell_lines: dict[int, list[dict]] = {}
@@ -1852,7 +1853,9 @@ def running_band_ids(pages: list, per_page: dict, scopes: dict, doc) -> set:
             if u.rect.y1 <= y0 + 0.1 * H or u.rect.y0 >= y0 + 0.9 * H:
                 band.setdefault(re.sub(r"\s+", " ", u.text.strip()), []).append((p, u))
     out = set()
+    cert = {p for p in pages if (scopes.get(p, (True, ""))[1] or "").startswith("인증서/성적서")}
     for t, lst in band.items():
+        lst = [(p, u) for p, u in lst if p not in cert]  # 인증서·성적서 쪽은 머리말·바닥글까지 원문 그대로
         pgs = {p for p, _ in lst}
         if len(pgs) < 3 or not any(scopes.get(p, (True, ""))[0] for p in pgs):
             continue
@@ -3272,6 +3275,11 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             fill_w = min(box_w, cap - u.rect.x0)
             if fill_w <= u.rect.width + 2:
                 fill_w = 0.0
+        elif (u.cell is not None and len(u.lines or []) <= 1 and u.align == "left" and not u.rotated
+              and not u.obstacles and not u.leader and box_w > u.rect.width + 2):
+            # 표 칸의 한 줄 글('Union nut', 'Bimetal coil'): 칸 안 빈자리까지 한 줄로 먼저 써 본다
+            # (원래 글자 폭 안에서 두 줄로 접혀 '유니언 / 너트'처럼 세로로 쌓이던 문제)
+            fill_w = box_w
         size, lines, ok, _w = fit_text(u.ko, font, u.rect.width, u.rect.height, box_w,
                                        bottom - u.rect.y0, base, cfg, hang, u.first_w, lim_fn, fill_w)
         # 배치도 줄바꿈 때와 같은 폭으로 아이콘 앞/뒤를 판단한다
@@ -3613,7 +3621,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 36  # 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 40  # 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
