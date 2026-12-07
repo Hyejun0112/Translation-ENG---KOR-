@@ -46,6 +46,83 @@ DEFAULT_BULLET_RE = re.compile(
 )
 NOISE_RE = re.compile(r"^[\W_]+$")
 
+# 영문(ASCII) 경로의 언어 데이터 폴더: 사용자 폴더 이름이 한글이면 Tesseract 가 그 아래 파일을 못 연다
+ASCII_TESSDATA_DIRS = [
+    os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "OM_Translator", "tessdata"),
+    os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "OM_Translator", "tessdata"),
+]
+TESSDATA_URL = "https://github.com/tesseract-ocr/tessdata/raw/main/{lang}.traineddata"
+
+
+def _is_ascii(path: str) -> bool:
+    return all(ord(c) < 128 for c in path)
+
+
+def _has_langs(d: str, need: list) -> bool:
+    return bool(d) and os.path.isdir(d) and all(os.path.isfile(os.path.join(d, f"{l}.traineddata")) for l in need)
+
+
+def ascii_tessdata_with(need: list) -> Optional[str]:
+    """이미 영문 경로에 준비해 둔 언어 데이터 폴더 (Windows 전용)"""
+    if os.name != "nt":
+        return None
+    for d in ASCII_TESSDATA_DIRS:
+        if _is_ascii(d) and _has_langs(d, need):
+            return d
+    return None
+
+
+def repair_tessdata(cmd: str, need: list) -> Optional[str]:
+    """Tesseract 가 언어 데이터를 못 찾을 때(설치된 언어 []): 설치 폴더의 tessdata 를 영문 경로로 복사하고,
+    설치 폴더에도 없으면 공식 저장소에서 내려받는다. 성공하면 그 폴더 경로 (Windows 전용)."""
+    if os.name != "nt":
+        return None
+    srcs = []
+    if os.environ.get("TESSDATA_PREFIX"):
+        srcs.append(os.environ["TESSDATA_PREFIX"])
+    if cmd:
+        srcs.append(os.path.join(os.path.dirname(cmd), "tessdata"))
+    src = next((d for d in srcs if _has_langs(d, need)), None)
+    if src and _is_ascii(src) and os.path.abspath(src) != os.path.abspath(os.environ.get("TESSDATA_PREFIX", "") or "."):
+        return src  # 경로는 영문인데 환경변수가 엉뚱한 곳을 가리키고 있던 경우
+    for dst in ASCII_TESSDATA_DIRS:
+        if not _is_ascii(dst):
+            continue
+        try:
+            os.makedirs(dst, exist_ok=True)
+            for l in need + ["osd"]:
+                target = os.path.join(dst, f"{l}.traineddata")
+                if os.path.isfile(target):
+                    continue
+                if src and os.path.isfile(os.path.join(src, f"{l}.traineddata")):
+                    shutil.copyfile(os.path.join(src, f"{l}.traineddata"), target)
+                elif l != "osd":
+                    print(f"  Tesseract 언어 데이터 내려받는 중: {l}.traineddata …", flush=True)
+                    _download(TESSDATA_URL.format(lang=l), target)
+            if _has_langs(dst, need):
+                print(f"  ✔ Tesseract 언어 데이터를 영문 경로로 준비했습니다: {dst}", flush=True)
+                return dst
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! Tesseract 언어 데이터 준비 실패({dst}): {e}", flush=True)
+    return None
+
+
+def _download(url: str, target: str) -> None:
+    import urllib.request
+    try:
+        import truststore  # type: ignore  (회사망 보안 인증서)
+        truststore.inject_into_ssl()
+    except Exception:  # noqa: BLE001
+        pass
+    tmp = target + ".part"
+    with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
+    if os.path.getsize(tmp) < 100_000:
+        os.remove(tmp)
+        raise OSError("받은 파일이 너무 작습니다 (네트워크 차단?)")
+    os.replace(tmp, target)
+
+
 TESSERACT_CANDIDATES = [
     r"C:\Program Files\Tesseract-OCR\tesseract.exe",
     r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
@@ -719,14 +796,30 @@ class OcrEngine:
             return
         pytesseract.pytesseract.tesseract_cmd = cmd
         self.cmd = cmd
+        need = [l for l in lang.split("+") if l]
+        ready = ascii_tessdata_with(need)  # 지난번에 고쳐 둔 영문 경로의 언어 데이터가 있으면 그것부터
+        if ready:
+            os.environ["TESSDATA_PREFIX"] = ready
         try:
             langs = set(pytesseract.get_languages(config=""))
         except Exception as e:  # noqa: BLE001
             self.reason = f"Tesseract 실행 실패: {e}"
             return
-        missing = [l for l in lang.split("+") if l not in langs]
+        missing = [l for l in need if l not in langs]
         if missing:
-            self.reason = f"Tesseract 언어 데이터 없음: {missing} (설치된 언어: {sorted(langs)})"
+            # Windows: 사용자 이름이 한글이면(C:\Users\혜준\AppData\…) Tesseract 가 언어 데이터를 열지 못해
+            # 설치된 언어가 [] 로 나온다 → 영문 경로로 복사(없으면 내려받기)해서 그 폴더를 쓰게 한다
+            fixed = repair_tessdata(cmd, need)
+            if fixed:
+                os.environ["TESSDATA_PREFIX"] = fixed
+                try:
+                    langs = set(pytesseract.get_languages(config=""))
+                except Exception:  # noqa: BLE001
+                    langs = set()
+                missing = [l for l in need if l not in langs]
+        if missing:
+            self.reason = (f"Tesseract 언어 데이터 없음: {missing} (설치된 언어: {sorted(langs)}) "
+                           f"→ 프로그램 창의 [Tesseract(OCR) 설치]를 다시 눌러 주세요")
             return
         os.environ.setdefault("OMP_THREAD_LIMIT", "1")  # 병렬 실행 시 과도한 스레드 방지
         self.available = True

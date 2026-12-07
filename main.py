@@ -196,10 +196,23 @@ def banner():
 
 
 def is_interactive() -> bool:
+    """사람이 키보드로 답할 수 있는 창(명령 프롬프트)에서 실행 중인가.
+    프로그램 창(GUI)은 입력을 NUL 로 연결하는데, Windows 에선 NUL 도 isatty()=True 라서
+    출력이 창으로 가는지(stdout)도 같이 본다 (안 그러면 질문을 띄웠다가 EOFError 로 멈춘다)."""
     try:
-        return sys.stdin is not None and sys.stdin.isatty()
+        return (sys.stdin is not None and sys.stdin.isatty()
+                and sys.stdout is not None and sys.stdout.isatty())
     except Exception:  # noqa: BLE001
         return False
+
+
+def ask(prompt: str) -> Optional[str]:
+    """질문에 대한 답. 답할 수 없는 환경이면 None (멈추지 않고 기본 동작으로 계속)"""
+    try:
+        return input(prompt)
+    except (EOFError, OSError, UnicodeDecodeError):
+        print()
+        return None
 
 
 # ============================================================================
@@ -229,7 +242,7 @@ def ensure_api_key(force_ask: bool = False) -> str:
     print("  발급: https://console.anthropic.com  →  API Keys  →  Create Key  (sk-ant- 로 시작)")
     print("  키는 이 PC의 프로젝트 폴더 .env 파일에만 저장됩니다.\n")
     for _ in range(3):
-        key = input("  API 키를 붙여넣고 Enter: ").strip().strip('"').strip("'")
+        key = (ask("  API 키를 붙여넣고 Enter: ") or "").strip().strip('"').strip("'")
         if not key:
             continue
         if not key.startswith("sk-"):
@@ -252,7 +265,7 @@ def ensure_tesseract(cfg: Config, ocr) -> object:
     print(f"\n! Tesseract OCR 사용 불가: {ocr.reason}")
     print("  스캔 페이지 / 글자가 깨진 페이지(목차 등)는 번역되지 않고 영어로 남습니다.")
     if is_interactive():
-        ans = input("  지금 자동 설치할까요? (Y/n): ").strip().lower()
+        ans = (ask("  지금 자동 설치할까요? (Y/n): ") or "n").strip().lower()
         if ans in ("", "y", "yes", "예", "ㅛ"):
             subprocess.call([sys.executable, str(config.TOOLS_DIR / "install_tesseract.py")])
             ocr = build_ocr_engine(cfg)

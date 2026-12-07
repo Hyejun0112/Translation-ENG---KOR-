@@ -71,7 +71,21 @@ def check_installed(cmd: str) -> bool:
         say(f"  설치 위치: {cmd}")
         say(f"  버전: {(ver.stdout or ver.stderr).splitlines()[0] if (ver.stdout or ver.stderr) else '?'}")
         if "eng" not in langs:
-            say("! 영어 언어 데이터(eng)가 없습니다. 설치 프로그램을 다시 실행해 English 를 선택하세요.")
+            # 사용자 폴더 이름이 한글이면(C:\Users\혜준\…) Tesseract 가 언어 데이터를 열지 못한다
+            # → 영문 경로(C:\ProgramData\OM_Translator\tessdata)로 복사하거나 내려받아 그 폴더를 쓴다
+            say("  언어 데이터를 읽지 못했습니다 → 영문 경로로 준비합니다.")
+            _ssl_setup()
+            from engines.ocr_engine import repair_tessdata
+            d = repair_tessdata(cmd, ["eng"])
+            if d:
+                env = dict(os.environ, TESSDATA_PREFIX=d)
+                out = subprocess.run([cmd, "--list-langs"], capture_output=True, text=True, timeout=30, env=env,
+                                     creationflags=0x08000000 if os.name == "nt" else 0)
+                if "eng" in (out.stdout + out.stderr).split():
+                    say(f"✔ 영어 언어 데이터 사용 가능 ({d}) - 번역 프로그램이 자동으로 이 폴더를 씁니다.")
+                    return True
+            say("! 영어 언어 데이터(eng)를 준비하지 못했습니다. 설치 프로그램을 다시 실행해 English 를 선택하거나,")
+            say("  eng.traineddata 를 C:\\ProgramData\\OM_Translator\\tessdata 폴더에 넣어 주세요.")
             return False
         return True
     except Exception as e:  # noqa: BLE001
