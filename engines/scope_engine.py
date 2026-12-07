@@ -149,6 +149,16 @@ CERT_DOC_RE = re.compile(
     r"\b(?:certificate|bescheinigung|zertifikat|zeugnis|werkszeugnis|abnahmepr[üu]fzeugnis|pr[üu]fbericht|"
     r"declaration\s+of\s+conformity|konformit[äa]tserkl[äa]rung|test\s+report|inspection\s+report|"
     r"inspection\s+certificate|mill\s+certificate|material\s+certificate|type\s+examination)\b|성적서|인증서", re.I)
+# 인증서 본문에 흔한 문구 (스캔 쪽은 큰 제목 'Bescheinigung'을 OCR 이 로고로 버리거나 다르게 읽을 수 있다 →
+# 제목이 아니라 본문 문구 2가지 이상으로도 인증서로 본다)
+CERT_BODY_RES = [re.compile(r, re.I) for r in (
+    r"granted\s+the\s+type[\s-]*test\s+approval", r"Zuerkennung\s+eines\s+Bauteil", r"Bauteil\s*kennzeichen",
+    r"hereby\s+certif(?:y|ies)", r"this\s+is\s+to\s+certify", r"hiermit\s+wird\s+bescheinigt",
+    r"EG[\s-]*Baumusterpr[üu]fung", r"EC[\s-]*type[\s-]*examination\s+certificate", r"Zertifikat[\s-]*Nr",
+    r"certificate\s+(?:no|number)\b", r"under\s+(?:our|its)\s+sole\s+responsibility",
+    r"in\s+virtue\s+of\s+a\s+(?:type[\s-]*)?test\s+report", r"the\s+certificate\s+dated",
+    r"(?:is|are)\s+revocable", r"notified\s+body", r"Benannte\s+Stelle", r"Pr[üu]fbericht",
+    r"we\s+hereby\s+declare", r"erkl[äa]ren\s+hiermit")]
 CERT_SECTION_RE = re.compile(r"certificates?\s+(?:and|&)\s+approvals|approvals\s+and\s+certificates", re.I)
 
 KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면", "인증서/성적서")
@@ -200,6 +210,9 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     if cm and not CERT_SECTION_RE.search(head_title):
         # 인증서·성적서·적합성 선언서: 문장이 많아도 번역하지 않는다 (사용자 요청: 성적서는 통째로 원문 유지)
         return False, f"인증서/성적서 '{cm.group(0)}' → 번역 제외(원문 유지)"
+    body_hits = [m.group(0) for m in (rx.search(text_all) for rx in CERT_BODY_RES) if m]
+    if len(body_hits) >= 2 and not is_toc_page(units):
+        return False, f"인증서/성적서 '{body_hits[0]}' → 번역 제외(원문 유지)"
     m = EXCLUDE_TITLE_RE.search(title)
     if m and not re.search(r"contents|목차", title, re.I):
         if is_prose_page(units):
