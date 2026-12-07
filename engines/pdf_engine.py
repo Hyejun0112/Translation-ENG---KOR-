@@ -1426,6 +1426,13 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     mark_inline_icons(page, units)
     mark_keep_columns(units)
     mark_keep_tables(units)
+    try:
+        mk_text = flattened_markup(page)["text"]
+    except Exception:  # noqa: BLE001
+        mk_text = []
+    for u in units:  # 페이지에 박힌 검토 의견('Please apply minor comments …')은 문서 내용이 아니다 → 번역 안 함
+        if any(abs(u.rect & r) >= 0.5 * max(abs(u.rect), 1e-6) for r in mk_text if r.intersects(u.rect)):
+            u.scope_keep = "검토 마크업(페이지에 박힌 의견) → 번역 안 함"
     return units
 
 
@@ -1785,8 +1792,7 @@ def unify_keep_tables(units: list) -> int:
 
     def labels(us):
         # 낱말 이름만 (단위 'bar', 'psi', 'kPa' 같은 짧은 기호는 여러 표에 흔해서 같은 양식의 근거가 못 된다)
-        return {re.sub(r"\s+", " ", u.text.strip()).lower() for u in us
-                if re.search(r"[A-Za-z]{4,}", u.text) and len(re.findall(r"[A-Za-z]{2,}", u.text)) >= 2}
+        return {re.sub(r"\s+", " ", u.text.strip()).lower() for u in us if re.search(r"[A-Za-z]{4,}", u.text)}
 
     kept = [labels(us) for us in tables.values()
             if any((u.scope_keep or "").startswith("수치 위주 표") for u in us)]
@@ -1874,6 +1880,15 @@ def unify_subdoc_scopes(pages: list, per_page: dict, scopes: dict, doc) -> None:
     for g in groups:
         ds = next((scopes[p][1] for p in g if not scopes[p][0] and DS_PROSE_REASON_RE.search(scopes[p][1] or "")), None)
         if not ds:
+            continue
+        n_ds = sum(1 for p in g if not scopes[p][0])
+        n_ok = sum(1 for p in g if scopes[p][0])
+        if n_ok > n_ds:
+            # 대부분이 보통 매뉴얼 쪽인 문서(운전 지침 5쪽 중 1쪽만 'Technical data' 표 제목으로 시작):
+            # 그 한 쪽만 데이터시트로 원문 유지하면 같은 양식의 소제목·표가 쪽마다 다르게 된다 → 다른 쪽처럼 번역
+            for p in g:
+                if not scopes[p][0]:
+                    scopes[p] = (True, f"같은 문서의 다른 쪽과 같게 번역 ({sig[p][2]}/{sig[p][1]}쪽)")
             continue
         base = re.sub(r"\s*\(같은 문서.*$", "", ds)
         for p in g:
@@ -2559,6 +2574,113 @@ def detach_annotations(doc) -> dict:
         except Exception:  # noqa: BLE001
             continue
     return stash
+
+
+_KO_FONT_RE = re.compile(r"Nanum|Malgun|Gulim|Batang|Dotum|Gungsuh|맑은|굴림|돋움|바탕|궁서", re.I)
+
+
+def _saturated(c) -> bool:
+    try:
+        return c is not None and len(c) >= 3 and (max(c[:3]) - min(c[:3])) >= 0.5
+    except TypeError:
+        return False
+
+
+def flattened_markup(page) -> dict:
+    """페이지 내용에 '평면화'되어 박힌 검토 마크업 (주석이 아니라 지울 수 없던 것):
+    영어 문서에 한글 글꼴(NanumGothic 등)·빨강/파랑 글자로 쓴 검토 의견('Please apply minor comments in rev.0',
+    날짜 '2025-07-23')을 기준으로, 그 앞뒤에 이어 그려진 색 상자(노란 바탕·빨간 테두리)·빨간 네모·작은 서명 그림까지.
+    (번역문은 한글이 들어 있으므로 기준 글자로 잡히지 않는다 - 다시 번역하는 파일도 안전)
+    반환: {"text": [Rect], "fill": [Rect], "stroke": [Rect], "image": [Rect]}"""
+    out = {"text": [], "fill": [], "stroke": [], "image": []}
+    try:
+        trace = page.get_texttrace()
+    except Exception:  # noqa: BLE001
+        return out
+    anchors = [t for t in trace if _KO_FONT_RE.search(t.get("font", "")) and _saturated(t.get("color"))
+               and not any(0xAC00 <= c[0] <= 0xD7A3 or 0x3130 <= c[0] <= 0x318F for c in t["chars"])
+               and any(chr(c[0]).isalnum() for c in t["chars"])]
+    if not anchors:
+        return out
+    try:
+        log = page.get_bboxlog()
+        draws = {d_.get("seqno"): d_ for d_ in page.get_drawings()}
+    except Exception:  # noqa: BLE001
+        return out
+    texts = {t.get("seqno"): t for t in trace}
+    area = abs(page.rect)
+
+    def markup_like(i: int, back: bool = False) -> bool:
+        kind, r = log[i][0], fitz.Rect(log[i][1])
+        if back and "image" in kind:
+            return False  # 그림은 의견 글 '뒤'에 붙은 것(서명)만 - 앞쪽의 로고·인증 마크는 문서 원래 그림
+        if "text" in kind:
+            t = texts.get(i)
+            return t is not None and _saturated(t.get("color"))
+        if "path" in kind:
+            d_ = draws.get(i)
+            return d_ is not None and abs(r) < 0.1 * area and (_saturated(d_.get("fill")) or _saturated(d_.get("color")))
+        if "image" in kind:
+            return r.width <= 120 and r.height <= 60
+        return False
+
+    seqs = set()
+    for t in anchors:
+        i = t.get("seqno")
+        if i is None or not (0 <= i < len(log)):
+            continue
+        seqs.add(i)
+        j = i - 1
+        while j >= 0 and markup_like(j, back=True):
+            seqs.add(j)
+            j -= 1
+        j = i + 1
+        while j < len(log) and markup_like(j):
+            seqs.add(j)
+            j += 1
+    for i in sorted(seqs):
+        kind, r = log[i][0], fitz.Rect(log[i][1])
+        if "text" in kind:
+            out["text"].append(r)
+        elif "image" in kind:
+            out["image"].append(r)
+        elif "path" in kind:
+            d_ = draws.get(i) or {}
+            out["fill" if d_.get("fill") is not None else "stroke"].append(r)
+    return out
+
+
+def remove_flattened_markup(page, mk: dict) -> int:
+    """flattened_markup() 로 찾은 평면화 마크업을 지운다 (글자 → 도형 → 그림 순, 각자 자기 자리만)."""
+    if not mk or not any(mk.values()) or not hasattr(fitz, "PDF_REDACT_TEXT_NONE"):
+        return 0
+    n = 0
+    base = _redact_kw(page)
+    if mk["text"]:
+        for r in mk["text"]:
+            page.add_redact_annot(r, fill=False)
+        page.apply_redactions(**base)
+        n += len(mk["text"])
+    if mk["fill"] or mk["stroke"]:
+        kw = dict(base, text=fitz.PDF_REDACT_TEXT_NONE,
+                  graphics=getattr(fitz, "PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED", 2))
+        for r in mk["fill"]:  # 채운 도형: 가운데 한 점 (그 점을 지나는 다른 선은 없다)
+            c = (r.tl + r.br) / 2
+            page.add_redact_annot(fitz.Rect(c.x - 0.15, c.y - 0.15, c.x + 0.15, c.y + 0.15), fill=False)
+        for r in mk["stroke"]:  # 테두리: 네 변 위의 점
+            cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
+            for px, py in ((cx, r.y0 + 0.4), (cx, r.y1 - 0.4), (r.x0 + 0.4, cy), (r.x1 - 0.4, cy)):
+                page.add_redact_annot(fitz.Rect(px - 0.15, py - 0.15, px + 0.15, py + 0.15), fill=False)
+        page.apply_redactions(**kw)
+        n += len(mk["fill"]) + len(mk["stroke"])
+    if mk["image"]:
+        kw = dict(base, text=fitz.PDF_REDACT_TEXT_NONE, images=getattr(fitz, "PDF_REDACT_IMAGE_REMOVE", 1))
+        for r in mk["image"]:
+            c = (r.tl + r.br) / 2
+            page.add_redact_annot(fitz.Rect(c.x - 0.5, c.y - 0.5, c.x + 0.5, c.y + 0.5), fill=False)
+        page.apply_redactions(**kw)
+        n += len(mk["image"])
+    return n
 
 
 def strip_markup_annotations(doc) -> int:
@@ -3367,7 +3489,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 25  # 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 29  # 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -3748,7 +3870,9 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         prose = prose | run_ids
         for i, u in enumerate(us):
             u.idx = i
-            if not ok and id(u) not in prose:
+            if (u.scope_keep or "").startswith("검토 마크업"):
+                pass  # 페이지에 박힌 검토 의견은 범위 설정과 상관없이 번역하지 않는다
+            elif not ok and id(u) not in prose:
                 u.scope_keep = why
             elif cfg.scope != "om":
                 u.scope_keep = ""

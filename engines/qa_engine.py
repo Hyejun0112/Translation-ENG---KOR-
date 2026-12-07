@@ -78,7 +78,8 @@ def visually_same(a, b, dpi: int = 50, limit: int = 12) -> bool:
 
 def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                   src: Optional[Path] = None, pages: Optional[list[int]] = None,
-                  draw_delta: Optional[dict] = None, strip_annots: bool = False) -> tuple[list[str], list]:
+                  draw_delta: Optional[dict] = None, strip_annots: bool = False,
+                  img_delta: Optional[dict] = None) -> tuple[list[str], list]:
     """출력 PDF를 다시 열어 최종 검사. 반환: (경고 목록, [(항목, 결과, 상세)])"""
     warn: list[str] = []
     checks: list = []
@@ -119,8 +120,8 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                         return sum(1 for im in pg.get_image_info()
                                    if im["bbox"][2] - im["bbox"][0] >= 4 and im["bbox"][3] - im["bbox"][1] >= 4
                                    and not (fitz.Rect(im["bbox"]) & pg.rect).is_empty)  # 페이지 밖 그림 제외
-                    if big(a) != big(b) and not visually_same(a, b):
-                        img_bad.append(pno + 1)
+                    if big(a) - (img_delta or {}).get(pno, 0) != big(b) and not visually_same(a, b):
+                        img_bad.append(pno + 1)  # (평면화 마크업의 서명 그림을 지운 만큼은 정상)
                 except Exception:  # noqa: BLE001
                     pass
                 # 선/도형(표 괘선·그림의 선·박스)이 하나도 빠지지 않았는지: 개수 변화는 다시 그린 밑줄만큼만 허용

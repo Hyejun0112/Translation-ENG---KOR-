@@ -132,7 +132,7 @@ from engines.glossary_engine import (  # noqa: E402
 from engines.pdf_engine import (  # noqa: E402
     Unit, build_fonts, build_ocr_engine, classify_unit, clean_text, describe_classes, detach_annotations, fitz,
     draw_layout_debug, parse_pages, prepare_units, remap_toc, render_page, restore_annotations, select_pages_safe,
-    save_pdf_safe, strip_markup_annotations,
+    save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup,
 )
 from engines.qa_engine import load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
@@ -492,6 +492,17 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     # 렌더링
     translated_pages: set[int] = set()
     draw_delta: dict[int, int] = {}  # 페이지별 선/도형 개수 변화 예상값 (밑줄 다시 그리기 등)
+    img_delta: dict[int, int] = {}   # 페이지별 그림 개수 변화 예상값 (평면화 마크업의 서명 그림 삭제)
+    # 페이지에 평면화돼 박힌 검토 마크업(의견 상자·서명·날짜): 렌더링 전에 위치를 찾아 둔다 (옵션일 때 삭제)
+    flat_mk = {}
+    if cfg.strip_annots:
+        for pno in pages:
+            try:
+                mk = flattened_markup(doc[pno])
+                if any(mk.values()):
+                    flat_mk[pno] = mk
+            except Exception:  # noqa: BLE001
+                pass
     if any(u.ko for u in units):
         fonts = build_fonts(cfg, units)
         by_page: dict[int, list[Unit]] = {}
@@ -509,9 +520,39 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                     if u.ko:
                         u.notes.append(f"RENDER_FAILED: {e}")
     restore_annotations(doc, annot_stash)  # 주석·링크 원본 그대로 복원
+
+    def _counts(pg):  # 최종 검사와 같은 기준(쪽 안의 선·도형, 4pt 이상 그림)
+        nd = sum(1 for d_ in pg.get_cdrawings() if fitz.Rect(d_["rect"]).intersects(pg.rect + (-50, -50, 50, 50)))
+        ni = sum(1 for im in pg.get_image_info() if im["bbox"][2] - im["bbox"][0] >= 4
+                 and im["bbox"][3] - im["bbox"][1] >= 4 and not (fitz.Rect(im["bbox"]) & pg.rect).is_empty)
+        return nd, ni
+    before_strip = {}
+    if cfg.strip_annots:
+        for pno in pages:
+            try:
+                before_strip[pno] = _counts(doc[pno])
+            except Exception:  # noqa: BLE001
+                pass
     n_stripped = strip_markup_annotations(doc) if cfg.strip_annots else 0  # 옵션: 마크업만 삭제(링크·양식 유지)
     if n_stripped:
         print(f"  마크업 주석 {n_stripped}개 삭제 (링크·양식 입력란은 유지)")
+    n_flat = 0
+    for pno, mk in flat_mk.items():
+        try:
+            n_flat += remove_flattened_markup(doc[pno], mk)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! p.{pno + 1} 평면화 마크업 삭제 실패(그대로 둠): {e}", file=sys.stderr)
+    for pno, (nd0, ni0) in before_strip.items():  # 마크업(주석 모양·평면화)을 지워 줄어든 선·그림 수는 정상
+        try:
+            nd1, ni1 = _counts(doc[pno])
+            if nd0 != nd1:
+                draw_delta[pno] = draw_delta.get(pno, 0) - (nd0 - nd1)
+            if ni0 != ni1:
+                img_delta[pno] = ni0 - ni1
+        except Exception:  # noqa: BLE001
+            pass
+    if n_flat:
+        print(f"  페이지에 박힌(평면화) 검토 마크업 {n_flat}개 삭제 ({len(flat_mk)}쪽: 의견 상자·서명·날짜 등)")
     toc_new = [[lvl, (tu.ko or title), pg] for (lvl, title, pg), tu in zip(toc, toc_units)]
     if n_toc_dropped:
         print(f"  마크업 북마크 {n_toc_dropped}개 삭제")
@@ -548,7 +589,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
 
     # 최종 검사 + 로그
     warns, checks = verify_output(dst, len(pages), translated_pages, src, pages, draw_delta,
-                                  strip_annots=cfg.strip_annots)
+                                  strip_annots=cfg.strip_annots, img_delta=img_delta)
     for w in warns:
         print(f"  ! 검사: {w}", file=sys.stderr)
     cnt = Counter(u.status for u in all_units)

@@ -92,6 +92,11 @@ CONNECTOR_END_RE = re.compile(r"(?:\b(?:and|or|of|the|a|an|to|with|for|in|on|by|
 LABEL_NUM_RE = re.compile(r"^\s*(?:Fig(?:ure)?|Tab(?:le)?|Abb|Bild|Pos|Item)\.?\s*\d+[a-z]?\b", re.I)
 
 
+WORD_CONNECTOR_END_RE = re.compile(r"\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|than|per|via)\s*$", re.I)
+# 표 칸 안의 값 줄('-50 up to 130°C', '15-25', '≥ 10 bar'): 줄마다 다른 행의 값
+VALUE_LINE_RE = re.compile(r"^\s*[-+–−±≤≥<>~]?\s*\d[\d.,]*\s*(?:[^\s\d][^\d]{0,12})?(?:\s*(?:up\s+to|to|bis|-|–|~)\s*[-+–−]?\d[\d.,]*\s*\S{0,6})?\s*$", re.I)
+
+
 def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     """b(아래 줄)가 a(윗줄)에서 이어지는 같은 문단/같은 칸의 글인가.
     아래 중 하나라도 해당하면 '새 항목'으로 본다 (잘못 합쳐지면 번역이 섞이고 자리가 틀어진다):
@@ -107,6 +112,9 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         return False
     if LABEL_NUM_RE.match(b["_text"]) and LABEL_NUM_RE.match(a["_text"]):
         return False  # 그림·표 목록의 번호 칸('Fig. 1' / 'Fig. 2'): 줄마다 새 항목
+    if (VALUE_LINE_RE.match(a["_text"]) and VALUE_LINE_RE.match(b["_text"])
+            and not re.search(r"[,;/+&\-–]\s*$", a["_text"])):  # '960 rpm,' / '760 rpm' 은 한 목록
+        return False  # 값만 있는 줄이 이어짐('-50 up to 130°C' / '-30 up to 120°C'): 표의 다른 행
     if TOC_LINE_RE.search(a["_text"]) or TOC_LINE_RE.search(b["_text"]):
         return False  # 목차 줄('Title . . . . 11')은 한 줄이 한 항목
     if abs(a["_size"] - b["_size"]) > 0.6:
@@ -120,7 +128,9 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     width = a["bbox"][2] - a["bbox"][0]
     avail = (limit - left) - width
     filled = width >= 0.6 * max(limit - left, 1.0)
-    soft = strong_continuation(a, b)
+    # 윗줄이 연결어(according to / of / and …)로 끝나면 아랫줄이 대문자·규격 번호로 시작해도 이어지는 문장
+    # ('Installation with sealing between flanges according to' / 'DIN EN 1092-1 Form B1, …')
+    soft = strong_continuation(a, b) or bool(WORD_CONNECTOR_END_RE.search(a["_text"]))
     # 표 칸(옆 열이 있는 줄)이나 덜 찬 줄 다음의 대문자 명령형 줄은 새 지시문. 꽉 찬 본문 줄 다음은 같은 문단의 다음 문장
     if (imperative and IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"])
             and _lower_word(re.split(r"[.,;:!?]", b["_text"])[0], True)  # '… to select' / 'Open or Close.' 은 낱말 나열
@@ -138,8 +148,8 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         # 문장 중간 아이콘('Press [아이콘] to select …')이 있는 줄은 아이콘 자리 때문에 빈자리 판단이 맞지 않는다
         if "⟦I" in a["_text"] and not TERMINAL_RE.search(a["_text"]):
             return True
-        if not (soft and (filled or avail < 2.0 * fw)):
-            return False
+        if not (soft and (filled or avail < 2.0 * fw)) and not WORD_CONNECTOR_END_RE.search(a["_text"]):
+            return False  # (연결어로 끝난 줄은 빈자리가 남아도 문장이 끝나지 않았다)
     return True
 
 
