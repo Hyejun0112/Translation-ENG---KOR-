@@ -147,7 +147,7 @@ DRAWING_BLOCK_RE = [re.compile(p) for p in (
 # 인증서·성적서 문서의 제목 (매뉴얼 안의 'Certificates and approvals' 절 제목은 제외)
 CERT_DOC_RE = re.compile(
     r"\b(?:certificate|bescheinigung|zertifikat|zeugnis|werkszeugnis|abnahmepr[üu]fzeugnis|pr[üu]fbericht|"
-    r"declaration\s+of\s+conformity|konformit[äa]tserkl[äa]rung|test\s+report|inspection\s+report|"
+    r"test\s+report|inspection\s+report|"
     r"inspection\s+certificate|mill\s+certificate|material\s+certificate|type\s+examination)\b|성적서|인증서", re.I)
 # 인증서 본문에 흔한 문구 (스캔 쪽은 큰 제목 'Bescheinigung'을 OCR 이 로고로 버리거나 다르게 읽을 수 있다 →
 # 제목이 아니라 본문 문구 2가지 이상으로도 인증서로 본다)
@@ -155,13 +155,16 @@ CERT_BODY_RES = [re.compile(r, re.I) for r in (
     r"granted\s+the\s+type[\s-]*test\s+approval", r"Zuerkennung\s+eines\s+Bauteil", r"Bauteil\s*kennzeichen",
     r"hereby\s+certif(?:y|ies)", r"this\s+is\s+to\s+certify", r"hiermit\s+wird\s+bescheinigt",
     r"EG[\s-]*Baumusterpr[üu]fung", r"EC[\s-]*type[\s-]*examination\s+certificate", r"Zertifikat[\s-]*Nr",
-    r"certificate\s+(?:no|number)\b", r"under\s+(?:our|its)\s+sole\s+responsibility",
+    r"certificate\s+(?:no|number)\b",
     r"in\s+virtue\s+of\s+a\s+(?:type[\s-]*)?test\s+report", r"the\s+certificate\s+dated",
-    r"(?:is|are)\s+revocable", r"notified\s+body", r"Benannte\s+Stelle", r"Pr[üu]fbericht",
-    r"we\s+hereby\s+declare", r"erkl[äa]ren\s+hiermit")]
+    r"(?:is|are)\s+revocable", r"notified\s+body", r"Benannte\s+Stelle", r"Pr[üu]fbericht")]
+# (적합성 선언서 'Declaration of Conformity' 는 인증서·성적서가 아니다: 사용자 요청으로 제목·설명 문장은 번역하고
+#  인증 번호 표는 다른 표 규칙대로 원문 유지)
+DOC_CONF_RE = re.compile(r"\b(?:declaration\s+of\s+conformity|konformit[äa]tserkl[äa]rung|declaration\s+of\s+incorporation|"
+                         r"einbauerkl[äa]rung)\b", re.I)
 CERT_SECTION_RE = re.compile(r"certificates?\s+(?:and|&)\s+approvals|approvals\s+and\s+certificates", re.I)
 
-KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면", "인증서/성적서")
+KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면", "인증서/성적서", "적합성 선언서")
 
 
 def smooth_scopes(pages: list[int], scopes: dict, units_by_page: dict) -> None:
@@ -206,6 +209,10 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
         return True, why
     title = REFERENCE_RE.sub(" ", page_title_text(page, units))
     head_title = " | ".join(title.split(" | ")[:3])  # 맨 위 제목 몇 줄만 ('Glossary' 쪽의 용어 'Certificate of …' 제외)
+    dm = DOC_CONF_RE.search(head_title)
+    if dm:
+        # 적합성 선언서: 인증서·성적서처럼 통째 원문이 아니라, 제목·설명 문장만 번역하고 인증 번호 표는 원문 (사용자 요청)
+        return False, f"적합성 선언서 '{dm.group(0)}' → 제목·설명 문장만 번역"
     cm = CERT_DOC_RE.search(head_title)
     if cm and not CERT_SECTION_RE.search(head_title):
         # 인증서·성적서·적합성 선언서: 문장이 많아도 번역하지 않는다 (사용자 요청: 성적서는 통째로 원문 유지)

@@ -1973,7 +1973,7 @@ OCR_GE_RE = re.compile(r"(?<![\w.,])2\s(?=\d{1,3}(?:[.,]\d+)?\s?%)")  # OCR 'x 2
 # (목록·BOM·인증서·보고서·도면 계열은 지금처럼 페이지 통째로 원문 유지)
 DS_PROSE_REASON_RE = re.compile(
     r"data\s*sheets?|instrument\s+specification|specification\s+sheet|technical\s+data|performance\s+data|"
-    r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|표 칸의 대문자 항목", re.I)
+    r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|표 칸의 대문자 항목|적합성 선언서", re.I)
 # ('데이터시트/양식 페이지 (표제 'X')' 는 X 가 위 키워드일 때만 해당 — 표제가 'Certificates'·'P&ID' 면 제외)
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 FORM_FIELD_RE = re.compile(r"^[^:]{1,45}:\s*[^:]{0,45}$")  # '칸 이름: 값' (값이 없어도 됨)
@@ -2181,7 +2181,20 @@ def _is_prose(u) -> bool:
 
 def datasheet_prose_ids(units: list) -> set:
     """데이터시트 페이지에서 번역할 문구(id): 설명 문장 + 그 바로 위 짧은 소제목('Technical Specifications')."""
-    prose = [u for u in units if _is_prose(u)]
+    def form_value(u):
+        # 양식 표의 값 칸('Service' | 'Safety valve for air preheater … unit'): 왼쪽 같은 행에 짧은 항목 이름이 있고
+        # 문장 끝 부호가 없는 명사구 → 설명 문장이 아니라 데이터시트 값이다 (사용자 요청: 데이터시트는 통째로 원문)
+        if (u.cell is None and not u.tkey) or re.search(r"[.!?]\s*$", u.text.strip()):
+            return False
+        for o in units:
+            if o is u or o.rect.x1 > u.rect.x0 + 2 or len(_WORD_RE.findall(o.text)) > 4 or not re.search(r"[A-Za-z]{2,}", o.text):
+                continue
+            yov = min(o.rect.y1, u.rect.y1) - max(o.rect.y0, u.rect.y0)
+            if yov >= 0.6 * min(o.rect.height, u.rect.height):
+                return True
+        return False
+
+    prose = [u for u in units if _is_prose(u) and not form_value(u)]
     ids = {id(u) for u in prose}
     for h in units:
         if id(h) in ids or h.cell is not None or h.tkey or h.rotated or not h.size:
@@ -4208,7 +4221,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 48  # 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 49  # 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -4617,6 +4630,13 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         ok, why = scopes[pno]
         # 데이터시트/사양서 페이지라도 표 밖의 설명 문장(Technical Specifications·Utilisation 아래 글 등)은 번역
         prose = datasheet_prose_ids(us) if (not ok and cfg.scope == "om" and DS_PROSE_REASON_RE.search(why or "")) else set()
+        if prose is not None and not ok and (why or "").startswith("적합성 선언서"):
+            # 적합성 선언서: 맨 위 큰 제목('Declaration of Conformity')도 번역 (인증 번호 표는 원문)
+            top = [u for u in us if u.cell is None and not u.tkey and not u.rotated and u.size
+                   and u.rect.y1 <= doc[pno].rect.y0 + 0.15 * doc[pno].rect.height and re.search(r"[A-Za-z]{3,}", u.text)]
+            if top:
+                big = max(u.size for u in top)
+                prose = prose | {id(u) for u in top if u.size >= 0.95 * big}
         run_ids = {id(u) for u in us if id(u) in running} if not ok else set()
         if prose:
             scopes[pno] = (False, f"{why} → 표 밖 설명 문장 {len(prose)}개는 번역")

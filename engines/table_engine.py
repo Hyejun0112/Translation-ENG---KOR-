@@ -151,7 +151,10 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         # 문장 중간 아이콘('Press [아이콘] to select …')이 있는 줄은 아이콘 자리 때문에 빈자리 판단이 맞지 않는다
         if "⟦I" in a["_text"] and not TERMINAL_RE.search(a["_text"]):
             return True
-        if not (soft and (filled or avail < 2.0 * fw)) and not WORD_CONNECTOR_END_RE.search(a["_text"]):
+        # 쉼표로 끝난 꽉 찬 본문 줄('… DIN EN ISO 4126-1, DIN EN 12266,' / 'DIN EN 12516, …')도 문장이 끝나지 않았다
+        comma = (bool(re.search(r",\s*$", a["_text"])) and width >= 0.85 * max(limit - left, 1.0)
+                 and not a.get("_rowmate") and not b.get("_rowmate"))
+        if not (soft and (filled or avail < 2.0 * fw)) and not WORD_CONNECTOR_END_RE.search(a["_text"]) and not comma:
             return False  # (연결어로 끝난 줄은 빈자리가 남아도 문장이 끝나지 않았다)
     return True
 
