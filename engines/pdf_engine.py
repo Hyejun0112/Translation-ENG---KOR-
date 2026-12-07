@@ -482,8 +482,11 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
     if out and all(o["_math"] for o in out):
         return []  # 수식만 있는 줄
     if len(out) >= 2 and MARKER_RE.match(out[0]["_text"]):
+        gap = out[1]["bbox"][0] - out[0]["bbox"][2]
+        far = gap > 3.0 * max(out[0]["spans"][0].get("size", 1.0), 1.0)
         out = out[1:]
-        out[0]["_marker"] = True
+        if not far:  # 멀리 떨어진 왼쪽 글자(그림 속 기호 등)는 이 줄의 글머리표가 아니다 → 새 항목으로 보지 않음
+            out[0]["_marker"] = True
     elif (len(out) >= 2 and re.fullmatch(r"\d{1,2}", out[0]["_text"].strip()) and re.match(r"[A-Z][a-z]", out[1]["_text"])
           and out[1]["bbox"][0] - out[0]["bbox"][2] >= 0.9 * max(out[0]["spans"][0]["size"], 1.0)):
         # 장 제목의 번호('4   Design and Function'): 점 없는 번호도 번호 칸에 그대로 두고 제목만 번역
@@ -613,6 +616,9 @@ def _rule_between(a, b, hedges) -> bool:
     return False
 
 
+_WORD_CONN_END_RE = re.compile(r"\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|than|per|via)\s*$", re.I)
+
+
 def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[Unit]:
     """블록이 나뉘어 따로 저장된 문단을 하나의 번역 단위로 합친다.
     블록 안에서 줄을 잇는 것과 같은 규칙(continues)을 쓴다. 표/다단 문구, 글머리표/번호/목차 줄은 합치지 않음."""
@@ -640,6 +646,11 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                 colw = max(la.get("_limit", la["bbox"][2]) - la.get("_left", la["bbox"][0]), 1.0)
                 wrapped = (strong_continuation(la, b.segs[0]) and la["bbox"][2] - la["bbox"][0] >= 0.85 * colw
                            and abs(a.rect.x0 - b.rect.x0) < 2.0 and a.text.strip() != b.text.strip())
+                # 연결어(of the / to / and)로 끝난 미완 문장 + 소문자로 시작하는 다음 줄(내어쓰기 포함):
+                # 'M = Centre-to-centre distance of the' / 'process connections' (옆 열에 사양 글이 있어도 한 문장)
+                if (not wrapped and strong_continuation(la, b.segs[0]) and _WORD_CONN_END_RE.search(la["_text"])
+                        and 0 <= b.rect.x0 - a.rect.x0 <= 4.0 * max(a.size, 1.0) and a.text.strip() != b.text.strip()):
+                    wrapped = True
                 if not wrapped and any(o is not a and o is not b and o.rect.y1 > b.rect.y0 + 1 and o.rect.y0 < b.rect.y1 - 1
                                        and (o.rect.x1 < b.rect.x0 or o.rect.x0 > b.rect.x1) and re.search(r"\w{2,}", o.text)
                                        for o in units):
@@ -1313,7 +1324,8 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
                 continue
             tb = t["bbox"]
             ov = min(mb[3], tb[3]) - max(mb[1], tb[1])
-            if ov < 0.5 * min(mh, tb[3] - tb[1]) or tb[0] < mb[2] - 0.5 or tb[0] - mb[2] > 45:
+            # 글머리표와 글 사이는 글자 크기의 몇 배 이내 (8pt 글자에서 40pt 떨어진 그림 속 기호는 글머리표가 아니다)
+            if ov < 0.5 * min(mh, tb[3] - tb[1]) or tb[0] < mb[2] - 0.5 or tb[0] - mb[2] > min(45.0, max(18.0, 4.0 * max(m["spans"][0].get("size", 1.0), 1.0))):
                 continue
             if best is None or tb[0] < best["bbox"][0]:
                 best = t
@@ -1427,11 +1439,21 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     mark_keep_columns(units)
     mark_keep_tables(units)
     try:
-        mk_text = flattened_markup(page)["text"]
+        mk = flattened_markup(page)
     except Exception:  # noqa: BLE001
-        mk_text = []
+        mk = {"text": [], "strings": []}
+    norm = lambda t: re.sub(r"\W+", "", t or "").lower()  # noqa: E731
+    toks = lambda t: re.findall(r"[a-z0-9]+", (t or "").lower())  # noqa: E731
+    mstr = [norm(x) for x in mk.get("strings", []) if norm(x)]
+    mwords = {w for x in mk.get("strings", []) for w in toks(x)}
     for u in units:  # 페이지에 박힌 검토 의견('Please apply minor comments …')은 문서 내용이 아니다 → 번역 안 함
-        if any(abs(u.rect & r) >= 0.5 * max(abs(u.rect), 1e-6) for r in mk_text if r.intersects(u.rect)):
+        nu = norm(u.text)
+        if not nu or not any(r.intersects(u.rect) for r in mk.get("text", [])):
+            continue
+        tw = toks(u.text)
+        # 같은 의견이 겹쳐 두 번 찍혀 글자가 섞여 나오는 경우('Consiteny check Consiteny check with …')도 낱말로 비교
+        by_words = bool(tw) and any(len(w) >= 3 for w in tw) and sum(1 for w in tw if w in mwords) >= 0.7 * len(tw)
+        if by_words or any(nu in m or (len(m) >= 6 and m in nu) for m in mstr):
             u.scope_keep = "검토 마크업(페이지에 박힌 의견) → 번역 안 함"
     return units
 
@@ -1778,7 +1800,9 @@ DS_PROSE_REASON_RE = re.compile(
 # ('데이터시트/양식 페이지 (표제 'X')' 는 X 가 위 키워드일 때만 해당 — 표제가 'Certificates'·'P&ID' 면 제외)
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 FORM_FIELD_RE = re.compile(r"^[^:]{1,45}:\s*[^:]{0,45}$")  # '칸 이름: 값' (값이 없어도 됨)
-SUBDOC_PAGE_RE = re.compile(r"\bPage\s*:?\s*(\d{1,3})\s*/\s*(\d{1,3})\b", re.I)
+SUBDOC_PAGE_RE = re.compile(r"\bPage\s*:?\s*(\d{1,3})\s*(?:/|of)\s*(\d{1,3})\b", re.I)
+# 같은 문서 안에서 '다수결'로 바꿔도 되는 약한 원문유지 판정 (제목·선 개수·이웃 쪽 추정). A3·도면 표제란·그림 조각 등은 제외
+SOFT_KEEP_RE = re.compile(r"^(?:제외 문서 제목|데이터시트/양식|도면/다이어그램으로 판단|앞뒤 쪽이 모두 원문 유지)")
 
 
 def unify_keep_tables(units: list) -> int:
@@ -1855,12 +1879,21 @@ def unify_subdoc_scopes(pages: list, per_page: dict, scopes: dict, doc) -> None:
     (같은 문서의 '앞뒤 쪽 원문유지'·'도면' 판정 쪽, 제목 키워드가 없어 통째 번역된 마지막 쪽 포함)."""
     sig: dict = {}
     for p in pages:
-        H = doc[p].rect.height
-        head = " ".join(u.text for u in per_page.get(p, []) if u.rect.y1 < doc[p].rect.y0 + 0.25 * H)
+        pg = doc[p]
+        R = pg.rect
+        try:  # 머리말(위 25%)·바닥글(아래 15%)의 'Page k / N', 'Page k of N'
+            head = pg.get_text("text", clip=fitz.Rect(R.x0, R.y0, R.x1, R.y0 + 0.25 * R.height))
+            foot = pg.get_text("text", clip=fitz.Rect(R.x0, R.y1 - 0.15 * R.height, R.x1, R.y1))
+        except Exception:  # noqa: BLE001
+            continue
         m = SUBDOC_PAGE_RE.search(head)
+        band = head
+        if not m:
+            m = SUBDOC_PAGE_RE.search(foot)
+            band = foot
         if not m:
             continue
-        words = set(re.findall(r"[a-z]{3,}", SUBDOC_PAGE_RE.sub("", head).lower()))
+        words = set(re.findall(r"[a-z]{3,}", SUBDOC_PAGE_RE.sub("", band).lower()))
         sig[p] = (words, int(m.group(2)), int(m.group(1)))
 
     def same(a, b):  # 머리말 낱말이 대부분 같다 (쪽 제목 'Data sheet'/'Speed curve' 정도만 달라도 같은 문서)
@@ -1878,17 +1911,18 @@ def unify_subdoc_scopes(pages: list, per_page: dict, scopes: dict, doc) -> None:
     if len(cur) >= 2:
         groups.append(cur)
     for g in groups:
+        n_keep = sum(1 for p in g if not scopes[p][0])
+        n_ok = sum(1 for p in g if scopes[p][0])
+        if n_keep and n_ok > n_keep:
+            # 대부분이 보통 번역 쪽인 문서: 몇 쪽만 '약한' 판정(제목 'Technical data', 선이 많은 그림 →
+            # '도면으로 판단')으로 원문 유지되면 같은 양식의 소제목·표·사양이 쪽마다 다르게 된다 → 다른 쪽처럼 번역
+            # (예: 운전 지침 5쪽 중 1쪽, WIKA 데이터시트 19쪽 중 치수 그림이 정밀한 4쪽)
+            for p in g:
+                if not scopes[p][0] and SOFT_KEEP_RE.search(scopes[p][1] or ""):
+                    scopes[p] = (True, f"같은 문서의 다른 쪽과 같게 번역 ({sig[p][2]}/{sig[p][1]}쪽)")
+            continue
         ds = next((scopes[p][1] for p in g if not scopes[p][0] and DS_PROSE_REASON_RE.search(scopes[p][1] or "")), None)
         if not ds:
-            continue
-        n_ds = sum(1 for p in g if not scopes[p][0])
-        n_ok = sum(1 for p in g if scopes[p][0])
-        if n_ok > n_ds:
-            # 대부분이 보통 매뉴얼 쪽인 문서(운전 지침 5쪽 중 1쪽만 'Technical data' 표 제목으로 시작):
-            # 그 한 쪽만 데이터시트로 원문 유지하면 같은 양식의 소제목·표가 쪽마다 다르게 된다 → 다른 쪽처럼 번역
-            for p in g:
-                if not scopes[p][0]:
-                    scopes[p] = (True, f"같은 문서의 다른 쪽과 같게 번역 ({sig[p][2]}/{sig[p][1]}쪽)")
             continue
         base = re.sub(r"\s*\(같은 문서.*$", "", ds)
         for p in g:
@@ -2592,7 +2626,7 @@ def flattened_markup(page) -> dict:
     날짜 '2025-07-23')을 기준으로, 그 앞뒤에 이어 그려진 색 상자(노란 바탕·빨간 테두리)·빨간 네모·작은 서명 그림까지.
     (번역문은 한글이 들어 있으므로 기준 글자로 잡히지 않는다 - 다시 번역하는 파일도 안전)
     반환: {"text": [Rect], "fill": [Rect], "stroke": [Rect], "image": [Rect]}"""
-    out = {"text": [], "fill": [], "stroke": [], "image": []}
+    out = {"text": [], "fill": [], "stroke": [], "image": [], "strings": [], "fonts": []}
     try:
         trace = page.get_texttrace()
     except Exception:  # noqa: BLE001
@@ -2602,6 +2636,13 @@ def flattened_markup(page) -> dict:
                and any(chr(c[0]).isalnum() for c in t["chars"])]
     if not anchors:
         return out
+    fonts = {t.get("font", "") for t in anchors}
+    # 그 글꼴이 이 페이지에서 '색 글자 의견'에만 쓰였을 때만 글꼴째 지울 수 있다 (문서 본문에 같은 글꼴이 있으면 안 지움)
+    out["fonts"] = sorted(f for f in fonts if all(
+        _saturated(t.get("color")) and not any(0xAC00 <= c[0] <= 0xD7A3 for c in t["chars"])
+        for t in trace if t.get("font", "") == f))
+    out["strings"] = sorted({"".join(chr(c[0]) for c in t["chars"]) for t in trace
+                             if t.get("font", "") in fonts and _saturated(t.get("color"))})
     try:
         log = page.get_bboxlog()
         draws = {d_.get("seqno"): d_ for d_ in page.get_drawings()}
@@ -2615,8 +2656,9 @@ def flattened_markup(page) -> dict:
         if back and "image" in kind:
             return False  # 그림은 의견 글 '뒤'에 붙은 것(서명)만 - 앞쪽의 로고·인증 마크는 문서 원래 그림
         if "text" in kind:
+            # 검토자 글꼴(한글 글꼴)의 색 글자만: 데이터시트 자체의 빨간 글자(개정 표시 등)는 문서 내용
             t = texts.get(i)
-            return t is not None and _saturated(t.get("color"))
+            return t is not None and _saturated(t.get("color")) and bool(_KO_FONT_RE.search(t.get("font", "")))
         if "path" in kind:
             d_ = draws.get(i)
             return d_ is not None and abs(r) < 0.1 * area and (_saturated(d_.get("fill")) or _saturated(d_.get("color")))
@@ -2638,16 +2680,99 @@ def flattened_markup(page) -> dict:
         while j < len(log) and markup_like(j):
             seqs.add(j)
             j += 1
+    # 도형은 의견 글자에 닿아 있거나(의견 상자·테두리, 거기서 이어진 지시선) 작은 표시(승인 네모)만 -
+    # 같은 순서 구간에 있어도 멀리 떨어진 큰 색 도형은 문서 원래 그림으로 본다
+    keep_rects = [fitz.Rect(log[i][1]) for i in seqs if "text" in log[i][0]]
+    paths = [i for i in sorted(seqs) if "path" in log[i][0]]
+    chosen: set = set()
+    grown = True
+    while grown:
+        grown = False
+        for i in paths:
+            if i in chosen:
+                continue
+            r = fitz.Rect(log[i][1])
+            near = any((r + (-3, -3, 3, 3)).intersects(q) for q in keep_rects)
+            if near or (r.width <= 25 and r.height <= 25):
+                chosen.add(i)
+                keep_rects.append(r)
+                grown = True
     for i in sorted(seqs):
         kind, r = log[i][0], fitz.Rect(log[i][1])
         if "text" in kind:
             out["text"].append(r)
         elif "image" in kind:
             out["image"].append(r)
-        elif "path" in kind:
+        elif "path" in kind and i in chosen:
             d_ = draws.get(i) or {}
             out["fill" if d_.get("fill") is not None else "stroke"].append(r)
     return out
+
+
+def _drop_font_text_blocks(page, basefonts: list) -> int:
+    """basefonts 글꼴만 쓰는 글자 묶음(BT…ET)을 페이지(와 그 안의 Form XObject) 명령에서 지운다. 반환: 지운 묶음 수"""
+    doc = page.parent
+    try:
+        fl = page.get_fonts(full=True)
+    except Exception:  # noqa: BLE001
+        return 0
+    want = {b for b in basefonts if b}
+    names: dict = {}  # 참조 객체 xref(0=페이지) → 그 글꼴의 리소스 이름들
+    for f in fl:
+        base = re.sub(r"^[A-Z]{6}\+", "", f[3] or "")
+        if base in want:
+            names.setdefault(f[6] if len(f) > 6 else 0, set()).add(f[4].encode("latin-1", "ignore"))
+    if not names:
+        return 0
+    targets = []
+    for ref, nm in names.items():
+        xs = page.get_contents() if not ref or ref == page.xref else [ref]
+        for x in xs:
+            targets.append((x, nm))
+    dropped = 0
+    for x, nm in targets:
+        try:
+            st = doc.xref_stream(x) or b""
+        except Exception:  # noqa: BLE001
+            continue
+        if re.search(rb"\bBI\b", st):
+            continue
+        toks = [(m.group(0), m.start(), m.end()) for m in _CS_TOKEN_RE.finditer(st)]
+        out, last, cur, stack, i = [], 0, None, [], 0
+        while i < len(toks):
+            tok, a0, a1 = toks[i]
+            if tok == b"q":
+                stack.append(cur)
+            elif tok == b"Q":
+                cur = stack.pop() if stack else cur
+            elif tok == b"Tf" and i >= 2:
+                cur = toks[i - 2][0].lstrip(b"/")
+            elif tok == b"BT":
+                j, used = i + 1, []
+                f_ = cur
+                while j < len(toks) and toks[j][0] != b"ET":
+                    if toks[j][0] == b"Tf" and j >= 2:
+                        f_ = toks[j - 2][0].lstrip(b"/")
+                        used.append(f_)
+                    elif toks[j][0] in (b"Tj", b"TJ", b"'", b'"'):
+                        used.append(f_)
+                    j += 1
+                shows = [u_ for u_ in used if u_ is not None]
+                cur = f_
+                if shows and all(u_ in nm for u_ in shows) and j < len(toks):
+                    out.append(st[last:a0])
+                    last = toks[j][2]
+                    dropped += 1
+                i = j + 1
+                continue
+            i += 1
+        if out:
+            out.append(st[last:])
+            try:
+                doc.update_stream(x, b"".join(out))
+            except Exception:  # noqa: BLE001
+                pass
+    return dropped
 
 
 def remove_flattened_markup(page, mk: dict) -> int:
@@ -2656,11 +2781,10 @@ def remove_flattened_markup(page, mk: dict) -> int:
         return 0
     n = 0
     base = _redact_kw(page)
-    if mk["text"]:
-        for r in mk["text"]:
-            page.add_redact_annot(r, fill=False)
-        page.apply_redactions(**base)
-        n += len(mk["text"])
+    if mk.get("fonts"):
+        # 글자는 영역으로 지우지 않는다(의견 상자가 표 글자 위에 겹쳐 있으면 표 글자까지 지워진다) →
+        # 의견에만 쓰인 글꼴로 쓴 글자 묶음(BT…ET)만 페이지 명령에서 뺀다
+        n += _drop_font_text_blocks(page, mk["fonts"])
     if mk["fill"] or mk["stroke"]:
         kw = dict(base, text=fitz.PDF_REDACT_TEXT_NONE,
                   graphics=getattr(fitz, "PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED", 2))
@@ -3489,7 +3613,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 29  # 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 35  # 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -3974,6 +4098,9 @@ def _looks_file_name(text: str) -> bool:
     return unders >= 2 and unders * 2 >= len(words) - 1
 
 
+PAGE_OF_RE = re.compile(r"(?:Page|Seite|Sheet|Blatt)\s*:?\s*(\d{1,4})\s+(?:of|von)\s+(\d{1,4})", re.I)
+
+
 # 그림 속 힘·모멘트 기호 라벨만 있는 줄 ('My Mx', '[+] Fz', 'Fres d', 'Fx s'): 'My'가 영어 낱말처럼 보여도 기호
 SYMBOL_LABEL_RE = re.compile(r"(?:\[[+\-]\]\s*)?[A-Z](?:[xyz]|res|[0-9])\s?[sd]?(?:\s+[A-Z](?:[xyz]|res|[0-9])\s?[sd]?)*")
 
@@ -3986,6 +4113,11 @@ def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
         u.align = "left"
     if u.text in overrides:
         u.ko, u.status = overrides[u.text], "OVERRIDE"
+        return
+    m = PAGE_OF_RE.fullmatch(u.text.strip())
+    if m and not u.scope_keep:
+        # 쪽 번호 'Page 17 of 19': 번역하면 '19 페이지 중 17 페이지'로 길어져 두 줄로 넘어간다 → 짧게 고정
+        u.ko, u.status = f"{m.group(1)}/{m.group(2)} 페이지", "TRANSLATED"
         return
     ptxt, tokens = protector.protect(u.text, tokenize_numbers=len(u.text) <= 80)
     u.ptxt, u.tokens = ptxt, tokens

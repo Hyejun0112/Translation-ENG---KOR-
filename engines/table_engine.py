@@ -89,6 +89,7 @@ CONNECTOR_END_RE = re.compile(r"(?:\b(?:and|or|of|the|a|an|to|with|for|in|on|by|
                               r"that|which|then|if|when|not|nor|than|see)|[,;:(/&+=\-–—])\s*$", re.I)
 
 
+LEGEND_ENTRY_RE = re.compile(r"^\s*[A-Za-zØø∅ΔΦφ][A-Za-z0-9₀-₉]{0,3}\s*=\s*\S")
 LABEL_NUM_RE = re.compile(r"^\s*(?:Fig(?:ure)?|Tab(?:le)?|Abb|Bild|Pos|Item)\.?\s*\d+[a-z]?\b", re.I)
 
 
@@ -112,6 +113,8 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         return False
     if LABEL_NUM_RE.match(b["_text"]) and LABEL_NUM_RE.match(a["_text"]):
         return False  # 그림·표 목록의 번호 칸('Fig. 1' / 'Fig. 2'): 줄마다 새 항목
+    if LEGEND_ENTRY_RE.match(b["_text"]) and not WORD_CONNECTOR_END_RE.search(a["_text"]):
+        return False  # 범례 항목('U = min. 200 mm', 'Ø D = …'): 줄마다 새 항목 (윗줄이 '… valid for a' 처럼 미완이면 제외)
     if (VALUE_LINE_RE.match(a["_text"]) and VALUE_LINE_RE.match(b["_text"])
             and not re.search(r"[,;/+&\-–]\s*$", a["_text"])):  # '960 rpm,' / '760 rpm' 은 한 목록
         return False  # 값만 있는 줄이 이어짐('-50 up to 130°C' / '-30 up to 120°C'): 표의 다른 행
