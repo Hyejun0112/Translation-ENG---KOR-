@@ -131,6 +131,14 @@ def cover_page_reason(page, units: list[Unit]) -> str:
 # 도면 표제란의 항목 이름 ('Circuit Diagram Number 100B0010'): 회로도 쪽은 어디에 있든 이 글이 있다
 DIAGRAM_NO_RE = re.compile(r"circuit\s+diagram\s+(?:number|no\b)", re.I)
 
+# 도면 표제란 항목 (독일식 CAD 양식: 배선도 쪽마다 있음)
+DRAWING_BLOCK_RE = [re.compile(p) for p in (
+    r"\bBearbeiter\b", r"\bGepr(?:ü|ue)ft\b", r"\bErsatz\s+(?:für|fuer|durch)\b", r"\bUrsprung\b",
+    r"\bAnlagenkennzeichen\b", r"\bOrtskennzeichen\b", r"\bÄnderung\b", r"\bGezeichnet\b",
+    r"\bZeichnungstyp\b", r"\bDokument-Nr\.", r"\bGez\.", r"\bFreigeg(?:\.|eben\b)", r"\bErstellt\s+mit\b",
+    r"\bBaugruppe\b", r"Die\s+Zeichnung\s+bleibt\s+unser",
+)]
+
 KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면")
 
 
@@ -161,7 +169,14 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     units = [u for u in units if not (u.scope_keep or "").startswith("글머리 기호")]
     area = abs(page.rect)
     if area > A4_AREA * 1.6:
-        return False, "대형 페이지(A3 이상) → 도면으로 판단"
+        if not (drawings_count < 200 and len(units) <= 40
+                and any(len(u.text) <= 60 and INDEX_PAGE_RE.search(u.text) for u in units)):
+            return False, "대형 페이지(A3 이상) → 도면으로 판단"
+        return True, "문서 목록 페이지 (A3)"  # 큰 종이에 만든 문서 목록('Table of Contents' 표) - 같은 양식의 A4 쪽처럼 번역
+    text_all = " | ".join(u.text for u in units)
+    if sum(1 for rx in DRAWING_BLOCK_RE if rx.search(text_all)) >= 4:
+        # 독일식 도면 표제란(Bearbeiter / Geprüft / Ersatz für / Ursprung …): 배선도·도면 쪽
+        return False, "도면 페이지 (표제란 'Bearbeiter/Geprüft…')"
     if is_toc_page(units):
         return True, "목차 페이지"
     why = cover_page_reason(page, units)
@@ -172,6 +187,12 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     if m and not re.search(r"contents|목차", title, re.I):
         if is_prose_page(units):
             return True, f"제목에 '{m.group(0)}'가 있으나 문장 위주 페이지라 번역"
+        if (units and len(units) <= 45 and drawings_count < 80
+                and re.search(r"drawing|diagram|P\s*&\s*I|schematic|plan\b", m.group(0), re.I)
+                and sum(1 for u in units if u.cell is not None) < 0.3 * len(units)):
+            # 매뉴얼 부록의 표지 쪽('13.2 Dimensional drawing' 제목만 있는 쪽), 그림(사진)으로 넣은 배선도와
+            # 설명·범례가 있는 쪽: 선으로 그린 도면이 아니다 → 다른 매뉴얼 쪽처럼 번역 (그림 속 글자는 그대로)
+            return True, f"제목에 '{m.group(0)}'가 있으나 선 도면이 아닌 설명/표지 쪽이라 번역"
         return False, f"제외 문서 제목 '{m.group(0)}'"
     if units and not is_prose_page(units):
         # 양식형 데이터시트: 글이 거의 다 표 칸 안에 있고, 제목 칸(페이지 아래 표제란 포함)에 제외 키워드가 있음

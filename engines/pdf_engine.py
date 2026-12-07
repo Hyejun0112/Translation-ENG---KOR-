@@ -98,6 +98,7 @@ class Unit:
     hang: float = 0.0        # 내어쓰기: 둘째 줄부터 왼쪽 시작이 첫 줄보다 안쪽인 정도 ("1. 글…" 의 다음 줄)
     #                          음수면 첫 줄 들여쓰기: 첫 줄만 그만큼 안쪽에서 시작 ('7   Fig. 22 shows …' 단계 문단)
     symbol: bool = False     # 첨자가 붙은 기호 (P wbox, V PA total, T bed ave …) → 번역하지 않고 원본 그대로
+    callouts: list = field(default_factory=list)  # 문장 속 네모 번호(① 등)의 원래 테두리 자리 → 번역 그릴 때 지운다
 
 
 PUNCT = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
@@ -145,7 +146,7 @@ def classify_page(page) -> str:
 
 
 # 글머리표/번호 기호만 있는 조각: "–", "•", "1.", "a)", "1.2.3"
-MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—►▶➢✓□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]"
+MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—►▶➢➤✓□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]"
                        r"|\d{1,2}(?:\.\d{1,2}){0,3}\.?"
                        r"|\(?(?:I{1,3}|IV|VI{0,3}|IX|XI{0,3}|XIV|XVI{0,3}|i{1,3}|iv|vi{0,3}|ix|xi{0,3})[.)]?)$")  # 로마 숫자 I, II, IV.
 
@@ -367,7 +368,7 @@ def _fix_span(s: dict) -> dict:
     return dict(s, text=t) if t is not s["text"] else s
 
 
-BULLET_CH_RE = re.compile(r"^[•●▪■◦○‣·►▶➢✓□❑–—\-\uf0b7\uf0a7\u2460-\u24ff\u2776-\u2793]$")
+BULLET_CH_RE = re.compile(r"^[•●▪■◦○‣·►▶➢➤✓□❑–—\-\uf0b7\uf0a7\u2460-\u24ff\u2776-\u2793]$")
 
 
 def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[list] = None,
@@ -483,6 +484,12 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
     if len(out) >= 2 and MARKER_RE.match(out[0]["_text"]):
         out = out[1:]
         out[0]["_marker"] = True
+    elif (len(out) >= 2 and re.fullmatch(r"\d{1,2}", out[0]["_text"].strip()) and re.match(r"[A-Z][a-z]", out[1]["_text"])
+          and out[1]["bbox"][0] - out[0]["bbox"][2] >= 0.9 * max(out[0]["spans"][0]["size"], 1.0)):
+        # 장 제목의 번호('4   Design and Function'): 점 없는 번호도 번호 칸에 그대로 두고 제목만 번역
+        # (붙여서 번역하면 '4 설계 및 기능' 이 번호 자리에서 시작해 다른 제목들과 줄이 어긋난다)
+        out = out[1:]
+        out[0]["_marker"] = True
     return out
 
 
@@ -500,6 +507,8 @@ def join_hyphenated(parts: list[str]) -> str:
             out = t
         elif out.endswith("\u00ad"):
             out = out[:-1] + t
+        elif out.endswith("\u2010") and len(out) > 2 and out[-2].islower() and t[:1].islower():
+            out = out[:-1] + t  # 줄 끝 U+2010 = 낱말을 끊은 하이픈 ('regula‐' + 'tions' → 'regulations')
         elif out.endswith("-") and len(out) > 2 and out[-2] not in " -" and t[:1].isalnum():
             out = out + t
         else:
@@ -566,7 +575,8 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
                 lines=lines, uls=uls, segs=list(g), symbol=symbol,
                 hang=_hang_of(g, text, cell),
                 icon_map={f"⟦I{sp['_icon_id']}⟧": fitz.Rect(sp["_icon_rect"]) for ln in g for sp in ln["spans"]
-                          if sp.get("_icon_id") and f"⟦I{sp['_icon_id']}⟧" in text})
+                          if sp.get("_icon_id") and f"⟦I{sp['_icon_id']}⟧" in text},
+                callouts=[tuple(sp["_callout"]) for ln in g for sp in ln["spans"] if sp.get("_callout")])
 
 
 def _hang_of(g: list[dict], text: str, cell) -> float:
@@ -1112,10 +1122,144 @@ def annotate_segments(blocks: list, cells: list, vedges: list, thin: list) -> se
     return used_rules
 
 
+_CALLOUT_TXT_RE = re.compile(r"^(?:[1-9]|1\d|20|[A-Z])$")
+
+
+def convert_inline_callouts(page, d: dict) -> None:
+    """문장 속 네모 테두리 번호('Remove caps [1] from the compensators [2].')를 ①②로 바꾼다.
+    테두리는 글자가 아니라 선 4개로 그려져 있어, 번역하면 번호만 옮겨지고 빈 테두리가 영어 자리에 남아
+    한글 위에 겹친다 → 번호는 동그라미 숫자로 번역문에 넣고, 테두리 자리는 번역 그릴 때 지운다(callouts).
+    줄 맨 앞의 번호(그림 범례·단계 번호)는 그대로 둔다."""
+    try:
+        paths = [fitz.Rect(x["rect"]) for x in page.get_drawings()
+                 if x.get("fill") is None and x.get("color") is not None and x["rect"].width <= 14 and x["rect"].height <= 14
+                 and 1 <= len(x.get("items", [])) <= 6]
+    except Exception:  # noqa: BLE001
+        return
+    if len(paths) < 3:
+        return
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            spans = ln.get("spans", [])
+            seen_text = False
+            for sp in spans:
+                t = sp["text"].strip()
+                if not t:
+                    continue
+                if seen_text and _CALLOUT_TXT_RE.match(t):
+                    r = fitz.Rect(sp["bbox"])
+                    zone = r + (-4, -3, 4, 3)
+                    near = [q for q in paths if zone.contains(q)]
+                    if len(near) >= 3:
+                        fr = fitz.Rect(near[0])
+                        for q in near[1:]:
+                            fr |= q
+                        if (fr.width <= 15 and fr.height <= 15 and fr.x0 <= r.x0 + 0.5 and fr.x1 >= r.x1 - 0.5
+                                and fr.y0 <= (r.y0 + r.y1) / 2 <= fr.y1):
+                            sp["text"] = sp["text"].replace(t, chr(0x2460 + int(t) - 1) if t.isdigit()
+                                                            else chr(0x24B6 + ord(t) - 65))
+                            sp["_callout"] = (fr.x0, fr.y0, fr.x1, fr.y1)
+                if re.search(r"[A-Za-z]{2,}", t):
+                    seen_text = True
+
+
+def split_heading_number_spans(page, d: dict) -> None:
+    """'4   Design and Function' 처럼 장 번호와 제목이 넓은 간격(탭)으로 떨어져 있는데 한 조각(span)으로 저장된 줄:
+    글자 위치를 보고 번호와 제목을 두 조각으로 나눈다 (→ 번호는 번호 칸에 두고 제목만 번역)."""
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            spans = ln.get("spans", [])
+            if not spans:
+                continue
+            sp = spans[0]
+            m = re.match(r"^(\d{1,2})(\s+)([A-Z][a-z])", sp["text"])
+            if not m or sp["size"] < 11:
+                continue
+            try:
+                raw = page.get_text("rawdict", clip=fitz.Rect(sp["bbox"]) + (-1, -1, 1, 1))
+            except Exception:  # noqa: BLE001
+                continue
+            chars = [c for rb in raw.get("blocks", []) for rl in rb.get("lines", []) for rs in rl.get("spans", [])
+                     for c in rs.get("chars", [])]
+            num_end = title_x = None
+            for i, c in enumerate(chars):
+                if c["c"] == m.group(1)[-1] and num_end is None:
+                    num_end = c["bbox"][2]
+                elif num_end is not None and c["c"] == m.group(3)[0]:
+                    title_x = c["bbox"][0]
+                    break
+            if num_end is None or title_x is None or title_x - num_end < 0.9 * sp["size"]:
+                continue
+            x0, y0, x1, y1 = sp["bbox"]
+            a = dict(sp, text=m.group(1), bbox=(x0, y0, num_end, y1))
+            b2 = dict(sp, text=sp["text"][m.end(2):], bbox=(title_x, y0, x1, y1),
+                      origin=(title_x, sp["origin"][1]))
+            ln["spans"] = [a, b2] + spans[1:]
+
+
+def mark_stroked_spans(page, d: dict) -> None:
+    """채움+외곽선('2 Tr')으로 굵게 보이게 그린 글자(글꼴 이름엔 Bold 가 없음)를 굵은 글씨로 표시한다.
+    표시하지 않으면 'Basic requirements', 'WARNING' 같은 굵은 소제목이 번역 후 보통 글씨가 된다."""
+    try:
+        tr = page.get_texttrace()
+    except Exception:  # noqa: BLE001
+        return
+    rects = [fitz.Rect(t["bbox"]) for t in tr if t.get("type") == 1 and (t.get("linewidth") or 0) > 0.05]
+    if not rects:
+        return
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            for sp in ln.get("spans", []):
+                if not sp["text"].strip():
+                    continue
+                r = fitz.Rect(sp["bbox"])
+                area = max(abs(r), 1e-6)
+                if any(abs(r & q) >= 0.6 * area for q in rects if q.intersects(r)):
+                    sp["flags"] = sp.get("flags", 0) | 16
+
+
+def join_bullet_lines(d: dict) -> None:
+    """글머리표('➤', '•')만 따로 한 줄로 저장된 PDF: 같은 높이 바로 오른쪽 줄 앞에 붙인다.
+    떨어진 채로 두면 문장의 둘째 줄이 글머리표 아래 내어쓰기로 보여 글머리표 쪽에 붙고
+    ('➤ greased type.'), 첫 줄과 둘째 줄이 따로 번역돼 같은 자리에 겹쳐 그려진다."""
+    lines = [(b, ln) for b in d.get("blocks", []) for ln in b.get("lines", [])]
+    for b, ln in lines:
+        t = "".join(s["text"] for s in ln.get("spans", [])).strip()
+        if not (t and BULLET_CH_RE.match(t)) or abs(ln.get("dir", (1, 0))[0] - 1.0) > 0.01:
+            continue
+        if t in "-–—" or "\u2460" <= t <= "\u24ff" or "\u2776" <= t <= "\u2793":
+            continue  # 줄표('-' = 표의 '해당 없음')·동그라미 번호(범례 번호)는 옆 칸 글과 붙이지 않는다
+        x0, y0, x1, y1 = ln["bbox"]
+        size = max(max(s["size"] for s in ln["spans"]), 1.0)
+        best = None
+        for b2, m in lines:
+            if m is ln or not m.get("spans"):
+                continue
+            mx0, my0, mx1, my1 = m["bbox"]
+            if abs(my1 - y1) > 0.35 * size or abs(my0 - y0) > 0.6 * size:
+                continue
+            gap = mx0 - x1
+            if -0.5 <= gap <= 2.5 * size and (best is None or gap < best[0]):
+                best = (gap, b2, m)
+        if best is None:
+            continue
+        _, b2, m = best
+        m["spans"] = list(ln["spans"]) + m["spans"]
+        m["bbox"] = (x0, min(y0, m["bbox"][1]), m["bbox"][2], max(y1, m["bbox"][3]))
+        ln["spans"] = []
+    for b in d.get("blocks", []):
+        if "lines" in b:
+            b["lines"] = [ln for ln in b["lines"] if ln.get("spans")]
+
+
 def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출."""
     d = page.get_text("dict", flags=TEXT_FLAGS)
     split_icon_spans(page, d)
+    split_heading_number_spans(page, d)
+    mark_stroked_spans(page, d)
+    convert_inline_callouts(page, d)
+    join_bullet_lines(d)
     vedges, hedges, thin = page_geometry(page)
     cells = merge_unruled_cells(find_table_cells(page) if table_cells is None else table_cells, hedges)
     units: list[Unit] = []
@@ -1625,6 +1769,74 @@ DS_PROSE_REASON_RE = re.compile(
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 FORM_FIELD_RE = re.compile(r"^[^:]{1,45}:\s*[^:]{0,45}$")  # '칸 이름: 값' (값이 없어도 됨)
 SUBDOC_PAGE_RE = re.compile(r"\bPage\s*:?\s*(\d{1,3})\s*/\s*(\d{1,3})\b", re.I)
+
+
+def unify_keep_tables(units: list) -> int:
+    """같은 양식의 표는 문서 전체에서 같게: 어느 쪽에서 '수치 위주 표'로 원문 유지된 표와 행·열 이름이
+    대부분(60% 이상) 같은 표는, 행 수가 적어 기준에 못 미쳤어도 같이 원문 유지한다
+    (예: 소음 표 3쪽 중 마지막 쪽만 머리글이 번역되던 문제). 반환: 바꾼 문구 수."""
+    tables: dict = {}
+    for u in units:
+        if u.tkey and not u.rotated:
+            tables.setdefault((u.page, u.tkey[0]), []).append(u)
+
+    def labels(us):
+        # 낱말 이름만 (단위 'bar', 'psi', 'kPa' 같은 짧은 기호는 여러 표에 흔해서 같은 양식의 근거가 못 된다)
+        return {re.sub(r"\s+", " ", u.text.strip()).lower() for u in us
+                if re.search(r"[A-Za-z]{4,}", u.text) and len(re.findall(r"[A-Za-z]{2,}", u.text)) >= 2}
+
+    kept = [labels(us) for us in tables.values()
+            if any((u.scope_keep or "").startswith("수치 위주 표") for u in us)]
+    kept = [k for k in kept if len(k) >= 3]
+    n = 0
+    if not kept:
+        return 0
+    for key, us in tables.items():
+        if any((u.scope_keep or "").startswith("수치 위주 표") for u in us):
+            continue
+        lb = labels(us)
+        if len(lb) < 3:
+            continue
+        if any(len(lb & k) >= 0.6 * len(lb) for k in kept):
+            for u in us:
+                if not u.scope_keep:
+                    u.scope_keep = "수치 위주 표 → 원문 유지 (같은 양식의 다른 표와 통일)"
+                    n += 1
+    return n
+
+
+def running_band_ids(pages: list, per_page: dict, scopes: dict, doc) -> set:
+    """원문 유지 쪽(도면·데이터시트)에 있는 머리말·바닥글 중, 같은 글이 다른 번역 쪽에서 번역되는 것(id).
+    매뉴얼 부록 도면 쪽의 '13 Annex / 13.2 Dimensional drawing', 'Assembly and operating manual …' 이
+    앞뒤 쪽에선 한글인데 도면 쪽에서만 영어로 남지 않게 한다."""
+    band: dict = {}
+    for p in pages:
+        H = doc[p].rect.height
+        y0 = doc[p].rect.y0
+        for u in per_page.get(p, []):
+            if u.rotated or not re.search(r"[A-Za-z]{3,}", u.text):
+                continue
+            if u.rect.y1 <= y0 + 0.1 * H or u.rect.y0 >= y0 + 0.9 * H:
+                band.setdefault(re.sub(r"\s+", " ", u.text.strip()), []).append((p, u))
+    out = set()
+    for t, lst in band.items():
+        pgs = {p for p, _ in lst}
+        if len(pgs) < 3 or not any(scopes.get(p, (True, ""))[0] for p in pgs):
+            continue
+        out |= {id(u) for p, u in lst if not scopes.get(p, (True, ""))[0]}
+    return out
+
+
+def _large_doc_list(page) -> bool:
+    """A3 이상 큰 쪽이지만 도면이 아니라 문서 목록('Table of Contents' 표)인가 (선이 적고 글이 적다)"""
+    try:
+        from engines.scope_engine import INDEX_PAGE_RE
+        if len(page.get_cdrawings()) >= 200:
+            return False
+        words = page.get_text("words")
+        return len(words) <= 300 and bool(INDEX_PAGE_RE.search(" ".join(w[4] for w in words)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def unify_subdoc_scopes(pages: list, per_page: dict, scopes: dict, doc) -> None:
@@ -2408,6 +2620,10 @@ def _place_lines(u: Unit, font, size: float, lines: list[str]):
     asc = min(max(asc, 0.7), 1.0)
     if u.size and not u.rotated and u.origin_y > u.rect.y0:
         y = _ink(u).y0 + 0.78 * size  # 원래 글자 윗선에 맞춤 (원래 크기면 원래 기준선과 같음)
+        if len(lines) == 1 and len(u.lines or []) <= 1 and size < u.size and not u.leader:
+            # 한 줄 → 한 줄: 작아진 글자를 윗선에 맞추면 같은 줄의 다른 글(표의 값, 원문 유지 글)보다 떠 보인다
+            # → 원래 기준선에 맞춘다 (글자가 원래 칸 위로 나가지 않는 범위에서)
+            y = max(y, min(u.origin_y, u.rect.y1 - 0.2 * size))
     else:
         y = u.rect.y0 + asc * size
     placed = []
@@ -2537,6 +2753,64 @@ def _conflicts(u: Unit, placed: list, size: float, font, others: list[Unit]) -> 
 def _same_as_source(u: Unit) -> bool:
     norm = lambda t: re.sub(r"\s+", "", t or "")  # noqa: E731
     return norm(u.ko) == norm(u.text)
+
+
+_CS_TOKEN_RE = re.compile(rb"%[^\r\n]*|\((?:\\.|[^\\()])*\)|<<|>>|<[0-9A-Fa-f\s]*>|\[|\]|/[^\s/\[\]()<>{}%]*|[^\s/\[\]()<>{}%]+")
+
+
+def pin_text_linewidth(page) -> int:
+    """글자 외곽선 굵기(w)를 글자 묶음(BT…ET)마다 다시 적어 둔다.
+    가짜 굵은 글씨(채움+외곽선, '2 Tr')를 쓰는 PDF는 선 굵기 '0.19 w'를 앞쪽 글자 묶음 안에서 한 번만 정하고
+    뒤의 글자들이 그 값을 물려 쓴다. 번역하면서 그 앞 묶음이 지워지면 남은 영어(번호·모델명)는 기본값
+    1.0 으로 그려져 뭉개진 굵은 글씨가 된다 → 지우기 전에 묶음마다 그때의 굵기를 고정한다.
+    반환: 고친 내용 스트림 수 (외곽선 글자가 없는 페이지는 손대지 않음)."""
+    try:
+        xrefs = page.get_contents()
+        doc = page.parent
+        streams = [doc.xref_stream(x) or b"" for x in xrefs]
+    except Exception:  # noqa: BLE001
+        return 0
+    if not any(re.search(rb"\b[12567]\s+Tr\b", st) for st in streams):
+        return 0
+    # (MuPDF 의 지우기 처리는 글자 묶음 '안'의 w 를 모두 버린다 → 묶음 '앞'에 그 묶음이 쓰는 굵기를 적는다)
+    num = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+    cur, stack, changed = b"1", [], 0
+    for x, st in zip(xrefs, streams):
+        if re.search(rb"\bBI\b", st):
+            return changed  # 인라인 그림이 있는 스트림은 안전하게 건너뛴다
+        toks = [(m.group(0), m.start(), m.end()) for m in _CS_TOKEN_RE.finditer(st)]
+        out, last, n, i = [], 0, 0, 0
+        while i < len(toks):
+            tok, a0, _ = toks[i]
+            if tok == b"q":
+                stack.append(cur)
+            elif tok == b"Q":
+                cur = stack.pop() if stack else cur
+            elif tok == b"w" and i and num.fullmatch(toks[i - 1][0]):
+                cur = toks[i - 1][0]
+            elif tok == b"BT":
+                j, inner = i + 1, None
+                while j < len(toks) and toks[j][0] != b"ET":
+                    if toks[j][0] == b"w" and num.fullmatch(toks[j - 1][0]):
+                        inner = inner or toks[j - 1][0]
+                        cur = toks[j - 1][0]
+                    j += 1
+                out.append(st[last:a0])
+                # 지우기 처리는 굵기를 '선을 그을 때'만 다시 적는다 → 쪽 밖의 보이지 않는 짧은 선을 그 굵기로 그어 둔다
+                out.append((inner or cur) + b" w -9000 -9000 m -8999 -9000 l S ")
+                last = a0
+                n += 1
+                i = j
+                continue
+            i += 1
+        if n:
+            out.append(st[last:])
+            try:
+                doc.update_stream(x, b"".join(out))
+                changed += 1
+            except Exception:  # noqa: BLE001
+                pass
+    return changed
 
 
 def _redact_kw(page, whiteout: bool = False) -> dict:
@@ -2870,6 +3144,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             page.add_redact_annot(fitz.Rect(u.rect) + (-1, -1, 1, 1), fill=False)
             n_redact += 1
     if n_redact:
+        pin_text_linewidth(page)  # 지우는 글자 묶음에 든 외곽선 굵기를 남은 글자가 잃지 않게
         apply_redactions(page, cfg.whiteout and not any_ocr)
         # 확인: 잉크 영역만 좁게 지우면, 글꼴 상자가 큰 글자(차트 라벨 등)는 MuPDF 가 '덜 덮였다'고 보고 남겨 둔다
         # → 원문 낱말이 아직 남은 문구는 줄 상자 전체로 한 번 더 지운다 (안 그러면 영어 위에 한글이 겹쳐 찍힘)
@@ -2918,6 +3193,30 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         for u in icon_units:
             u.obstacles += [u.icon_map[t] for t in u._icon_seq]
             u._icon_seq = []
+    #  2-4) 문장 속 네모 번호의 빈 테두리 지우기 (번호는 ①② 로 번역문 안에 들어감)
+    co_units = [u for u in todo if u.callouts]
+    if co_units and hasattr(fitz, "PDF_REDACT_TEXT_NONE"):
+        kw = _redact_kw(page)
+        # (테두리 선은 'REMOVE_IF_COVERED' 로는 지워지지 않는다 → 네 변 위의 작은 점만 '닿으면 지우기'로:
+        #  점이 테두리 선 위에만 있으므로 다른 선·밑줄은 건드리지 않는다)
+        kw["graphics"] = getattr(fitz, "PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED", 2)
+        kw["text"] = fitz.PDF_REDACT_TEXT_NONE
+        try:
+            n0 = len(page.get_cdrawings())
+        except Exception:  # noqa: BLE001
+            n0 = None
+        for u in co_units:
+            for c in u.callouts:
+                x0, y0, x1, y1 = c
+                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                for px, py in ((cx, y0 + 0.8), (cx, y1 - 0.8), (x0 + 0.8, cy), (x1 - 0.8, cy)):
+                    page.add_redact_annot(fitz.Rect(px - 0.15, py - 0.15, px + 0.15, py + 0.15), fill=False)
+        page.apply_redactions(**kw)
+        if n0 is not None:
+            try:
+                stats["ul_removed"] += max(0, n0 - len(page.get_cdrawings()))
+            except Exception:  # noqa: BLE001
+                pass
 
     # 3) OCR 영역: 원본 배경색으로 영어를 덮는 패치 (표 셀이면 괘선을 침범하지 않게 셀 안쪽으로 제한)
     for u, fname, size, placed, area, color in plans:
@@ -3065,7 +3364,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 14  # 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 24  # 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -3262,7 +3561,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         if cls == "empty":
             scopes[pno] = (False, "빈 페이지")
             continue
-        if cfg.scope == "om" and abs(page.rect) > A4_AREA * 1.6:
+        if cfg.scope == "om" and abs(page.rect) > A4_AREA * 1.6 and not _large_doc_list(page):
             scopes[pno] = (False, "대형 페이지(A3 이상) → 도면으로 판단")
             continue
         try:  # 그림 조각이 수천 개인 페이지(곡선·도면을 잘게 나눠 저장): 글자 지우기가 매우 느리고 위험 → 원본 그대로
@@ -3417,7 +3716,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 pg = doc[q]
                 if classify_page(pg) != "native":
                     continue
-                if abs(pg.rect) > A4_AREA * 1.6:
+                if abs(pg.rect) > A4_AREA * 1.6 and not _large_doc_list(pg):
                     nb_scopes[q] = (False, "대형 페이지(A3 이상) → 도면으로 판단")
                     us_q = []
                 else:
@@ -3432,13 +3731,18 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             scopes[p_] = nb_scopes[p_]
     if cfg.scope == "om":
         unify_subdoc_scopes(pages, per_page, scopes, doc)
+    running = running_band_ids(pages, per_page, scopes, doc) if cfg.scope == "om" else set()
     for pno in pages:
         us = per_page[pno]
         ok, why = scopes[pno]
         # 데이터시트/사양서 페이지라도 표 밖의 설명 문장(Technical Specifications·Utilisation 아래 글 등)은 번역
         prose = datasheet_prose_ids(us) if (not ok and cfg.scope == "om" and DS_PROSE_REASON_RE.search(why or "")) else set()
+        run_ids = {id(u) for u in us if id(u) in running} if not ok else set()
         if prose:
             scopes[pno] = (False, f"{why} → 표 밖 설명 문장 {len(prose)}개는 번역")
+        if run_ids - prose:
+            scopes[pno] = (False, f"{scopes[pno][1]} → 머리말·바닥글 {len(run_ids - prose)}개는 다른 쪽과 같게 번역")
+        prose = prose | run_ids
         for i, u in enumerate(us):
             u.idx = i
             if not ok and id(u) not in prose:
@@ -3450,6 +3754,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 # 그대로 찍힌다. 손대지 않으면 원본 글꼴로 정상 표시되므로 원문 유지
                 u.scope_keep = "글자 인코딩 깨짐(원본 글꼴) → 원문 유지"
             all_units.append(u)
+    unify_keep_tables(all_units)
     # 보호 토큰화 직전 상태(파일·설정만으로 결정됨)를 캐시에 저장 → 다음 실행에서 분석을 건너뛴다.
     # (classify_unit/fix_ocr_tokens 는 _finalize_units 에서 매번 새로 실행 → 용어집·수정번역 즉시 반영)
     if units_cache_key is not None:

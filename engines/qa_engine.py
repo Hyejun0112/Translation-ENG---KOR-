@@ -126,7 +126,9 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                 # 선/도형(표 괘선·그림의 선·박스)이 하나도 빠지지 않았는지: 개수 변화는 다시 그린 밑줄만큼만 허용
                 if draw_delta is not None:
                     try:
-                        na, nb = len(a.get_cdrawings()), len(b.get_cdrawings())
+                        def ndraw(pg):  # 쪽 밖의 보이지 않는 선(글자 외곽선 굵기 고정용)은 세지 않는다
+                            return sum(1 for d_ in pg.get_cdrawings() if fitz.Rect(d_["rect"]).intersects(pg.rect + (-50, -50, 50, 50)))
+                        na, nb = ndraw(a), ndraw(b)
                         if nb - na != draw_delta.get(pno, 0) and not visually_same(a, b):
                             draw_bad.append(pno + 1)
                     except Exception:  # noqa: BLE001

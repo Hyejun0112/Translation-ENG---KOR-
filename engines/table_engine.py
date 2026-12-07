@@ -89,6 +89,9 @@ CONNECTOR_END_RE = re.compile(r"(?:\b(?:and|or|of|the|a|an|to|with|for|in|on|by|
                               r"that|which|then|if|when|not|nor|than|see)|[,;:(/&+=\-–—])\s*$", re.I)
 
 
+LABEL_NUM_RE = re.compile(r"^\s*(?:Fig(?:ure)?|Tab(?:le)?|Abb|Bild|Pos|Item)\.?\s*\d+[a-z]?\b", re.I)
+
+
 def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     """b(아래 줄)가 a(윗줄)에서 이어지는 같은 문단/같은 칸의 글인가.
     아래 중 하나라도 해당하면 '새 항목'으로 본다 (잘못 합쳐지면 번역이 섞이고 자리가 틀어진다):
@@ -102,6 +105,8 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     size = max(a["_size"], 1.0)
     if b.get("_marker") or BULLET_RE.match(b["_text"]):
         return False
+    if LABEL_NUM_RE.match(b["_text"]) and LABEL_NUM_RE.match(a["_text"]):
+        return False  # 그림·표 목록의 번호 칸('Fig. 1' / 'Fig. 2'): 줄마다 새 항목
     if TOC_LINE_RE.search(a["_text"]) or TOC_LINE_RE.search(b["_text"]):
         return False  # 목차 줄('Title . . . . 11')은 한 줄이 한 항목
     if abs(a["_size"] - b["_size"]) > 0.6:
@@ -144,7 +149,14 @@ def strong_continuation(a: dict, b: dict) -> bool:
     'but boiler water' 처럼 한 낱말짜리 줄이 끼어 있어도 문장이 이어지는 중이면 끊지 않는다."""
     if len(re.findall(r"[A-Za-z]{2,}", a.get("_grp_text") or a["_text"])) < 2:
         return False  # 기호/한 낱말(⌀D, c₄, 3)은 문장이 아니다
-    return not TERMINAL_RE.search(a["_text"]) and _starts_like_continuation(b["_text"])
+    if TERMINAL_RE.search(a["_text"]):
+        return False
+    if (a.get("_item") and not b.get("_marker") and re.search(r"[a-z]{3,}\W*$", a["_text"])
+            and re.match(r"[A-Z]{2,}\b", b["_text"].lstrip("\"'“‘(")) and abs(b["bbox"][0] - a["bbox"][0]) <= 1.5):
+        # 글머리표 항목 안에서 문장 중간에 줄이 바뀌고 다음 줄이 대문자 이름으로 시작
+        # ('➤ Have the overall technical condition checked by an authorised' / 'KAESER SERVICE technician.')
+        return True
+    return _starts_like_continuation(b["_text"])
 
 
 def _centered(a: dict, b: dict) -> bool:
@@ -188,6 +200,7 @@ def line_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]
                 groups[-1].append(s)  # 같은 줄의 이어지는 조각
                 continue
             last["_grp_text"] = " ".join(x["_text"] for x in groups[-1])
+            last["_item"] = bool(groups[-1][0].get("_marker"))
             if x_ok(groups[-1], s) and continues(last, s, hedges):
                 groups[-1].append(s)
                 continue
@@ -225,6 +238,7 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
                 if any(g is m for m in match):
                     continue
                 g[-1]["_grp_text"] = " ".join(x["_text"] for x in g)
+                g[-1]["_item"] = bool(g[0].get("_marker"))
                 if (_same_col(g[-1]["bbox"], s["bbox"]) or (len(row) == 1 and x_ok(g, s))) \
                         and continues(g[-1], s, hedges):
                     hit = g
@@ -320,6 +334,8 @@ def _col_continues(a: dict, b: dict) -> bool:
     - 넓은 열(150pt 이상)을 꽉 채운 미완 문장 줄 다음 ('… Pumping and Mixing' / 'Module Unit Skid …')
     - 위아래 모두 제목식 대문자 ('Poppet Valve to Air Relief' / 'Valve Pipework', 'Mounting' / 'Bracket')
     좁은 열에서 칸을 꽉 채운 목록 항목('Leak into condensate' / 'Make-up water quality')은 새 항목으로 본다."""
+    if LABEL_NUM_RE.match(b["_text"]) and LABEL_NUM_RE.match(a["_text"]):
+        return False  # 'Fig. 1' / 'Fig. 2' 번호 칸은 줄마다 새 항목
     if strong_continuation(a, b) or _starts_like_continuation(b["_text"]) or CONNECTOR_END_RE.search(a["_text"]):
         return True
     left, limit = a.get("_left", a["bbox"][0]), a.get("_limit", a["bbox"][2])
@@ -341,6 +357,8 @@ def cell_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]
     for s in segs:
         if groups:
             last = groups[-1][-1]
+            last["_grp_text"] = " ".join(x["_text"] for x in groups[-1])
+            last["_item"] = bool(groups[-1][0].get("_marker"))
             if same_row(last, s) or continues(last, s, None):
                 groups[-1].append(s)
                 continue
