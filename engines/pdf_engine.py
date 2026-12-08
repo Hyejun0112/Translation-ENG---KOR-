@@ -2428,6 +2428,40 @@ def running_band_ids(pages: list, per_page: dict, scopes: dict, doc) -> set:
     return out
 
 
+def unify_running_header_scopes(pages: list, per_page: dict, scopes: dict, doc) -> int:
+    """머리말(쪽 위 띠의 글, 숫자 제외)이 같은 연속 쪽 묶음(매뉴얼의 한 장)에서 대부분이 번역 쪽이면,
+    제목 키워드('Technical data')만으로 원문 유지된 쪽도 같은 장의 다른 쪽처럼 번역한다.
+    (예: '3 Technical data' 장의 3.1 쪽만 영어로 남고 3.2·3.3 쪽은 번역되던 문제) 반환: 바꾼 쪽 수."""
+    def band(p):
+        H, y0 = doc[p].rect.height, doc[p].rect.y0
+        ws = {re.sub(r"\d+", "#", u.text.strip().lower()) for u in per_page.get(p, [])
+              if not u.rotated and u.rect.y1 <= y0 + 0.08 * H and re.search(r"[A-Za-z]{3,}", u.text)}
+        return frozenset(ws)
+
+    groups, cur, cur_b = [], [], None
+    for p in sorted(pages):
+        b = band(p)
+        if b and cur and b == cur_b and p == cur[-1] + 1:
+            cur.append(p)
+            continue
+        if len(cur) >= 3:
+            groups.append(cur)
+        cur, cur_b = ([p], b) if b else ([], None)
+    if len(cur) >= 3:
+        groups.append(cur)
+    n = 0
+    for g in groups:
+        ok = [p for p in g if scopes.get(p, (True, ""))[0]]
+        if len(ok) <= len(g) / 2:
+            continue
+        for p in g:
+            okp, why = scopes.get(p, (True, ""))
+            if not okp and (why or "").startswith("제외 문서 제목") and "카탈로그" not in why:
+                scopes[p] = (True, f"같은 장(머리말이 같은 쪽 {len(g)}개)의 다른 쪽과 같게 번역")
+                n += 1
+    return n
+
+
 def unify_manual_figure_pages(pages: list, per_page: dict, scopes: dict, doc) -> int:
     """'선 많고 짧은 라벨 위주'라서 도면으로 본 쪽 중, 실제로는 매뉴얼 본문의 그림 쪽인 것을 번역으로 돌린다.
     배선도 그림 여러 개 + 그림 설명('Head mounted transmitter TMT7x (single input)')·번호 범례
@@ -2551,7 +2585,10 @@ def _is_prose(u) -> bool:
     if re.search(r"www\.|https?://|@\w", u.text, re.I):
         return False  # 머리말·바닥글의 URL·이메일 줄
     if u.cell is not None or u.tkey:
-        return len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 4
+        # 표 칸은 문장일 때만 ('… where applicable.' 처럼 마침표로 끝나거나 소문자 낱말 7개 이상).
+        # 값 칸의 짧은 설명('-20 °C to +60 °C (with lagging and trace heating)')만 번역되면 표 안에서 한글·영어가 섞인다
+        nl = len(re.findall(r"\b[a-z]{2,}\b", u.text))
+        return nl >= 4 and (bool(re.search(r"[.!?]\s*$", u.text.strip())) or nl >= 7)
     ws = _WORD_RE.findall(u.text)
     if FORM_FIELD_RE.match(u.text.strip()) and len(ws) <= 6 \
             and len(re.findall(r"\b[a-z]{2,}\b", u.text.split(":", 1)[1])) < 2:
@@ -2577,6 +2614,16 @@ def datasheet_prose_ids(units: list) -> set:
 
     prose = [u for u in units if _is_prose(u) and not form_value(u)]
     ids = {id(u) for u in prose}
+    # 매뉴얼 안의 기술 데이터 쪽: 장·절 제목('3.1 Technical data LBx')은 목차·머리말과 같게 번역
+    nums = [n for n in units if re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,3}\.?", n.text.strip())]
+    for h in units:
+        if h.cell is not None or h.tkey or h.rotated or not h.bold or len(_WORD_RE.findall(h.text)) > 8:
+            continue
+        numbered = bool(re.match(r"^\d{1,2}(?:\.\d{1,2}){0,3}\.?\s+[A-Za-z]", h.text)) or any(
+            abs(n.rect.y0 - h.rect.y0) < 0.5 * max(h.size, 1.0) and 0 < h.rect.x0 - n.rect.x1 < 8 * max(h.size, 1.0)
+            for n in nums)  # (번호 '3.1' 을 따로 뗀 제목)
+        if numbered:
+            ids.add(id(h))
     for h in units:
         if id(h) in ids or h.cell is not None or h.tkey or h.rotated or not h.size:
             continue
@@ -4632,7 +4679,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 60  # 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 62  # 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -4947,6 +4994,16 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                      for b in res.get(i, []) if b.conf >= 75)
             if nw < 15:
                 res[i] = []
+                continue
+            # 프로그램 화면 캡처(버튼·창 이름만 있는 그림: 'Detector Service Program', 'Read Sensitivity', 'Poti Position'):
+            # 문장이 없어 소문자로 시작하는 낱말이 거의 없다. 몇 개 라벨만 번역돼 화면 위에 엉뚱하게 덮이고
+            # (빨간 동그라미 '7' → '@'), 본문이 가리키는 버튼 이름과도 달라지므로 그림 전체를 원본 그대로 둔다
+            raw_ws = [w for b in res.get(i, []) if b.conf >= 60 for w in re.findall(r"[A-Za-z]{3,}", b.text)]
+            low = sum(1 for w in raw_ws if w[0].islower())
+            title = sum(1 for w in raw_ws if w[0].isupper() and any(c.islower() for c in w[1:]))
+            # (도면 그림의 대문자 부품 라벨 'BEARING SEAL', 'SHAFT' 는 화면 캡처가 아니다 → 첫 글자만 대문자인 낱말이 대부분일 때만)
+            if len(raw_ws) >= 10 and low < 0.15 * len(raw_ws) and title >= 0.6 * len(raw_ws):
+                res[i] = []
         for i, (pno, mode, clip, excl) in enumerate(jobs):
             if mode == "words":
                 assign_ocr_words(per_page.get(pno, []), res.get(i, []))
@@ -5051,6 +5108,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     if cfg.scope == "om":
         unify_subdoc_scopes(pages, per_page, scopes, doc)
         unify_manual_figure_pages(pages, per_page, scopes, doc)
+        unify_running_header_scopes(pages, per_page, scopes, doc)
     running = running_band_ids(pages, per_page, scopes, doc) if cfg.scope == "om" else set()
     for pno in pages:
         us = per_page[pno]
