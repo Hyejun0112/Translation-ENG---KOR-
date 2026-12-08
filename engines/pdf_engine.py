@@ -378,6 +378,16 @@ def _fix_span(s: dict) -> dict:
 BULLET_CH_RE = re.compile(r"^[•●▪■◦○‣·►▶➢➤✓□❑–—\-\uf0b7\uf0a7\u2460-\u24ff\u2776-\u2793]$")
 
 
+# 그림 기호 전용 글꼴 ('Warnzeichen' 의 'L' = 경고 삼각형, Webdings/Zapf Dingbats 등): 글자처럼 보이지만 아이콘
+_SYMBOL_FONT_RE = re.compile(r"warnzeichen|webdings|dingbat|zapf|pictogram|e\+?-?h-?symbol", re.I)
+
+
+def _symbol_glyph(sp: dict) -> bool:
+    """줄 맨 앞의 그림 기호 한두 글자(경고 삼각형 등): 번역문에 섞이지 않게 글머리표처럼 원래 글자 그대로 둔다"""
+    t = (sp.get("text") or "").strip()
+    return 0 < len(t) <= 2 and bool(_SYMBOL_FONT_RE.search(sp.get("font", "")))
+
+
 def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[list] = None,
                         icons: Optional[list] = None) -> list[dict]:
     """한 줄 안에서 열 간격이 크게 벌어진 텍스트(표의 셀 등)를 별도 세그먼트로 분리.
@@ -409,7 +419,8 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
             wall = any(px - 0.5 <= x <= nx + 0.5 for x in walls)
             math_edge = is_math_span(last) != is_math_span(s)  # 수식 ↔ 일반 글자 경계
             n_real = sum(1 for x in cur if x["text"].strip())
-            bullet = not segs and n_real == 1 and bool(BULLET_CH_RE.match(last["text"].strip()))
+            bullet = not segs and n_real == 1 and (bool(BULLET_CH_RE.match(last["text"].strip()))
+                                                   or _symbol_glyph(last))
             col = gap > 0.3 * size and sum(1 for c in (cols or []) if abs(nx - c) < 0.6) >= 2
             if col and not segs and n_real == 1 and MARKER_RE.match(last["text"].strip()):
                 # 번호 항목('4. Gently drive …')의 둘째·셋째 줄이 글자 시작 위치에 맞춰 내어 쓴 것: 열이 아니다
@@ -484,8 +495,10 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
             del out[j]
         else:
             j += 1
-    if trimmed:
-        out[0]["_marker"] = True  # 수식 뒤 설명 = 항목 시작 (앞 줄과 합치지 않음)
+    if lead:
+        # 수식 뒤 설명 = 항목 시작 (앞 줄과 합치지 않음). 줄 '끝'의 기호만 뗀 경우('… section. → [아이콘] 21')는
+        # 문장의 둘째 줄일 수 있으므로 항목 시작으로 보지 않는다
+        out[0]["_marker"] = True
     if out and all(o["_math"] for o in out):
         return []  # 수식만 있는 줄
     if len(out) >= 2 and MARKER_RE.match(out[0]["_text"]):
@@ -526,6 +539,10 @@ def join_hyphenated(parts: list[str]) -> str:
     return out
 
 
+# 굵은 글꼴 이름: Bold 외에 Demi/SemiBold/Heavy/Black ('E+-HSerif-Demi' 제목이 보통 글씨로 번역되던 문제)
+BOLD_FONT_RE = re.compile(r"bold|demi|heavy|black|[-,](?:bd|hv)\b", re.I)
+
+
 def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
     rect = fitz.Rect(g[0]["bbox"])
     for ln in g[1:]:
@@ -538,7 +555,7 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
     for ln in g:
         for s in ln["spans"]:
             if s["text"].strip():
-                bold = bool(s["flags"] & 16) or "bold" in s["font"].lower()
+                bold = bool(s["flags"] & 16) or bool(BOLD_FONT_RE.search(s["font"]))
                 w[(round(s["size"], 1), s["color"], bold)] += len(s["text"].strip())
                 alnum[bold] += sum(1 for ch in s["text"] if ch.isalnum())
     (size, color, bold), _ = w.most_common(1)[0]
@@ -681,6 +698,53 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
         target.obstacles += b.obstacles
         if not centered:  # 합친 뒤 들여쓰기 다시 계산 (첫 줄만 안쪽: 글머리표 뒤 첫 줄, 탭 들여쓰기)
             target.hang = _hang_of(target.segs, target.text, None)
+    return merge_centered_stacks(out)
+
+
+def merge_centered_stacks(units: list) -> list:
+    """좁은 칸에 가운데 맞춰 여러 줄로 쓴 행 이름이 PDF 안에서 따로따로 저장된 것을 잇는다
+    ('2x TMT 4 to 20 mA or HART® in' / 'the terminal head with a high' / 'cover' → 한 문구).
+    조건: 바로 아래 줄(줄 간격 이내), 줄 가운데가 같음, 폭 120pt 이하, 같은 크기·굵기,
+    윗줄이 문장 끝이 아니고 아랫줄이 소문자로 시작하거나 윗줄이 연결어(in, of, and …)로 끝남."""
+    out: list = []
+    for b in sorted(units, key=lambda u: (u.page, round(u.rect.y0, 1), u.rect.x0)):
+        hit = None
+        for a in reversed(out[-120:]):  # (사이에 표의 다른 칸 '+', 'i', '(#1)' 이 많이 낀다)
+            if (a.page != b.page or a.cell is not None or b.cell is not None or a.rotated or b.rotated
+                    or a.kind != "text" or b.kind != "text" or a.source != b.source or a.leader or b.leader):
+                continue
+            if a.rect.width > 120 or b.rect.width > 120 or abs(a.size - b.size) > 0.6 or bool(a.bold) != bool(b.bold):
+                continue
+            la = fitz.Rect((a.lines or [tuple(a.rect)])[-1][:4])
+            fb = fitz.Rect((b.lines or [tuple(b.rect)])[0][:4])
+            gap = fb.y0 - la.y1
+            if not (-1.0 <= gap <= 0.6 * max(a.size, 1.0)):
+                continue
+            if abs((la.x0 + la.x1) / 2 - (fb.x0 + fb.x1) / 2) > max(1.5, 0.25 * a.size) or abs(la.x0 - fb.x0) < 2.0:
+                continue
+            if re.search(r"[.!?:;]\s*$", a.text.strip()):
+                continue
+            if len(re.findall(r"[A-Za-z]{2,}", a.text)) < 2:
+                continue  # 한 글자 칸('A' 개정 기호)·단어 하나는 행 이름의 첫 줄이 아니다
+            if re.search(r"www\.|https?://|@\w", b.text + " " + a.text, re.I):
+                continue  # 주소·누리집 줄('SUMITOMO SHI FW' / 'www.shi-fw.com')은 따로
+            if la.width < 0.65 * fb.width:
+                continue  # 윗줄이 짧다 = 칸이 좁아서 꺾인 줄이 아니다 ('soft seated' / 'see techn. appendix: KWD-1')
+            if not (re.match(r"[a-z]", b.text.lstrip())
+                    or re.search(r"\b(?:and|or|of|the|to|with|for|in|on|by|from|at|as|into|than|per|via)\s*$", a.text)):
+                continue
+            hit = a
+            break
+        if hit is None:
+            out.append(b)
+            continue
+        hit.text = join_hyphenated([hit.text, b.text])
+        hit.rect |= b.rect
+        hit.lines = list(hit.lines) + list(b.lines)
+        hit.segs = list(hit.segs) + list(b.segs)
+        hit.last_x1 = b.last_x1
+        hit.align = "center"
+        hit.scope_keep = hit.scope_keep or b.scope_keep
     return out
 
 
@@ -1426,6 +1490,8 @@ def join_bullet_lines(d: dict) -> None:
             mx0, my0, mx1, my1 = m["bbox"]
             if abs(my1 - y1) > 0.35 * size or abs(my0 - y0) > 0.6 * size:
                 continue
+            if (y1 - y0) > 1.6 * max(my1 - my0, 0.1):
+                continue  # 여러 줄에 걸친 큰 아이콘(참고 책 그림 등)은 글머리표가 아니다 (둘째 줄에 붙으면 문장이 끊긴다)
             gap = mx0 - x1
             if -0.5 <= gap <= 2.5 * size and (best is None or gap < best[0]):
                 best = (gap, b2, m)
@@ -1504,7 +1570,8 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
             # 글머리표와 글 사이는 글자 크기의 몇 배 이내 (8pt 글자에서 40pt 떨어진 그림 속 기호는 글머리표가 아니다)
             if ov < 0.5 * min(mh, tb[3] - tb[1]) or tb[0] < mb[2] - 0.5 or tb[0] - mb[2] > min(45.0, max(18.0, 4.0 * max(m["spans"][0].get("size", 1.0), 1.0))):
                 continue
-            if best is None or tb[0] < best["bbox"][0]:
+            # (같은 x 에서 시작하는 줄이 여럿이면 = 여러 줄에 걸친 큰 아이콘: 첫 줄이 항목 시작)
+            if best is None or (round(tb[0], 1), tb[1]) < (round(best["bbox"][0], 1), best["bbox"][1]):
                 best = t
         if best is not None:
             best["_marker"] = True
@@ -1632,7 +1699,46 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
         by_words = bool(tw) and any(len(w) >= 3 for w in tw) and sum(1 for w in tw if w in mwords) >= 0.7 * len(tw)
         if by_words or any(nu in m or (len(m) >= 6 and m in nu) for m in mstr):
             u.scope_keep = "검토 마크업(페이지에 박힌 의견) → 번역 안 함"
+    mark_trailing_refs(page, units)
     return units
+
+
+def mark_trailing_refs(page, units: list) -> int:
+    """문장 끝 바로 뒤에 원래 글자로 남는 쪽 참조('… section. → [책 아이콘] 21'): 아이콘 글꼴의 사용자 정의 글자와
+    뒤따르는 쪽번호는 번역문에 들어가지 않고 제자리에 남는다 → 번역문이 그 위를 덮어 쓰지 않게 장애물로 등록.
+    반환: 등록한 수."""
+    try:
+        raw = page.get_text("rawdict", flags=TEXT_FLAGS)
+    except Exception:  # noqa: BLE001
+        return 0
+    refs = []
+    for b in raw.get("blocks", []):
+        for ln in b.get("lines", []):
+            chars = [c for s in ln.get("spans", []) for c in s.get("chars", [])]
+            for i, c in enumerate(chars):
+                if 0xE000 <= ord(c["c"]) <= 0xF8FF:
+                    r, digits = fitz.Rect(c["bbox"]), 0
+                    for d in chars[i + 1:i + 6]:  # 뒤따르는 쪽번호 '21'
+                        if d["c"].isdigit() or (d["c"] == " " and r.width < 40):
+                            r |= fitz.Rect(d["bbox"])
+                            digits += d["c"].isdigit()
+                        else:
+                            break
+                    if digits:  # 쪽번호가 붙은 참조 아이콘만 (문장 속 기호 글자 '°' 등은 제외)
+                        refs.append(r)
+    n = 0
+    for r in refs:
+        for u in units:
+            if u.rotated or not u.text:
+                continue
+            last = fitz.Rect((u.lines or [tuple(u.rect)])[-1][:4])
+            yov = min(last.y1, r.y1) - max(last.y0, r.y0)
+            if yov > 0.5 * min(last.height, r.height) and 0 <= r.x0 - last.x1 <= 3.0 * max(u.size, 1.0):
+                u.obstacles = list(u.obstacles) + [r]
+                u._trail_refs = list(getattr(u, "_trail_refs", [])) + [tuple(r)]
+                n += 1
+                break
+    return n
 
 
 def figure_regions(page, min_w: float = 40, min_h: float = 20) -> list["fitz.Rect"]:
@@ -1999,15 +2105,31 @@ def unify_keep_tables(units: list) -> int:
             if any((u.scope_keep or "").startswith("수치 위주 표") for u in us)]
     kept = [k for k in kept if len(k) >= 3]
     n = 0
-    if not kept:
-        return 0
-    for key, us in tables.items():
+    for key, us in (tables.items() if kept else ()):
         if any((u.scope_keep or "").startswith("수치 위주 표") for u in us):
             continue
         lb = labels(us)
         if len(lb) < 3:
             continue
         if any(len(lb & k) >= 0.6 * len(lb) for k in kept):
+            for u in us:
+                if not u.scope_keep:
+                    u.scope_keep = "수치 위주 표 → 원문 유지 (같은 양식의 다른 표와 통일)"
+                    n += 1
+    # 머리글 행 전체가 같은 표 ('DN | D | b | K | d | L | approx. kg (lbs)'): 짧은 기호 머리글이 대부분이라 위 규칙에
+    # 안 걸리는 표도, 앞쪽에서 넘어온 두 줄짜리 표처럼 행 수가 적어 수치표 기준에 못 미친 표를 같게 원문 유지
+    def header_sig(us):
+        top = min(u.rect.y0 for u in us)
+        row = sorted((u for u in us if u.rect.y0 <= top + 0.6 * max(u.size, 1.0)), key=lambda u: u.rect.x0)
+        return tuple(re.sub(r"\s+", " ", u.text.strip()).lower() for u in row)
+
+    kept_sigs = {header_sig(us) for us in tables.values()
+                 if any((u.scope_keep or "").startswith("수치 위주 표") for u in us)}
+    kept_sigs = {sg for sg in kept_sigs if len(sg) >= 4}
+    for key, us in tables.items():
+        if any((u.scope_keep or "").startswith("수치 위주 표") for u in us):
+            continue
+        if header_sig(us) in kept_sigs:
             for u in us:
                 if not u.scope_keep:
                     u.scope_keep = "수치 위주 표 → 원문 유지 (같은 양식의 다른 표와 통일)"
@@ -2083,9 +2205,17 @@ def unify_manual_figure_pages(pages: list, per_page: dict, scopes: dict, doc) ->
         if len(same) < 2:
             continue
         H, y0 = doc[p].rect.height, doc[p].rect.y0
+        # 범례 항목은 'Slanted orientation' 처럼 두 낱말이기도 하다 → 2낱말 이상을 센다.
+        # 문단(15낱말 이상의 문장)이 하나라도 있으면 그것만으로 본문 쪽 ('4.1 Installation conditions' 아래 설명)
         desc = [u for u in per_page.get(p, []) if not u.rotated and y0 + 0.1 * H < u.rect.y0 and u.rect.y1 < y0 + 0.9 * H
-                and len(re.findall(r"[A-Za-z]{2,}", u.text)) >= 3]
-        if len(desc) >= 4 and any(len(re.findall(r"[A-Za-z]{2,}", u.text)) >= 6 for u in desc):
+                and u.cell is None and len(re.findall(r"[A-Za-z]{2,}", u.text)) >= 3]
+        nw = [len(re.findall(r"[A-Za-z]{2,}", u.text)) for u in desc]
+        nums = sum(1 for u in per_page.get(p, []) if (u.tkey or u.cell is not None)
+                   and re.fullmatch(r"[\d\s.,/()+\-–°%x×⌀ØøΦ½¼¾]+", u.text.strip()))
+        if nums >= 40:
+            continue  # 숫자 칸이 빽빽한 데이터시트 쪽(치수·압력표)은 그림 쪽이 아니다
+        para = any(n >= 15 and len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 8 for n, u in zip(nw, desc))
+        if para or (len(desc) >= 4 and any(n >= 6 for n in nw)):
             scopes[p] = (True, f"매뉴얼 그림 쪽(그림 설명·범례 {len(desc)}개) → 앞뒤 본문 쪽과 같게 번역")
             n += 1
     return n
@@ -3278,9 +3408,11 @@ def _obstacle_limit(u: Unit, full: Optional[float] = None):
             return None
         pad = 0.25 * size
         start, end = 0.0, W
+        trail = set(getattr(u, "_trail_refs", []))
         for r in obs:
             before = r.x0 - xs - pad - start
-            if before >= max(0.35 * W, 4.0 * size):
+            if before >= max(0.35 * W, 4.0 * size) or (tuple(r) in trail and before >= 2.0 * size):
+                # (문장 끝 쪽 참조 '[책 아이콘] 21' 은 번역문이 그 앞에서 끝나야 한다 - 뒤로 넘어가 쓰지 않는다)
                 end = min(end, r.x0 - xs - pad)
                 break
             start = max(start, r.x1 - xs + pad)  # 아이콘 앞이 좁다 → 아이콘 뒤에서 시작
@@ -3302,6 +3434,13 @@ def _place_lines(u: Unit, font, size: float, lines: list[str]):
         y = u.rect.y0 + asc * size
     placed = []
     area = None
+    if (u.leader and lines and u.align == "left" and len(u.lines or []) == 2 and len(lines) == 1
+            and getattr(u, "_left_mate", False) and " " in lines[0].strip()):
+        # 장 번호가 왼쪽에 있는 두 줄 목차 항목('3  Incoming acceptance and' / 'product identification …… 9'):
+        # 번역문도 두 줄로 나눠 둘째 줄 끝 점선이 원래 쪽번호까지 이어지게 한다
+        ws = lines[0].split()
+        best = min(range(1, len(ws)), key=lambda i: abs(len(" ".join(ws[:i])) - len(" ".join(ws[i:]))))
+        lines = [" ".join(ws[:best]), " ".join(ws[best:])]
     if u.leader and lines and u.align == "left":
         # 목차: 한글 제목 뒤를 원래 점선 끝(쪽번호 앞)까지 점으로 채운다
         nr = getattr(u, "_num_rect", None)
@@ -3316,6 +3455,11 @@ def _place_lines(u: Unit, font, size: float, lines: list[str]):
             lines = lines[:-1] + [lines[-1] + " " + "." * (n - 1) + num]
         elif num:
             lines = lines[:-1] + [lines[-1] + num]
+        src = u.lines or []
+        if len(src) > len(lines) and len(src[-1]) >= 5 and not getattr(u, "_left_mate", False):
+            # 두 줄 목차 항목('iTHERM ModuLine - thermometer for general' / 'applications …… 3')이 번역문 한 줄에
+            # 들어가면 쪽번호가 남는 원래 마지막 줄에 쓴다 (점선이 번호까지 이어지게)
+            y = src[-1][4] - (len(lines) - 1) * size * LINE_H
     for k, ln in enumerate(lines):
         tw = font.text_length(ln, fontsize=size)
         if u.align == "center":
@@ -3785,6 +3929,11 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     for u in todo:  # 목차 줄 끝의 쪽번호: 원래 글자 그대로 둔다 (점선은 번호 바로 앞까지)
         if u.leader and u.leader_num and not u.ocr and not u.rotated:
             u._num_rect = _leader_num_rect(page, u)
+        if u.leader and len(u.lines or []) > 1:
+            # 두 줄 목차 항목의 첫 줄 왼쪽에 장 번호('3')가 있으면 번역문을 첫 줄에 둔다 (번호와 떨어지지 않게)
+            l0 = fitz.Rect(u.lines[0][:4])
+            u._left_mate = any(o is not u and o.rect.x1 <= l0.x0 + 1 and l0.x0 - o.rect.x1 < 6 * max(u.size, 1.0)
+                               and min(o.rect.y1, l0.y1) - max(o.rect.y0, l0.y0) > 0.5 * l0.height for o in units)
 
     # 1) 배치 계산 (원본 위치/폭/높이 기준)
     plans = []
@@ -4221,7 +4370,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 49  # 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 50  # 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):

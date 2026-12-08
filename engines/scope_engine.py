@@ -133,6 +133,31 @@ def cover_page_reason(page, units: list[Unit]) -> str:
     return ""
 
 
+# 합본 안 하위 매뉴얼의 표지 제목 (큰 글씨): 'Operating Instructions / Modular thermometers', 'Technical Information'
+SUBDOC_COVER_RE = re.compile(
+    r"^(?:brief\s+)?operating\s+instructions\b|^technical\s+information\b|^operating\s+manual\b|^user\s+manual\b|"
+    r"^instruction\s+manual\b|^maintenance\s+manual\b|^installation\s+(?:and|&)\s+operating\s+(?:manual|instructions)\b|"
+    r"^assembly\s+and\s+operating\s+manual\b|^betriebsanleitung\b|^bedienungsanleitung\b", re.I)
+
+
+def subdoc_cover_reason(page, units: list[Unit]) -> str:
+    """합본 안 하위 매뉴얼의 표지(제조사 표지 그림 + 큰 제목 'Operating Instructions …', 글은 몇 줄뿐)이면 사유.
+    선·그림이 많아 도면으로 보여도 앞의 다른 표지('Technical Information' 표지)처럼 번역한다."""
+    if not units or len(units) > 30 or getattr(page, "number", 0) == 0:
+        return ""
+    sizes = sorted(u.size for u in units if u.size)
+    if not sizes:
+        return ""
+    med = sizes[len(sizes) // 2]
+    H, y0 = page.rect.height, page.rect.y0
+    for u in units:
+        # 표지 제목: 큰 글씨이고 쪽 맨 위 머리말 띠(위 8%) 밖 - 쪽마다 찍히는 큰 머리말 'USER MANUAL' 은 표지가 아니다
+        if (u.size and u.size >= max(1.4 * med, 12.0) and u.rect.y0 > y0 + 0.08 * H
+                and SUBDOC_COVER_RE.search(u.text.strip())):
+            return f"하위 문서 표지 ('{u.text.strip()[:40]}')"
+    return ""
+
+
 # 도면 표제란의 항목 이름 ('Circuit Diagram Number 100B0010'): 회로도 쪽은 어디에 있든 이 글이 있다
 DIAGRAM_NO_RE = re.compile(r"circuit\s+diagram\s+(?:number|no\b)", re.I)
 
@@ -204,7 +229,7 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
         return False, "도면 페이지 (표제란 'Bearbeiter/Geprüft…')"
     if is_toc_page(units):
         return True, "목차 페이지"
-    why = cover_page_reason(page, units)
+    why = cover_page_reason(page, units) or subdoc_cover_reason(page, units)
     if why:
         return True, why
     title = REFERENCE_RE.sub(" ", page_title_text(page, units))

@@ -127,6 +127,7 @@ MARKUP_BOOKMARK_RE = re.compile(r"\bCommented\s+Page\s*:\s*\d+", re.I)
 import config  # noqa: E402
 from config import Config  # noqa: E402
 from engines.glossary_engine import (  # noqa: E402
+    fix_wire_terms,
     Glossary, Protector, fix_particles, load_keep_patterns, missing_protected, restore_tokens,
 )
 from engines.pdf_engine import (  # noqa: E402
@@ -483,6 +484,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
         if u.status in ("PENDING", "FROM_TM", "OVERRIDE") and u.ko is not None:
             if u.status == "FROM_TM":
                 u.ko = fix_particles(u.ko)  # 예전에 저장된 번역 메모리 항목도 조사 보정
+            if u.status != "OVERRIDE":
+                u.ko = fix_wire_terms(u.text, u.ko)  # '3-wire' → '3선' 처럼 짧게 옮긴 것을 '3선식'으로 통일
             if clean_text(u.ko) == u.text:
                 u.ko, u.status = None, "UNCHANGED"
                 continue

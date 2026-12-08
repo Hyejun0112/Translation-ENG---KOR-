@@ -403,6 +403,18 @@ def _jong_of(prev: str):
     return None
 
 
+_WIRE_SRC_RE = re.compile(r"\b\d+\s*-\s*wire\b|\b\d+-,", re.I)
+_WIRE_KO_RE = re.compile(r"(?<![\d.])(\d+)\s*선(?![식로])")
+
+
+def fix_wire_terms(src: str, ko: str) -> str:
+    """배선 방식 용어 통일: 원문 '2-wire / 3-wire / 4-wire' 를 한 문서 안에서 '2선식/3선/4선' 처럼 섞어 옮긴 것을
+    모두 'N선식'으로 맞춘다 (범례의 한 낱말 항목은 문맥이 없어 짧게 옮겨지기 쉽다)."""
+    if not ko or not re.search(r"\d+\s*-\s*wire\b", src or "", re.I):
+        return ko
+    return _WIRE_KO_RE.sub(lambda m: m.group(1) + "선식", ko)
+
+
 def fix_particles(ko: str) -> str:
     """'PUB002-041을(를)' → 'PUB002-041을', '5A을(를)' → '5A를', '-PS1은(는)' → '-PS1은' (한글/숫자/영문 대문자 기준)"""
     if not ko or "(" not in ko and "로" not in ko:

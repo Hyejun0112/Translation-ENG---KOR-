@@ -118,10 +118,24 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     if (VALUE_LINE_RE.match(a["_text"]) and VALUE_LINE_RE.match(b["_text"])
             and not re.search(r"[,;/+&\-–]\s*$", a["_text"])):  # '960 rpm,' / '760 rpm' 은 한 목록
         return False  # 값만 있는 줄이 이어짐('-50 up to 130°C' / '-30 up to 120°C'): 표의 다른 행
+    if (re.search(r":\s*$", a["_text"]) and re.search(r":\s*$", b["_text"])
+            and len(re.findall(r"[A-Za-z]{2,}", b["_text"])) <= 5 and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 6):
+        return False  # 양식 항목 이름이 줄마다 ('SMF manufacturing number:' / 'Equipment:'): 각각 다른 항목
     if TOC_LINE_RE.search(a["_text"]) or TOC_LINE_RE.search(b["_text"]):
-        return False  # 목차 줄('Title . . . . 11')은 한 줄이 한 항목
+        # 목차 줄('Title . . . . 11')은 한 줄이 한 항목. 단 두 줄로 나뉜 목차 항목
+        # ('iTHERM ModuLine - thermometer for general' / 'applications . . . . 3')은 한 항목
+        if not (not TOC_LINE_RE.search(a["_text"]) and TOC_LINE_RE.search(b["_text"])
+                and re.match(r"[a-z]", b["_text"].lstrip()) and not TERMINAL_RE.search(a["_text"])
+                and abs(b["bbox"][0] - a["bbox"][0]) <= 0.6 * max(a["_size"], 1.0) and abs(a["_size"] - b["_size"]) <= 0.6):
+            return False
+        return True
     if abs(a["_size"] - b["_size"]) > 0.6:
         return False
+    if a["_size"] >= 14 and _line_bold(a) != _line_bold(b):
+        return False  # 큰 제목 두 줄의 굵기가 다름 ('Technical Information' / 'iTHERM TM131'): 제목 + 제품명
+    if (_line_bold(a) is True and _line_bold(b) is False and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 8
+            and (a["bbox"][2] - a["bbox"][0]) < 0.8 * max(a.get("_limit", a["bbox"][2]) - a.get("_left", a["bbox"][0]), 1.0)):
+        return False  # 짧은 굵은 소제목 다음의 보통 글씨 본문 ('Degree of protection' / 'max. IP68, type 4X, …')
     if (a.get("_ul", 0.0) >= 0.85) != (b.get("_ul", 0.0) >= 0.85):
         return False
     pitch = b["_oy"] - a["_oy"]
@@ -157,6 +171,17 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         if not (soft and (filled or avail < 2.0 * fw)) and not WORD_CONNECTOR_END_RE.search(a["_text"]) and not comma:
             return False  # (연결어로 끝난 줄은 빈자리가 남아도 문장이 끝나지 않았다)
     return True
+
+
+_BOLD_NAME_RE = re.compile(r"bold|demi|heavy|black|[-,](?:bd|hv)\b", re.I)
+
+
+def _line_bold(ln: dict):
+    """줄의 글자·숫자가 모두 굵은 글씨인가 (조각 정보가 없으면 None)"""
+    sp = [s for s in ln.get("spans", []) if re.search(r"\w", s.get("text", ""))]
+    if not sp:
+        return None
+    return all(bool(s.get("flags", 0) & 16) or bool(_BOLD_NAME_RE.search(s.get("font", ""))) for s in sp)
 
 
 def strong_continuation(a: dict, b: dict) -> bool:
@@ -262,19 +287,24 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
                     break
             match.append(hit)
         # 표의 첫 열이 새 항목으로 시작하면(이어지는 문장이 아니면) 그 행은 통째로 새 행
+        # (가운데 맞춘 여러 줄 행 이름 '2x TMT 4 to 20' / 'mA or HART® in' / 'the terminal' / … / 'cover' 는
+        #  줄마다 같은 가운데 - 윗줄이 끝나지 않았고 빈자리 판단(continues)도 이어진다고 보면 같은 칸의 줄바꿈)
+        centered_cont = (match[0] is not None and _centered(match[0][-1], row[0])
+                         and not TERMINAL_RE.search(match[0][-1]["_text"]))
         lead_new = (len(row) > 1 and row[0]["bbox"][0] <= first_x + 3.0
-                    and not (match[0] is not None and strong_continuation(match[0][-1], row[0])))
+                    and not (match[0] is not None and strong_continuation(match[0][-1], row[0]))
+                    and not centered_cont)
         if lead_new:
             new = [[s] for s in row]
             groups += new
-            prev = new
+            prev = _carry(prev, row, new)
             continue
         # 모든 칸이 윗행에서 이어지면 윗행의 줄바꿈 (그림 설명 'BUSHING' / '(KEY 207)', 제목 'Fisher™' / 'CL125 through
         # CL600'). 단, 어느 칸이든 글 내용으로 새 항목이 분명하면('Leak into condensate' / 'Make-up water quality') 나눈다
         if all(m is not None for m in match) and not any(_col_new_item(g[-1], s, len(g)) for s, g in zip(row, match)):
             for s, g in zip(row, match):
                 g.append(s)
-            prev = match
+            prev = _carry(prev, row, list(match))
             continue
         # (칸 너비가 좁아 줄마다 꽉 찬 목록은 빈자리로 구분이 안 된다: 대문자로 시작하는 칸은 윗줄이 연결어로
         #  끝날 때만 이어 붙이고, 그 밖에는 새 항목 - 'Leak into condensate' / 'Make-up water quality')
@@ -286,8 +316,18 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
             else:
                 groups.append([s])
                 cur.append(groups[-1])
-        prev = cur
+        prev = _carry(prev, row, cur)
     return groups
+
+
+def _carry(prev: list, row: list, cur: list) -> list:
+    """다음 행이 이어 붙을 후보: 이번 행의 묶음 + 이번 행이 쓰지 않은 열의 예전 묶음.
+    ('1x TMT 4 to 20' 과 'mA or HART®' 사이에 다른 열만 있는 행('+ i - …')이 끼어도 같은 칸의 줄바꿈을 찾는다)"""
+    def overlaps(a, b):
+        return min(a[2], b[2]) - max(a[0], b[0]) > 0
+    keep = [g for g in prev if not any(g is c for c in cur)
+            and not any(_same_col(g[-1]["bbox"], s["bbox"]) or overlaps(g[-1]["bbox"], s["bbox"]) for s in row)]
+    return list(cur) + keep
 
 
 _MINOR = {"a", "an", "the", "of", "to", "and", "or", "for", "in", "on", "at", "by", "with", "from", "via", "per", "&",
