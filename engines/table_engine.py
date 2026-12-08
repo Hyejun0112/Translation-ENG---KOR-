@@ -69,7 +69,7 @@ def _starts_like_continuation(text: str) -> bool:
                          text))
 
 
-TOC_LINE_RE = re.compile(r"(?:[.·…]\s*){4,}\d{0,4}\s*$")
+TOC_LINE_RE = re.compile(r"(?:(?:[.·…]\s*){4,}|(?:[\-–_]\s*){5,})(?:(?:pag|page|pg|p|s|seite)\.?\s*)?\d{0,4}\s*$|(?:[.·…]\s*){4,}(?:pag|page|pg|seite)\.?\s*$", re.I)
 
 
 def same_row(a: dict, b: dict) -> bool:
@@ -93,7 +93,7 @@ LEGEND_ENTRY_RE = re.compile(r"^\s*[A-Za-zØø∅ΔΦφ][A-Za-z0-9₀-₉]{0,3}\
 LABEL_NUM_RE = re.compile(r"^\s*(?:Fig(?:ure)?|Tab(?:le)?|Abb|Bild|Pos|Item)\.?\s*\d+[a-z]?\b", re.I)
 
 
-WORD_CONNECTOR_END_RE = re.compile(r"\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|than|per|via)\s*$", re.I)
+WORD_CONNECTOR_END_RE = re.compile(r"\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|than|per|via|about|approx\.?|approximately|every|within|between|least|after|before|during)\s*$", re.I)
 # 표 칸 안의 값 줄('-50 up to 130°C', '15-25', '≥ 10 bar'): 줄마다 다른 행의 값
 VALUE_LINE_RE = re.compile(r"^\s*[-+–−±≤≥<>~]?\s*\d[\d.,]*\s*(?:[^\s\d][^\d]{0,12})?(?:\s*(?:up\s+to|to|bis|-|–|~)\s*[-+–−]?\d[\d.,]*\s*\S{0,6})?\s*$", re.I)
 
@@ -109,7 +109,9 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     단, a의 문장이 끝나지 않았고 b가 소문자로 시작하면(이어지는 문장) 줄 간격이 조금 넓거나
     빈자리가 조금 남았어도 이어진 것으로 본다."""
     size = max(a["_size"], 1.0)
-    if b.get("_marker") or BULLET_RE.match(b["_text"]):
+    part_ref = (bool(re.match(r"\s*\(0\d{1,2}\)\s+[a-z]", b["_text"])) and not TERMINAL_RE.search(a["_text"])
+                and not b.get("_marker"))  # '… together with nut' / '(04) and washer (03).' 의 부품 번호는 목록 번호가 아니다
+    if (b.get("_marker") or BULLET_RE.match(b["_text"])) and not part_ref:
         return False
     if re.fullmatch(r"\(?\d{1,3}\)?", a["_text"].strip()) and re.match(r"[A-Z]", b["_text"].strip()):
         return False  # 그림·표의 위치 번호('15') 아래의 이름('Blind flange above DN 32')은 번호와 따로
@@ -120,6 +122,11 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     if (VALUE_LINE_RE.match(a["_text"]) and VALUE_LINE_RE.match(b["_text"])
             and not re.search(r"[,;/+&\-–]\s*$", a["_text"])):  # '960 rpm,' / '760 rpm' 은 한 목록
         return False  # 값만 있는 줄이 이어짐('-50 up to 130°C' / '-30 up to 120°C'): 표의 다른 행
+    aw = re.findall(r"[A-Za-z]{2,}", a["_text"])
+    bw = re.findall(r"[A-Za-z]{2,}", b["_text"])
+    if (1 <= len(aw) <= 6 and all(w.isupper() for w in aw) and len(bw) >= 3
+            and sum(1 for w in bw if w.islower()) >= 2 and not WORD_CONNECTOR_END_RE.search(a["_text"])):
+        return False  # 대문자 제목('6) MAINTENANCE INSTRUCTION') 다음의 보통 문장은 새 문단
     if (re.search(r":\s*$", a["_text"]) and re.search(r":\s*$", b["_text"])
             and len(re.findall(r"[A-Za-z]{2,}", b["_text"])) <= 5 and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 6):
         return False  # 양식 항목 이름이 줄마다 ('SMF manufacturing number:' / 'Equipment:'): 각각 다른 항목
@@ -520,9 +527,13 @@ def extend_last_column(cells: list[tuple], hedges: list, page_w: float) -> list[
     for c in cells:
         r = fitz.Rect(c[0])
         tmax = max(fitz.Rect(x[0]).x1 for x in by_t[c[1]])
+        tmin = min(fitz.Rect(x[0]).x0 for x in by_t[c[1]])
         if abs(r.x1 - tmax) < 1.5:
+            # 표의 가로선 = 표 왼쪽 끝 근처에서 시작하는 선 (옆 그림의 선·멀리서 시작한 선은 제외:
+            #  표 옆 그림의 선 때문에 마지막 열이 오른쪽 단 글 위까지 넓어져 그 글과 한 칸으로 합쳐지던 문제)
             ends = [xb for y, xa, xb in hedges
-                    if (abs(y - r.y0) < 4.0 or abs(y - r.y1) < 4.0) and xa <= r.x0 + 3.0 and xb > r.x1 + 8.0]
+                    if (abs(y - r.y0) < 4.0 or abs(y - r.y1) < 4.0) and tmin - 6.0 <= xa <= r.x0 + 3.0
+                    and xb > r.x1 + 8.0 and xa >= 0]
             if ends:
                 r.x1 = min(max(ends), page_w)
                 c = (r,) + tuple(c[1:])
@@ -589,7 +600,8 @@ def mark_keep_columns(units: list[Unit]):
 
 
 # 표 통째 원문 유지: 부품목록(BOM) 머리글
-QTY_HDR_RE = re.compile(r"^(?:qty\.?|q['’]?ty|quantity|pcs\.?|pieces|nos\.?)$", re.I)
+QTY_HDR_RE = re.compile(r"^(?:(?:unit\s+)?q\.?\s?['’]?ty\.?|qty\.?|quantity|pcs\.?|pieces|nos\.?)$", re.I)
+PARTNO_HDR_RE = re.compile(r"^(?:part\s*(?:n[°o]\.?|number|nr\.?|#)|p/n|item\s*(?:no\.?|number))$", re.I)
 MAT_HDR_RE = re.compile(r"^(?:materials?|mat(?:l|')?\.?)$", re.I)
 POS_HDR_RE = re.compile(r"^(?:pos(?:ition)?\.?|item|it|no\.?|nr\.?)$", re.I)
 
@@ -614,9 +626,14 @@ def mark_keep_tables(units: list[Unit]):
             heads = [re.sub(r"[:\s]+$", "", c.text.strip()) for c in cs if c.tkey[1] == 0]
             if any(MAT_HDR_RE.match(h) for h in heads) and any(QTY_HDR_RE.match(h) or POS_HDR_RE.match(h) for h in heads):
                 reason = "부품목록 표 → 원문 유지"
+            elif any(QTY_HDR_RE.match(h) for h in heads) and any(PARTNO_HDR_RE.match(h) for h in heads):
+                # 수량 + 부품 번호 열이 있는 예비품·부품 목록('PART N° | UNIT Q.TY | NOTE | PART DESCRIPTION'):
+                # 부품 이름 일부만 번역되면 '스프링 (AT045U용) + AT051U)' 처럼 섞인다 → 통째 원문 (BOM 원문 유지 원칙)
+                reason = "부품목록 표 → 원문 유지"
         if not reason:
             continue
+        need = 7 if reason.startswith("부품목록") else 4  # 부품 목록의 짧은 비고('only for protec. level "E" and "F"')도 원문
         for c in cs:
-            if c.scope_keep or len(re.findall(r"\b[a-z]{2,}\b", c.text)) >= 4:
+            if c.scope_keep or len(re.findall(r"\b[a-z]{2,}\b", c.text)) >= need:
                 continue
             c.scope_keep = reason

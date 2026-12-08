@@ -147,7 +147,7 @@ def classify_page(page) -> str:
 
 
 # 글머리표/번호 기호만 있는 조각: "–", "•", "1.", "a)", "1.2.3"
-MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—►▶➢➤✓□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]"
+MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—►▶➢➤✓□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|[a-z]-"
                        r"|\d{1,2}(?:\.\d{1,2}){0,3}\.?"
                        r"|\(?(?:I{1,3}|IV|VI{0,3}|IX|XI{0,3}|XIV|XVI{0,3}|i{1,3}|iv|vi{0,3}|ix|xi{0,3})[.)]?)$")  # 로마 숫자 I, II, IV.
 
@@ -449,8 +449,12 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
         # 줄 끝 바로 뒤의 도형 아이콘('Use [아이콘] or [아이콘]' 의 두 번째): 표시 기호로 붙여 함께 옮긴다
         lastr = [x for x in cur if x["text"].strip()]
         tail = re.findall(r"[A-Za-z]+", lastr[-1]["text"])[-1:] if lastr else []
+        cur_text = "".join(x["text"] for x in cur)
         if icons and tail and tail[0].lower() in ICON_LEAD_WORDS and \
-                len(re.findall(r"[A-Za-z]{2,}", "".join(x["text"] for x in cur))) >= 3:
+                (tail[0].lower() not in ("and", "or", "the", "with") or "⟦I" in cur_text) and \
+                len(re.findall(r"[A-Za-z]{2,}", cur_text)) >= 3:
+            # ('and'·'or' 로 끝난 줄은 앞에 이미 아이콘이 있을 때만: 'Use [아이콘] or [아이콘]'.
+            #  '… o-rings 11R and' 뒤 그림 테두리 조각을 아이콘으로 잡아 문장 속에 빈칸이 생기던 문제)
             sz = max(lastr[-1]["size"], 1.0)
             ex = lastr[-1]["bbox"][2]
             for ic in icons:
@@ -556,7 +560,9 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
         for s in ln["spans"]:
             if s["text"].strip():
                 bold = bool(s["flags"] & 16) or bool(BOLD_FONT_RE.search(s["font"]))
-                w[(round(s["size"], 1), s["color"], bold)] += len(s["text"].strip())
+                # 크기·색은 글자·숫자로 센다 (목차의 8pt 점선 '. . . .' 이 12pt 제목보다 많아 제목이 작게 그려지던 문제)
+                n_al = sum(1 for ch in s["text"] if ch.isalnum())
+                w[(round(s["size"], 1), s["color"], bold)] += n_al * 1000 + len(s["text"].strip())
                 alnum[bold] += sum(1 for ch in s["text"] if ch.isalnum())
     (size, color, bold), _ = w.most_common(1)[0]
     if alnum[True] + alnum[False]:
@@ -625,7 +631,7 @@ def _hang_of(g: list[dict], text: str, cell) -> float:
 
 
 # 목차 점선: "Purpose of the manual ........" / "Title . . . . ." / "Title ……"
-LEADER_RE = re.compile(r"^(.*?[^.\s·…])\s*(?:[.·…]\s*){4,}(\d{1,4})?\s*$")
+LEADER_RE = re.compile(r"^(.*?[^.\s·…\-–_](?:\.(?=\s+[\-–_]))?)\s*(?:(?:[.·…]\s*){4,}|(?:[\-–_]\s*){5,})((?:(?:pag|page|pg|p|s|seite)\.?\s*)?\d{1,4}|(?:pag|page|pg|seite)\.?)?\s*$", re.I)  # 점선 또는 줄표 선(-----)
 NUMBERING_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)*\.?|[A-Z]\.|\(?[a-z]\))\s+\S")
 
 
@@ -673,8 +679,14 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                 # ('… in accordance with' / 'this documentation …') 옆 단에 글이 있어도 같은 문단이다
                 la = a.segs[-1]
                 colw = max(la.get("_limit", la["bbox"][2]) - la.get("_left", la["bbox"][0]), 1.0)
+                # (번호 'D)' 를 뗀 항목은 글 시작이 번호 오른쪽: 그 자리에 맞춰 내어 쓴 다음 줄도 같은 문단)
+                a_x0 = min(a.rect.x0, a.segs[0]["bbox"][0]) if a.segs else a.rect.x0
                 wrapped = (strong_continuation(la, b.segs[0]) and la["bbox"][2] - la["bbox"][0] >= 0.85 * colw
-                           and abs(a.rect.x0 - b.rect.x0) < 2.0 and a.text.strip() != b.text.strip())
+                           and (abs(a.rect.x0 - b.rect.x0) < 2.0 or abs(la["bbox"][0] - b.rect.x0) < 2.0
+                                or abs(a_x0 - b.rect.x0) < 2.0
+                                or ((a.bullet or NUMBERING_RE.match(a.text)) and len(a.lines or [1]) == 1
+                                    and 0 < b.rect.x0 - a.rect.x0 <= 4.0 * max(a.size, 1.0)))
+                           and a.text.strip() != b.text.strip())
                 # 연결어(of the / to / and)로 끝난 미완 문장 + 소문자로 시작하는 다음 줄(내어쓰기 포함):
                 # 'M = Centre-to-centre distance of the' / 'process connections' (옆 열에 사양 글이 있어도 한 문장)
                 if (not wrapped and strong_continuation(la, b.segs[0]) and _WORD_CONN_END_RE.search(la["_text"])
@@ -719,7 +731,35 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
         target.obstacles += b.obstacles
         if not centered:  # 합친 뒤 들여쓰기 다시 계산 (첫 줄만 안쪽: 글머리표 뒤 첫 줄, 탭 들여쓰기)
             target.hang = _hang_of(target.segs, target.text, None)
-    return merge_centered_stacks(out)
+    return mark_right_aligned_blocks(merge_centered_stacks(out))
+
+
+def mark_right_aligned_blocks(units: list) -> list:
+    """한 줄짜리 문구 여러 개가 오른쪽 끝을 맞춰 쌓인 덩어리(표지 오른쪽 정렬 제목·모델명 줄)를 오른쪽 정렬로 표시한다.
+    줄마다 따로 저장되면 한 줄 문구는 정렬을 알 수 없어 왼쪽부터 그려져 표지 모양이 흐트러졌다.
+    조건: 표 칸 밖, 위아래로 이어진(줄 간격 2.5줄 이내) 한 줄 문구 3개 이상의 오른쪽 끝이 ±1.5pt 안에서 같고,
+    왼쪽 시작점은 20pt 이상 서로 다르다."""
+    cand = [u for u in units if u.cell is None and not u.rotated and u.kind == "text" and len(u.lines or [1]) <= 1
+            and u.align in ("left", "center") and u.size and not u.leader]
+    cand.sort(key=lambda u: (u.page, u.rect.y0))
+    used = set()
+    for i, u in enumerate(cand):
+        if id(u) in used:
+            continue
+        grp = [u]
+        for v in cand[i + 1:]:
+            if v.page != u.page:
+                break
+            last = grp[-1]
+            if v.rect.y0 - last.rect.y1 > 2.5 * max(last.size, 1.0):
+                break
+            if abs(v.rect.x1 - u.rect.x1) <= 1.5:
+                grp.append(v)
+        if len(grp) >= 3 and max(g.rect.x0 for g in grp) - min(g.rect.x0 for g in grp) >= 20:
+            for g in grp:
+                g.align = "right"
+                used.add(id(g))
+    return units
 
 
 def merge_centered_stacks(units: list) -> list:
@@ -769,7 +809,7 @@ def merge_centered_stacks(units: list) -> list:
     return out
 
 
-DOTS_RE = re.compile(r"^\s*(?:[.·…]\s*){4,}$")
+DOTS_RE = re.compile(r"^\s*(?:(?:[.·…]\s*){4,}|(?:[\-–_]\s*){5,})$")
 
 
 def merge_leader_rows(segs: list[dict]) -> list[dict]:
@@ -1456,6 +1496,135 @@ def fold_stacked_scripts(page, d: dict) -> int:
     return done
 
 
+def join_char_lines(page, d: dict) -> int:
+    """글자 하나하나가 따로 줄로 저장된 블록(오른쪽부터 거꾸로 찍은 PDF: 'N','O','I','T','P','I','R','C','S','E','D')을
+    같은 기준선의 낱말·줄로 다시 잇는다. PyMuPDF 버전에 따라 이어 주기도 하고 글자마다 나누기도 해서
+    번역 단위가 글자 하나씩이 되는 것을 막는다. 반환: 이은 줄 수."""
+    n = 0
+    raw = None
+    for bi, b in enumerate(d.get("blocks", [])):
+        if b.get("type") != 0:
+            continue
+        lines = b.get("lines", [])
+        singles = [ln for ln in lines if len(ln.get("spans", [])) == 1 and len(ln["spans"][0]["text"].strip()) == 1
+                   and abs(ln.get("dir", (1, 0))[0]) >= 0.99]
+        if len(singles) < 4 or len(singles) < 0.5 * len(lines):
+            continue
+        rows: list = []
+        for ln in sorted(lines, key=lambda l: (round(l["spans"][0]["origin"][1], 0) if l.get("spans") else 0, l["bbox"][0])):
+            if not ln.get("spans") or abs(ln.get("dir", (1, 0))[0]) < 0.99:
+                rows.append([ln])
+                continue
+            oy = ln["spans"][0]["origin"][1]
+            if rows and rows[-1][0].get("spans") and abs(rows[-1][0]["spans"][0]["origin"][1] - oy) < 0.5:
+                rows[-1].append(ln)
+            else:
+                rows.append([ln])
+        new_lines = []
+        for row in rows:
+            n_single = sum(1 for ln in row if len(ln.get("spans", [])) == 1 and len(ln["spans"][0]["text"].strip()) <= 2)
+            mixed_size = any(len({round(sp.get("size", 0), 1) for sp in ln.get("spans", []) if sp["text"].strip()}) > 1
+                             for ln in row)
+            if len(row) == 1 or mixed_size or n_single < 0.6 * len(row):
+                # (보통 줄이 섞인 행 - 첨자가 붙은 'g₂' 등 - 은 그대로 둔다)
+                new_lines.extend(row)
+                continue
+            # 여러 글자짜리 보통 줄('- Impeller')은 그대로 두고, 한두 글자 줄끼리만 잇는다
+            others = [ln for ln in row if not (len(ln.get("spans", [])) == 1 and len(ln["spans"][0]["text"].strip()) <= 2)]
+            group = [ln for ln in row if ln not in others]
+            grew = True
+            while grew:  # 한두 글자 줄에 바로 붙은 긴 줄(거꾸로 찍은 낱말 조각)은 함께 잇는다
+                grew = False
+                for ln in list(others):
+                    sz = max(ln["spans"][0].get("size", 1.0), 1.0)
+                    if any(min(abs(ln["bbox"][0] - g["bbox"][2]), abs(g["bbox"][0] - ln["bbox"][2])) <= 0.45 * sz
+                           for g in group):
+                        group.append(ln)
+                        others.remove(ln)
+                        grew = True
+            new_lines.extend(others)
+            row = group
+            if not row:
+                continue
+            # 글자 단위로 다시 만든다 (거꾸로 찍은 PDF 는 두 글자짜리 조각의 글자 순서도 뒤집혀 있다: 'of' = 'fo')
+            if raw is None:
+                try:
+                    raw = page.get_text("rawdict", flags=TEXT_FLAGS)
+                except Exception:  # noqa: BLE001
+                    raw = {}
+            rb = raw.get("blocks", [])[bi] if bi < len(raw.get("blocks", [])) else None
+            if len(row) == 1:
+                new_lines.append(row[0])
+                continue
+            row_box = fitz.Rect(row[0]["bbox"])
+            for ln in row[1:]:
+                row_box |= fitz.Rect(ln["bbox"])
+            chars = []
+            if rb is not None and rb.get("type") == 0:
+                for l2 in rb.get("lines", []):
+                    for s2 in l2.get("spans", []):
+                        for c in s2.get("chars", []):
+                            cb = fitz.Rect(c["bbox"])
+                            if cb.intersects(row_box) and abs(c["origin"][1] - row[0]["spans"][0]["origin"][1]) < 0.5:
+                                chars.append(dict(s2, text=c["c"], bbox=tuple(cb), origin=c["origin"]))
+            spans = sorted(chars, key=lambda sp: sp["bbox"][0]) if chars else \
+                sorted((sp for ln in row for sp in ln["spans"]), key=lambda sp: sp["bbox"][0])
+            spans = [dict(sp) for sp in spans]
+            for sp in spans:
+                sp.pop("chars", None)
+            # 가까운 글자끼리 한 줄 조각으로 (글자 크기의 1.5배 넘게 떨어지면 다른 칸)
+            parts, cur = [], [spans[0]]
+            for sp in spans[1:]:
+                size = max(sp.get("size", 1.0), 1.0)
+                # 낱말 안 글자는 붙어 있고 낱말 사이 빈칸은 글자 폭 정도 → 그보다 멀면 다른 칸(표의 한 글자 칸들은 따로)
+                if sp["bbox"][0] - cur[-1]["bbox"][2] > 0.45 * size:
+                    parts.append(cur)
+                    cur = [sp]
+                else:
+                    cur.append(sp)
+            parts.append(cur)
+            for part in parts:
+                text = ""
+                for k, sp in enumerate(part):
+                    if k and sp["bbox"][0] - part[k - 1]["bbox"][2] > 0.22 * max(sp.get("size", 1.0), 1.0) \
+                            and not text.endswith(" ") and not sp["text"].startswith(" "):
+                        text += " "
+                    text += sp["text"]
+                r = fitz.Rect(part[0]["bbox"])
+                for sp in part[1:]:
+                    r |= fitz.Rect(sp["bbox"])
+                merged = dict(part[0], text=text, bbox=tuple(r))
+                base = row[0]
+                new_lines.append(dict(base, spans=[merged], bbox=tuple(r)))
+                n += 1
+        b["lines"] = new_lines
+    return n
+
+
+def mark_medium_bold(d: dict) -> int:
+    """본문이 가는 글꼴(Light/Thin)인 쪽에서는 같은 글꼴 가족의 Medium 글씨가 굵은 글씨 역할을 한다
+    ('HelveticaNeue-Light' 본문 + 'HelveticaNeue-Medium' 강조 문단·목차 제목) → 굵게 표시. 반환: 표시한 조각 수."""
+    from collections import Counter as _C
+    spans = [s for b in d.get("blocks", []) if b.get("type") == 0 for ln in b.get("lines", []) for s in ln.get("spans", [])
+             if s.get("text", "").strip()]
+    cnt = _C()
+    for s in spans:
+        cnt[s.get("font", "")] += sum(1 for ch in s["text"] if ch.isalnum())
+    if not cnt:
+        return 0
+    body = cnt.most_common(1)[0][0]
+    if not re.search(r"light|thin", body, re.I):
+        return 0
+    fam = re.split(r"[-,]", body.split("+")[-1])[0].lower()
+    n = 0
+    for s in spans:
+        f = s.get("font", "")
+        if re.search(r"medium|[-,]md\b", f, re.I) and re.split(r"[-,]", f.split("+")[-1])[0].lower() == fam:
+            s["flags"] = s.get("flags", 0) | 16
+            n += 1
+    return n
+
+
 def drop_hidden_spans(page, d: dict) -> int:
     """다른 불투명 도형(흰 상자 등)에 완전히 덮여 화면에 안 보이는 글자를 추출에서 뺀다.
     문서를 고칠 때 예전 글('14.9 HLE5 …')을 흰 상자로 가리고 새 글('14.9.2 HLE6 …')을 위에 쓴 쪽:
@@ -1581,12 +1750,14 @@ def join_bullet_lines(d: dict) -> None:
 def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출."""
     d = page.get_text("dict", flags=TEXT_FLAGS)
+    join_char_lines(page, d)
     drop_hidden_spans(page, d)
     split_space_runs(page, d)
     fold_stacked_scripts(page, d)
     split_icon_spans(page, d)
     split_heading_number_spans(page, d)
     mark_stroked_spans(page, d)
+    mark_medium_bold(d)
     convert_inline_callouts(page, d)
     join_bullet_lines(d)
     vedges, hedges, thin = page_geometry(page)
@@ -2101,6 +2272,8 @@ def keep_image_numeric_cells(units: list) -> None:
         return i > 0.8 * a.get_area() and i > 0.8 * b.get_area()
 
     for u in units:
+        if u.cell is None and len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 6:
+            continue  # 그림으로 넣은 설명 문단('Group 1: Large machines with rated power above 300 kW …')은 번역
         box = u.cell or u.rect
         if any(v.page == u.page and (v is u or (u.cell is not None and v.cell is not None and same(u.cell, v.cell)))
                and re.search(r"\d", v.text) for v in units):
@@ -3041,8 +3214,12 @@ def page_geometry(page) -> tuple[list, list, list]:
         return vedges, hedges, thin
     if len(drawings) > 8000:  # 매우 복잡한 도면: 속도를 위해 생략
         return vedges, hedges, thin
+    W, H = page.rect.width, page.rect.height
     for d in drawings:
         items = d["items"]
+        dr = d.get("rect")
+        if dr is not None and (dr.x0 < -20 or dr.y0 < -20 or dr.x1 > W + 20 or dr.y1 > H + 20):
+            continue  # 쪽 밖으로 크게 나간 도형 = 그림 틀로 잘린 그림 속 선 (표 괘선이 아니다)
         for it in items:
             if it[0] == "l":
                 p1, p2 = it[1], it[2]
@@ -3527,10 +3704,11 @@ def _place_lines(u: Unit, font, size: float, lines: list[str]):
         num = "" if nr is not None else ((" " + u.leader_num) if u.leader_num else "")
         x_lim = (nr.x0 - 0.3 * size) if nr is not None else u.rect.x1
         x_end = u.rect.x0 + font.text_length(lines[-1], fontsize=size)
-        dot = font.text_length(".", fontsize=size) or 1.0
+        ch = getattr(u, "leader_ch", ".") or "."  # 원문이 줄표 선('-----')이면 줄표로 채운다
+        dot = font.text_length(ch, fontsize=size) or 1.0
         n = int((x_lim - x_end - font.text_length(num, fontsize=size) - dot) / dot)
         if n >= 3:
-            lines = lines[:-1] + [lines[-1] + " " + "." * (n - 1) + num]
+            lines = lines[:-1] + [lines[-1] + " " + ch * (n - 1) + num]
         elif num:
             lines = lines[:-1] + [lines[-1] + num]
         src = u.lines or []
@@ -3645,6 +3823,12 @@ def _conflicts(u: Unit, placed: list, size: float, font, others: list[Unit]) -> 
     mine = _ink(u)
     for o in others:
         oi = _ink(o)
+        if o.cell is not None and o.ko and not _same_as_source(o) and (u.cell is None or fitz.Rect(u.cell) != fitz.Rect(o.cell)):
+            # 다른 칸의 번역될 문구: 원문 글자가 칸 경계를 조금 넘어도 번역문은 제 칸 안에 그려진다 → 칸 안만 본다
+            # (고정폭 글꼴 표에서 'Change the wrapping' 이 옆 칸으로 6pt 넘어가 옆 칸 번역을 4pt 로 줄이던 문제)
+            oi = oi & fitz.Rect(o.cell)
+            if oi.is_empty:
+                continue
         allow = (mine & oi).height if not (mine & oi).is_empty else 0.0
         allow = min(allow, 0.35 * max(min(u.size, o.size), 1.0))
         for bx in boxes:
@@ -3967,7 +4151,7 @@ def _leader_num_rect(page, u: Unit):
     except Exception:  # noqa: BLE001
         return None
     chars.sort(key=lambda c: c["bbox"][0])
-    num = u.leader_num.strip()
+    num = re.sub(r"\s+", "", u.leader_num)  # ('pag. 3' 처럼 쪽 표시 낱말이 붙은 번호도)
     tail = chars[-len(num):] if len(chars) >= len(num) else []
     if not tail or "".join(c["c"] for c in tail) != num:
         return None
@@ -4448,7 +4632,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 52  # 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 60  # 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -4800,13 +4984,29 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 img_units.remove(u)
         # 숫자가 든 칸: 저해상도 그림의 부호(<, ≤, ≥)는 OCR 로 믿을 수 없다 → 글자 부분만 번역하고
         # 부호·숫자 부분은 원본 그림 픽셀 그대로 둔다 ('Width < 10 mm' → '폭' + 원본 '< 10 mm')
-        for u in [x for x in img_units if re.search(r"\d", x.text)]:
+        # (표 칸의 짧은 글만: 문단 줄을 쪼개면 'Group 1: Large machines with rated power above 300 kW …' 가
+        #  낱말 조각마다 따로 번역·덮어쓰기되어 원문 조각과 섞인다)
+        for u in [x for x in img_units if re.search(r"\d", x.text)
+                  and (x.cell is not None or len(re.findall(r"[A-Za-z]{2,}", x.text)) <= 8)]:
             segs = split_numeric_image_unit(doc[u.page], u, ocr)
             if segs:
                 per_page[u.page].remove(u)
                 img_units.remove(u)
                 per_page[u.page].extend(segs)
                 img_units.extend(segs)
+        # 쪽 배경 그림이 같은 쪽을 찍은 스캔인 경우: 그림 속 글자를 OCR 로 다시 읽으면 텍스트층 문구와 같은 글이
+        # 두 번 번역돼 서로 겹친다(표 윗줄이 4pt 글씨로 두 겹) → 근처 텍스트층 낱말과 대부분 같은 OCR 문구는 버린다
+        for u in list(img_units):
+            ws = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", u.text)]
+            if not ws:
+                continue
+            near = " ".join(v.text for v in per_page.get(u.page, []) if not v.ocr
+                            and v.rect.intersects(u.rect + (-2 * u.size, -1.5 * u.size, 2 * u.size, 1.5 * u.size))).lower()
+            near_ws = set(re.findall(r"[a-z]{2,}", near))
+            if near_ws and sum(1 for w in ws if w in near_ws) >= 0.6 * len(ws):
+                img_units.remove(u)
+                if u in per_page.get(u.page, []):
+                    per_page[u.page].remove(u)
         keep_image_numeric_cells(img_units)
     for pno in pages:
         mark_ocr_logos(per_page.get(pno, []), doc[pno].rect)
@@ -4980,6 +5180,7 @@ def _looks_file_name(text: str) -> bool:
     return unders >= 2 and unders * 2 >= len(words) - 1
 
 
+BARE_PAGE_OF_RE = re.compile(r"(\d{1,4})\s+(?:of|OF|Of)\s+(\d{1,4})")
 PAGE_OF_RE = re.compile(r"(?:Page|Seite|Sheet|Blatt)\s*:?\s*(\d{1,4})\s+(?:of|von)\s+(\d{1,4})", re.I)
 
 
@@ -4993,6 +5194,8 @@ def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
         # 점선(과 쪽번호)은 번역에서 빼고 렌더링 때 다시 채움
         u.text, u.leader, u.leader_num = m.group(1).strip(), True, (m.group(2) or "")
         u.align = "left"
+        tail = re.search(r"([.·…\-–_])\s*\1?\s*\1?\s*\1\s*\d{0,4}\s*$", m.group(0))
+        u.leader_ch = tail.group(1) if tail and tail.group(1) in "-–_" else "."
     if u.text in overrides:
         u.ko, u.status = overrides[u.text], "OVERRIDE"
         return
@@ -5000,6 +5203,11 @@ def classify_unit(u: Unit, protector: Protector, overrides: dict[str, str]):
     if m and not u.scope_keep:
         # 쪽 번호 'Page 17 of 19': 번역하면 '19 페이지 중 17 페이지'로 길어져 두 줄로 넘어간다 → 짧게 고정
         u.ko, u.status = f"{m.group(1)}/{m.group(2)} 페이지", "TRANSLATED"
+        return
+    m = BARE_PAGE_OF_RE.fullmatch(u.text.strip())
+    if m and not u.scope_keep:
+        # 머리말 쪽 칸의 '10 OF 60' (위 칸에 'PAGE'): 쪽마다 따로 번역되면 '10 / 60' · '60 중 12' 로 섞인다 → 고정
+        u.ko, u.status = f"{m.group(1)}/{m.group(2)}", "TRANSLATED"
         return
     ptxt, tokens = protector.protect(u.text, tokenize_numbers=len(u.text) <= 80)
     u.ptxt, u.tokens = ptxt, tokens

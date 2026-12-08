@@ -245,6 +245,15 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     body_hits = [m.group(0) for m in (rx.search(text_all) for rx in CERT_BODY_RES) if m]
     if len(body_hits) >= 2 and not is_toc_page(units):
         return False, f"인증서/성적서 '{body_hits[0]}' → 번역 제외(원문 유지)"
+    # 제조사 카탈로그 데이터시트(제목에 키워드가 없음): 'Technical data' 표 제목과 다른 데이터시트 절 제목
+    # ('Technical features', 'Accessories', 'Solenoid operators', 'Dimensions')이 함께 있고 문장 위주가 아닌 쪽
+    heads = [u.text.strip().rstrip(":").lower() for u in units if len(u.text) <= 40 and u.cell is None]
+    cat_heads = {h for h in heads if re.fullmatch(r"technical data|technical features|accessories|dimensions(?: in mm)?|"
+                                                    r"ordering (?:data|information)|solenoid operators|options|materials?", h)}
+    # (매뉴얼 쪽의 'Options' + 'Material' 같은 조합은 해당 없음: 'Technical data' 또는 'Solenoid operators'+'Accessories')
+    if ((("technical data" in cat_heads and len(cat_heads) >= 2)
+         or {"solenoid operators", "accessories"} <= cat_heads) and not is_prose_page(units)):
+        return False, f"제외 문서 제목 '{sorted(cat_heads)[0]}' (제조사 카탈로그 데이터시트: technical data)"
     m = EXCLUDE_TITLE_RE.search(title)
     if m and not re.search(r"contents|목차", title, re.I):
         numbered = [u for u in units if re.match(r"^\s*\d{1,2}(?:\.\d{1,2})+\.?\s+[A-Za-z]", u.text) or
