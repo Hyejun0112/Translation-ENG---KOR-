@@ -42,7 +42,7 @@ from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_tran
 from engines.scope_engine import A4_AREA, load_scope_keywords, page_scope, smooth_scopes
 from engines.table_engine import (
     cell_merge, column_merge, continues, find_table_cells, is_tabular, line_merge, mark_keep_columns, mark_keep_tables,
-    merge_unruled_cells, strong_continuation, x_ok, extend_last_column,
+    merge_unruled_cells, strong_continuation, x_ok, extend_last_column, _centered, _ink_x0, _ink_x1,
 )
 from engines.translation_engine import Cache
 
@@ -573,9 +573,11 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
         L = [ln["bbox"][0] for ln in g]
         R = [ln["bbox"][2] for ln in g]
         C = [(ln["bbox"][0] + ln["bbox"][2]) / 2 for ln in g]
+        Ci = [(_ink_x0(ln) + _ink_x1(ln)) / 2 for ln in g]  # 줄 끝 공백을 뺀 가운데
         if max(L) - min(L) < 1.5:
             align = "left"
-        elif max(C) - min(C) < max(1.5, 0.25 * size):  # 줄 끝 공백 때문에 가운데가 조금 어긋나는 것까지 허용
+        elif (min(max(C) - min(C), max(Ci) - min(Ci)) < max(1.5, 0.25 * size)  # 줄 끝 공백 때문에 가운데가 조금 어긋나는 것까지 허용
+              or (max(L) - min(L) >= 1.5 * size and max(Ci) - min(Ci) < 0.6 * size)):
             align = "center"
         elif max(R) - min(R) < 1.5:
             align = "right"
@@ -660,7 +662,11 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                 if abs(a.size - b.size) > 0.6 or a.bold != b.bold or a.color != b.color:
                     continue
                 a.segs[-1]["_grp_text"] = a.text  # 문단 전체 낱말 수로 '이어지는 문장' 판단
-                if not x_ok(a.segs, b.segs[0]) or not continues(a.segs[-1], b.segs[0], hedges):
+                # 가운데 맞춘 문단의 마지막 줄(줄 상자의 공백 때문에 가운데가 몇 pt 어긋남): 윗줄이 연결어로 끝나고
+                # 아랫줄이 소문자로 시작하며 문단 폭 안에 있으면 같은 문단 ('… damage to' / 'euipment or installations.')
+                inside = (b.rect.x0 >= a.rect.x0 - 1 and b.rect.x1 <= a.rect.x1 + 1 and b.rect.x0 > a.rect.x0 + 2.0
+                          and strong_continuation(a.segs[-1], b.segs[0]) and _WORD_CONN_END_RE.search(a.segs[-1]["_text"]))
+                if (not x_ok(a.segs, b.segs[0]) and not inside) or not continues(a.segs[-1], b.segs[0], hedges):
                     continue
                 # 같은 높이에 다른 글이 나란히 있으면(표의 행) 문단이 아니다
                 # 2단 편집 쪽: 윗줄이 단 너비를 꽉 채운 미완 문장이고 아랫줄이 소문자로 이어지면
@@ -674,11 +680,19 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                 if (not wrapped and strong_continuation(la, b.segs[0]) and _WORD_CONN_END_RE.search(la["_text"])
                         and 0 <= b.rect.x0 - a.rect.x0 <= 4.0 * max(a.size, 1.0) and a.text.strip() != b.text.strip()):
                     wrapped = True
-                if not wrapped and any(o is not a and o is not b and o.rect.y1 > b.rect.y0 + 1 and o.rect.y0 < b.rect.y1 - 1
-                                       and (o.rect.x1 < b.rect.x0 or o.rect.x0 > b.rect.x1) and re.search(r"\w{2,}", o.text)
-                                       for o in units):
+                # 가운데 맞춘 여러 줄 글(경고 상자 'CONTAINED WITHIN THIS' / 'DOCUMENT MAY COMPROMISE')은
+                # 멀리 떨어진 옆 글(왼쪽 주소 칸)이 같은 높이에 있어도 같은 문단
+                centered_cont = (_centered(la, b.segs[0]) and not re.search(r"[.!?:;]\s*$", la["_text"])
+                                 and not any(o is not a and o is not b and o.rect.y1 > b.rect.y0 + 1 and o.rect.y0 < b.rect.y1 - 1
+                                             and (b.rect.x0 - 20 < o.rect.x1 <= b.rect.x0 or b.rect.x1 <= o.rect.x0 < b.rect.x1 + 20)
+                                             for o in units))
+                if not wrapped and not centered_cont and any(
+                        o is not a and o is not b and o.rect.y1 > b.rect.y0 + 1 and o.rect.y0 < b.rect.y1 - 1
+                        and (o.rect.x1 < b.rect.x0 or o.rect.x0 > b.rect.x1) and re.search(r"\w{2,}", o.text)
+                        for o in units):
                     continue
                 target = a
+                b._ccont = bool((centered_cont and not wrapped) or (inside and a.align == "center"))
                 break
         if target is None:
             out.append(b)
@@ -686,8 +700,15 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
         target.text = join_hyphenated([target.text, b.text])
         # 가운데 맞춘 두 줄 제목(표지 제목 등)은 합친 뒤에도 가운데 정렬
         ca, cb = (target.rect.x0 + target.rect.x1) / 2, (b.rect.x0 + b.rect.x1) / 2
-        centered = (target.align == "center" or len(target.lines) == 1) and \
-            abs(ca - cb) < max(1.5, 0.25 * target.size) and abs(target.rect.x0 - b.rect.x0) > 2.0
+        if target.segs and b.segs:  # 줄 끝 공백을 뺀 가운데로도 비교
+            ta, tb_ = target.segs[-1], b.segs[0]
+            ia, ib = (_ink_x0(ta) + _ink_x1(ta)) / 2, (_ink_x0(tb_) + _ink_x1(tb_)) / 2
+            if abs(ia - ib) < abs(ca - cb):
+                ca, cb = ia, ib
+        dx0 = abs(target.rect.x0 - b.rect.x0)
+        centered = ((target.align == "center" or len(target.lines) == 1) and dx0 > 2.0 and
+                    (abs(ca - cb) < max(1.5, 0.25 * target.size) or (dx0 >= 1.5 * target.size and abs(ca - cb) < 0.6 * target.size))) \
+            or (getattr(b, "_ccont", False) and abs(ca - cb) < max(1.5, 0.25 * target.size))
         target.rect |= b.rect
         target.last_x1 = b.last_x1
         target.align = "center" if centered else "left"
@@ -1296,6 +1317,57 @@ def split_heading_number_spans(page, d: dict) -> None:
             ln["spans"] = [a, b2] + spans[1:]
 
 
+def split_space_runs(page, d: dict) -> int:
+    """한 글자 조각 안에 긴 빈칸으로 떨어진 두 칸의 글 ('Motor Name Tags              *  Tag numbers have been …'):
+    빈칸 자리에서 조각을 나눈다 → 항목 이름과 값이 한 문장으로 번역되지 않는다. 반환: 나눈 수."""
+    n = 0
+    for b in d.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            if abs(ln.get("dir", (1, 0))[0]) < 0.99:
+                continue
+            new_spans = []
+            for sp in ln.get("spans", []):
+                t = sp["text"]
+                size = max(sp.get("size", 1.0), 1.0)
+                if not re.search(r"\S {4,}\S", t):
+                    new_spans.append(sp)
+                    continue
+                try:
+                    raw = page.get_text("rawdict", clip=fitz.Rect(sp["bbox"]) + (-0.5, -0.5, 0.5, 0.5))
+                    chars = [c for bb in raw.get("blocks", []) for l2 in bb.get("lines", []) for s2 in l2.get("spans", [])
+                             if abs(s2["size"] - sp["size"]) < 0.05 for c in s2.get("chars", [])]
+                except Exception:  # noqa: BLE001
+                    chars = []
+                if "".join(c["c"] for c in chars).startswith(t):
+                    chars = chars[:len(t)]  # (상자에 걸친 다음 조각의 글자는 뺀다)
+                if "".join(c["c"] for c in chars) != t:
+                    new_spans.append(sp)
+                    continue
+                cuts = []
+                for m in re.finditer(r"(?<=\S) {4,}(?=\S)", t):
+                    gx0, gx1 = chars[m.start() - 1]["bbox"][2], chars[m.end()]["bbox"][0]
+                    if gx1 - gx0 >= 1.5 * size:
+                        cuts.append((m.start(), m.end()))
+                if not cuts:
+                    new_spans.append(sp)
+                    continue
+                last = 0
+                for a, e in cuts + [(len(t), len(t))]:
+                    piece = chars[last:a]
+                    if piece and "".join(c["c"] for c in piece).strip():
+                        r = fitz.Rect(piece[0]["bbox"])
+                        for c in piece[1:]:
+                            r |= fitz.Rect(c["bbox"])
+                        new_spans.append(dict(sp, text="".join(c["c"] for c in piece), bbox=tuple(r),
+                                              origin=(piece[0]["origin"][0], sp["origin"][1])))
+                    last = e
+                n += 1
+            ln["spans"] = new_spans
+    return n
+
+
 def fold_stacked_scripts(page, d: dict) -> int:
     """본문 줄의 빈칸 자리에 따로 저장된 작은 첨자 글자를 그 자리에 넣는다.
     'Air at 32°F  [m   /h]' + 따로 저장된 위첨자 '3'·아래첨자 'n' (m³ₙ/h) 처럼 첨자를 겹쳐 쌓은 단위는
@@ -1510,6 +1582,7 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출."""
     d = page.get_text("dict", flags=TEXT_FLAGS)
     drop_hidden_spans(page, d)
+    split_space_runs(page, d)
     fold_stacked_scripts(page, d)
     split_icon_spans(page, d)
     split_heading_number_spans(page, d)
@@ -2167,7 +2240,9 @@ def running_band_ids(pages: list, per_page: dict, scopes: dict, doc) -> set:
         for u in per_page.get(p, []):
             if u.rotated or not re.search(r"[A-Za-z]{3,}", u.text):
                 continue
-            if u.rect.y1 <= y0 + 0.1 * H or u.rect.y0 >= y0 + 0.9 * H:
+            # (두 줄 머리말 'INSTALLATION / OPERATION' / '/MAINTENANCE MANUAL' 은 아랫줄이 10% 선을 조금 넘는다)
+            if (u.rect.y1 <= y0 + 0.1 * H or (u.rect.y0 <= y0 + 0.08 * H and u.rect.y1 <= y0 + 0.13 * H)
+                    or u.rect.y0 >= y0 + 0.9 * H):
                 band.setdefault(re.sub(r"\s+", " ", u.text.strip()), []).append((p, u))
     out = set()
     cert = {p for p in pages if (scopes.get(p, (True, ""))[1] or "").startswith("인증서/성적서")}
@@ -2286,7 +2361,10 @@ def unify_subdoc_scopes(pages: list, per_page: dict, scopes: dict, doc) -> None:
         if not ds:
             continue
         base = re.sub(r"\s*\(같은 문서.*$", "", ds)
+        from engines.scope_engine import is_prose_page
         for p in g:
+            if scopes[p][0] and is_prose_page(per_page.get(p, [])):
+                continue  # 문장 위주 본문 쪽(위험 분석 등)은 바로 뒤가 데이터시트라도 번역 ('Page 95 of 96' / 'Page 96 of 96')
             if scopes[p][0] or not DS_PROSE_REASON_RE.search(scopes[p][1] or ""):
                 scopes[p] = (False, f"{base} (같은 문서 {sig[p][2]}/{sig[p][1]}쪽)")
 
@@ -4370,7 +4448,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 50  # 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 51  # 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -4779,6 +4857,10 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         ok, why = scopes[pno]
         # 데이터시트/사양서 페이지라도 표 밖의 설명 문장(Technical Specifications·Utilisation 아래 글 등)은 번역
         prose = datasheet_prose_ids(us) if (not ok and cfg.scope == "om" and DS_PROSE_REASON_RE.search(why or "")) else set()
+        if prose and (why or "").startswith("데이터시트/양식 페이지"):
+            # 양식형 데이터시트('INSTRUMENT SPECIFICATION', 'SPECIFICATION SHEET'): 표 칸은 값까지 모두 원문
+            # (사용자 요청: 데이터시트는 통째 원문. 표 밖의 각주·설명 문단만 번역)
+            prose = {id(u) for u in us if id(u) in prose and u.cell is None and not u.tkey}
         if prose is not None and not ok and (why or "").startswith("적합성 선언서"):
             # 적합성 선언서: 맨 위 큰 제목('Declaration of Conformity')도 번역 (인증 번호 표는 원문)
             top = [u for u in us if u.cell is None and not u.tkey and not u.rotated and u.size

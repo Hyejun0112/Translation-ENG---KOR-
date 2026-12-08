@@ -247,6 +247,14 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
         return False, f"인증서/성적서 '{body_hits[0]}' → 번역 제외(원문 유지)"
     m = EXCLUDE_TITLE_RE.search(title)
     if m and not re.search(r"contents|목차", title, re.I):
+        numbered = [u for u in units if re.match(r"^\s*\d{1,2}(?:\.\d{1,2})+\.?\s+[A-Za-z]", u.text) or
+                    re.match(r"^\s*\d{1,2}\.?\s+[A-Z][A-Za-z]", u.text)]
+        body = [u for u in units if not re.fullmatch(r"[\W\d]*(?:page\s*\d+\s*of\s*\d+|rev\.?\s*[\d.]+)?[\W\d]*", u.text, re.I)]
+        if (3 <= len(numbered) and len(numbered) >= 0.6 * len(body) and len(body) <= 25
+                and all(u.cell is None for u in units) and drawings_count < 80):
+            # 장 첫 쪽의 하위 항목 목록('12. TECHNICAL DATA SHEETS' / '12.1 Steam Data Chart' / '12.2 Layout Sheets' …):
+            # 데이터시트 자체가 아니라 매뉴얼의 장 제목 쪽 → 다른 장 제목처럼 번역
+            return True, f"장 제목·항목 목록 쪽 (제목에 '{m.group(0)}')"
         if is_prose_page(units):
             return True, f"제목에 '{m.group(0)}'가 있으나 문장 위주 페이지라 번역"
         if (units and len(units) <= 45 and drawings_count < 80

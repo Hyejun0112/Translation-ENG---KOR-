@@ -111,6 +111,8 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     size = max(a["_size"], 1.0)
     if b.get("_marker") or BULLET_RE.match(b["_text"]):
         return False
+    if re.fullmatch(r"\(?\d{1,3}\)?", a["_text"].strip()) and re.match(r"[A-Z]", b["_text"].strip()):
+        return False  # 그림·표의 위치 번호('15') 아래의 이름('Blind flange above DN 32')은 번호와 따로
     if LABEL_NUM_RE.match(b["_text"]) and LABEL_NUM_RE.match(a["_text"]):
         return False  # 그림·표 목록의 번호 칸('Fig. 1' / 'Fig. 2'): 줄마다 새 항목
     if LEGEND_ENTRY_RE.match(b["_text"]) and not WORD_CONNECTOR_END_RE.search(a["_text"]):
@@ -200,10 +202,40 @@ def strong_continuation(a: dict, b: dict) -> bool:
     return _starts_like_continuation(b["_text"])
 
 
+def _ink_x0(seg: dict) -> float:
+    """줄 왼쪽 끝에서 앞 공백을 뺀 위치"""
+    x0 = seg["bbox"][0]
+    sp = [s for s in seg.get("spans", []) if s.get("text")]
+    if sp:
+        first = sp[0]
+        t = first["text"]
+        n = len(t) - len(t.lstrip())
+        if n and len(t) > 0:
+            w = first["bbox"][2] - first["bbox"][0]
+            x0 = max(x0, first["bbox"][0] + min(w, n * w / len(t)))  # (이미 잘라 낸 상자면 그대로)
+    return x0
+
+
+def _ink_x1(seg: dict) -> float:
+    """줄 오른쪽 끝에서 끝 공백을 뺀 위치 (PDF 의 줄 상자는 끝 공백까지 포함해 가운데가 몇 pt 어긋난다)"""
+    x1 = seg["bbox"][2]
+    sp = [s for s in seg.get("spans", []) if s.get("text")]
+    if sp:
+        last = sp[-1]
+        t = last["text"]
+        n = len(t) - len(t.rstrip())
+        if n and len(t) > 0:
+            w = last["bbox"][2] - last["bbox"][0]
+            x1 = min(x1, last["bbox"][2] - min(w, n * w / len(t)))
+    return x1
+
+
 def _centered(a: dict, b: dict) -> bool:
     ab, bb = a["bbox"], b["bbox"]
     tol = max(1.5, 0.25 * max(a.get("_size", 0.0), b.get("_size", 0.0)))  # 줄 끝 공백만큼의 어긋남 허용
-    return abs((ab[0] + ab[2]) / 2 - (bb[0] + bb[2]) / 2) < tol and abs(ab[0] - bb[0]) > 2.0
+    if abs((ab[0] + ab[2]) / 2 - (bb[0] + bb[2]) / 2) < tol and abs(ab[0] - bb[0]) > 2.0:
+        return True
+    return abs((_ink_x0(a) + _ink_x1(a)) / 2 - (_ink_x0(b) + _ink_x1(b)) / 2) < tol and abs(ab[0] - bb[0]) > 2.0
 
 
 def x_ok(group: list[dict], b: dict) -> bool:
@@ -295,8 +327,19 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
                     and not (match[0] is not None and strong_continuation(match[0][-1], row[0]))
                     and not centered_cont)
         if lead_new:
-            new = [[s] for s in row]
-            groups += new
+            # 첫 열이 새 항목이어도, 멀리 떨어진 다른 열의 글은 제 열의 윗줄에서 이어질 수 있다
+            # (왼쪽 주소 칸 옆의 가운데 맞춘 경고 상자 'CONTAINED WITHIN THIS' / 'DOCUMENT MAY COMPROMISE')
+            new = []
+            for s, g in zip(row, match):
+                if (s is not row[0] and g is not None and s["bbox"][0] > row[0]["bbox"][2] + 20
+                        and (_centered(g[-1], s) or strong_continuation(g[-1], s)
+                             or WORD_CONNECTOR_END_RE.search(g[-1]["_text"]))
+                        and not TERMINAL_RE.search(g[-1]["_text"])):
+                    g.append(s)
+                    new.append(g)
+                else:
+                    groups.append([s])
+                    new.append(groups[-1])
             prev = _carry(prev, row, new)
             continue
         # 모든 칸이 윗행에서 이어지면 윗행의 줄바꿈 (그림 설명 'BUSHING' / '(KEY 207)', 제목 'Fisher™' / 'CL125 through
