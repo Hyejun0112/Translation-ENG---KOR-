@@ -583,6 +583,8 @@ def mark_keep_columns(units: list[Unit]):
             # 예) 'The Remote Mount Feedback Unit kit (kit 10) is not orderable by part number …'
             if len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 4:
                 continue
+            if re.sub(r"[:\s]+$", "", u.text.strip()).lower() == headers[(u.tkey[0], u.tkey[2])].lower():
+                continue  # 한 표로 인식된 여러 표의 머리글이 다시 나온 행('Part Number'): 머리글은 첫 표처럼 번역
             u.scope_keep = f"표 '{headers[(u.tkey[0], u.tkey[2])]}' 열 원문유지"
 
 
