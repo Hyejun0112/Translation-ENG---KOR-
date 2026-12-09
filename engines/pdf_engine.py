@@ -39,9 +39,10 @@ except ImportError:  # pragma: no cover
 import config
 from config import Config
 from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_translation
-from engines.scope_engine import A4_AREA, load_scope_keywords, page_scope, smooth_scopes
+from engines.scope_engine import A4_AREA, graph_regions, load_scope_keywords, page_scope, smooth_scopes
 from engines.table_engine import (
-    cell_merge, column_merge, continues, find_table_cells, is_tabular, line_merge, mark_keep_columns, mark_keep_tables,
+    cell_merge, column_merge, continues, find_table_cells, is_tabular, layout_available, line_merge, mark_keep_columns,
+    mark_keep_tables, precompute_layouts,
     merge_unruled_cells, strong_continuation, x_ok, extend_last_column, _centered, _ink_x0, _ink_x1,
 )
 from engines.translation_engine import Cache
@@ -2325,7 +2326,10 @@ OCR_GE_RE = re.compile(r"(?<![\w.,])2\s(?=\d{1,3}(?:[.,]\d+)?\s?%)")  # OCR 'x 2
 # (목록·BOM·인증서·보고서·도면 계열은 지금처럼 페이지 통째로 원문 유지)
 DS_PROSE_REASON_RE = re.compile(
     r"data\s*sheets?|instrument\s+specification|specification\s+sheet|technical\s+data|performance\s+data|"
-    r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|표 칸의 대문자 항목|적합성 선언서", re.I)
+    r"design\s+data|catalogu?e|brochure|material\s+specification|fuel\s+specification|표 칸의 대문자 항목|적합성 선언서|"
+    r"^그래프|scheme'", re.I)
+# 그래프·개략도 쪽: 축 이름·변수 이름('Inlet steam pressure (Nom.)')은 그래프의 일부 → 더 엄격한 '문장'만 번역
+GRAPH_PROSE_REASON_RE = re.compile(r"^그래프|scheme'", re.I)
 # ('데이터시트/양식 페이지 (표제 'X')' 는 X 가 위 키워드일 때만 해당 — 표제가 'Certificates'·'P&ID' 면 제외)
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 FORM_FIELD_RE = re.compile(r"^[^:]{1,45}:\s*[^:]{0,45}$")  # '칸 이름: 값' (값이 없어도 됨)
@@ -2595,6 +2599,20 @@ def _is_prose(u) -> bool:
         return False  # 양식 칸 이름('Customer item no.:', 'Communication dated: 12/06/2024'): 문장이 아니다
         #             ('Note: Do not exceed limits.' 처럼 콜론 뒤가 문장이면 문장으로 본다)
     return len(ws) >= 3 and sum(1 for w in ws if w[0].islower()) >= 2
+
+
+def _graph_sentence(u) -> bool:
+    """그래프·개략도 쪽에서 번역할 '설명 문장': 낱말 5개 이상 중 소문자 낱말 3개 이상, 또는 3낱말 이상이고
+    문장 끝(. ! ? :)으로 끝남. 축 이름('Inlet steam pressure [bara]')·변수 이름('Minimal exhaust steam flow')은 아니다."""
+    if u.rotated or u.kind != "text":
+        return False
+    ws = _WORD_RE.findall(u.text)
+    low = sum(1 for w in ws if w[0].islower())
+    if re.search(r"\d", u.text) and not re.search(r"[.!?]\s*$", u.text.strip()):
+        return False  # 값이 섞인 항목 줄 ('more than 14 hours Flange temp.:', 'less than 4 hours Flange temp.: more than 340 °C')
+    if len(ws) >= 5 and low >= 3:
+        return True
+    return len(ws) >= 3 and low >= 1 and bool(re.search(r"[.!?:]\s*$", u.text.strip()))
 
 
 def datasheet_prose_ids(units: list) -> set:
@@ -4679,7 +4697,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 63  # 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 69  # 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -4883,6 +4901,17 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         if cached is not None:
             print(f"  [{label}] 페이지 분석 결과 캐시 사용 (다시 분석하지 않음)      ")
             return _finalize_units(cached[0], cached[1], cached[2], cached[3], doc, protector, overrides)
+    if not (cfg.ocr_mode == "force" and ocr_ok) and layout_available():
+        # 표 찾기용 AI 배치 분석을 별도 프로세스에서 미리 계산 (일부 쪽에서 이 분석이 프로그램째 죽는 문제 대비).
+        # 이웃 쪽 참고(smooth_scopes)에도 표 찾기를 하므로 앞뒤 쪽도 포함
+        want = sorted({q for p_ in pages for q in (p_ - 1, p_, p_ + 1) if 0 <= q < len(doc)} - set(skip_pages))
+        try:
+            want = [q for q in want if classify_page(doc[q]) in ("native", "garbled")]
+            if want:
+                print(f"  [{label}] 표 배치 분석 준비 ({len(want)}쪽)      ", end="\r", flush=True)
+                precompute_layouts(doc, want, label)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! 표 배치 분석 준비 실패(같은 프로세스에서 진행): {e}", file=sys.stderr)
     scopes: dict[int, tuple[bool, str]] = {}
     drawing_counts: dict[int, int] = {}
     per_page: dict[int, list[Unit]] = {}
@@ -5130,6 +5159,36 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         ok, why = scopes[pno]
         # 데이터시트/사양서 페이지라도 표 밖의 설명 문장(Technical Specifications·Utilisation 아래 글 등)은 번역
         prose = datasheet_prose_ids(us) if (not ok and cfg.scope == "om" and DS_PROSE_REASON_RE.search(why or "")) else set()
+        graphs = graph_regions(doc[pno]) if cfg.scope == "om" else []
+        if not ok and cfg.scope == "om" and GRAPH_PROSE_REASON_RE.search(why or ""):
+            # 그래프·개략도 쪽: 그래프 영역 밖의 설명 문장('Notes: Area A for continuous operation',
+            # 'Performance test according to:')만. 표 칸·축 이름·변수 이름('Inlet steam pressure (Nom.)')은 원문
+            # (쪽 테두리 선을 표로 읽어 문장도 표 칸 안으로 잡히는 경우가 있어 칸 여부는 보지 않는다)
+            def _form_label(u):
+                # 'Number of load changes:  2 500  load changes' 같은 항목 이름: 같은 줄 오른쪽에 값이 있다 → 원문
+                if not u.text.rstrip().endswith(":"):
+                    return False
+                return any(o is not u and o.rect.x0 >= u.rect.x1 - 2 and o.rect.x0 - u.rect.x1 < 200
+                           and min(o.rect.y1, u.rect.y1) - max(o.rect.y0, u.rect.y0) >= 0.5 * min(o.rect.height, u.rect.height)
+                           for o in us)
+            def _legend_item(u):
+                # 그래프 아래 기호 설명 'v   Flow velocity' (왼쪽에 짧은 기호가 있는 줄): 옆 줄
+                # 'L  Unsupported immersion length …' 처럼 번역 (같은 범례 안에서 한글·영어가 섞이지 않게)
+                if u.cell is not None or u.rotated or len(_WORD_RE.findall(u.text)) < 2 or re.search(r"\d", u.text):
+                    return False
+                if not any(0 <= u.rect.y0 - (g.y1 - 2) < 80 for g in graphs):
+                    return False  # 범례는 그래프 바로 아래에 있다 (제목 줄 'B  Backpressure type' 제외)
+                return any(o is not u and len(o.text.strip()) <= 2 and 0 <= u.rect.x0 - o.rect.x1 < 40
+                           and min(o.rect.y1, u.rect.y1) - max(o.rect.y0, u.rect.y0) >= 0.5 * min(o.rect.height, u.rect.height)
+                           for o in us)
+            prose = {id(u) for u in us if (_graph_sentence(u) or _legend_item(u)) and not _form_label(u)
+                     and not any(abs(fitz.Rect(u.rect) & g) >= 0.5 * max(abs(fitz.Rect(u.rect)), 1e-6) for g in graphs)}
+        elif ok and graphs and cfg.scope == "om":
+            # 설명 쪽 안의 그래프: 그래프 자체(축 눈금·축 이름·곡선 라벨)는 원문 유지, 주변 문장은 그대로 번역
+            for u in us:
+                r = fitz.Rect(u.rect)
+                if not u.scope_keep and any(abs(r & g) >= 0.6 * max(abs(r), 1e-6) for g in graphs) and not _graph_sentence(u):
+                    u.scope_keep = "그래프 (원문 유지)"
         if prose and (why or "").startswith("데이터시트/양식 페이지"):
             # 양식형 데이터시트('INSTRUMENT SPECIFICATION', 'SPECIFICATION SHEET'): 표 칸은 값까지 모두 원문
             # (사용자 요청: 데이터시트는 통째 원문. 표 밖의 각주·설명 문단만 번역)

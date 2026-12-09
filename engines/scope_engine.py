@@ -39,6 +39,11 @@ EXCLUDE_TITLE_KW = [
     r"single\s+line\s+diagram", r"loop\s+diagram", r"general\s+arrangement", r"\bGA\s+drawing",
     r"arrangement\s+drawing", r"dimension(?:al)?\s+drawing", r"hook[\s-]*up", r"DCS\s+screen",
     r"PLC\s+screen", r"HMI\s+screen",
+    # 제어 설정값·계측점·전기 부하 목록 (Siemens 'SETTING LIST', 'MEASURING POINTS LIST', 'LIST OF ELECTRICAL CONSUMERS')
+    r"setting\s+list", r"measuring\s+points?\s+list", r"list\s+of\s+measuring\s+points", r"list\s+of\s+(?:electrical\s+)?consumers",
+    r"consumers?\s+list",
+    # 계통 개략도 ('GUARANTEE TEST SCHEME'): 그림 라벨은 원문, 위·아래 설명 문장만 번역 (DS_PROSE_REASON_RE)
+    r"(?:test|flow|piping|steam|oil|control|measuring)(?:\s|\s\|\s)+scheme\b",  # (두 줄 제목 'GUARANTEE TEST | SCHEME')
 ]
 
 
@@ -189,7 +194,144 @@ DOC_CONF_RE = re.compile(r"\b(?:declaration\s+of\s+conformity|konformit[äa]tser
                          r"einbauerkl[äa]rung)\b", re.I)
 CERT_SECTION_RE = re.compile(r"certificates?\s+(?:and|&)\s+approvals|approvals\s+and\s+certificates", re.I)
 
-KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면", "인증서/성적서", "적합성 선언서")
+KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면", "인증서/성적서", "적합성 선언서", "그래프")
+
+# CAD 도면·리스트 양식의 아래쪽 표제란 항목 ('Document title / Doc. number / Sheet / Worked by / Checked by …'):
+# P&ID·Setting list·Measuring points list·제어 구성도 같은 쪽은 표제란에만 문서 이름이 있어 제목 키워드로 못 잡는다
+TITLE_BLOCK_RES = [re.compile(p, re.I) for p in (
+    r"document\s+title", r"\bdoc(?:ument)?\.?\s*(?:no\b|number)|sheet\s+no\b", r"\bsheets\b|next\s+sheet",
+    r"worked\s+by|\bdrawn\b", r"checked\s+by|\bapproved\b", r"machine\s+no\b", r"\bformat\b", r"\brev\.")]
+
+_NUM_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
+
+
+def _num(s: str):
+    try:
+        return float(s.replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _axis_runs(ticks: list, pos) -> list:
+    """같은 줄(세로축은 같은 x, 가로축은 같은 y)의 숫자 눈금 중 '값이 일정하게 늘거나 줄고, 간격도 일정한'
+    연속 5개 이상 묶음들. ticks: (값, 좌표, 단어 사각형)"""
+    ticks = sorted(ticks, key=lambda t: pos(t))
+    runs, cur = [], ticks[:1]
+    for t in ticks[1:]:
+        if len(cur) >= 2:
+            dv0, dp0 = cur[-1][0] - cur[-2][0], pos(cur[-1]) - pos(cur[-2])
+            dv, dp = t[0] - cur[-1][0], pos(t) - pos(cur[-1])
+            if dv0 != 0 and abs(dv - dv0) <= 0.01 * abs(dv0) and dp0 > 0 and abs(dp - dp0) <= 0.12 * dp0:
+                cur.append(t)
+                continue
+            if len(cur) >= 5:
+                runs.append(cur)
+            cur = [cur[-1], t]
+        else:
+            dv, dp = (t[0] - cur[-1][0], pos(t) - pos(cur[-1])) if cur else (0, 0)
+            cur = cur + [t] if (cur and dv != 0 and dp > 2) else [t]
+    if len(cur) >= 5:
+        runs.append(cur)
+    return runs
+
+
+def graph_regions(page) -> list:
+    """그래프(축 눈금이 있는 선 그래프·곡선도)의 영역 목록 [fitz.Rect].
+    세로축 눈금(같은 x 에 등간격 등차 숫자 5개 이상)과 가로축 눈금(같은 y 에 등간격 등차 숫자 5개 이상)이
+    축 모서리에서 만나면 그래프로 본다. 영역은 축 이름(세로로 쓴 축 제목, 가로축 아래 축 제목)까지 넓힌다."""
+    import pymupdf as fitz
+    try:
+        words = page.get_text("words")
+    except Exception:  # noqa: BLE001
+        return []
+    ticks = []
+    for w in words:
+        t = w[4].strip()
+        if len(t) <= 8 and _NUM_RE.fullmatch(t):
+            v = _num(t)
+            if v is not None and (w[3] - w[1]) < 20 and (w[2] - w[0]) < 60:
+                ticks.append((v, fitz.Rect(w[:4])))
+    if len(ticks) < 10:
+        return []
+    lines: dict = {}  # (블록, 줄) → [사각형, 영문 낱말 수, 글]
+    for w in words:
+        k = (w[5], w[6])
+        if k not in lines:
+            lines[k] = [fitz.Rect(w[:4]), 0, ""]
+        else:
+            lines[k][0] |= fitz.Rect(w[:4])
+        lines[k][1] += 1 if re.search(r"[A-Za-z]{2,}", w[4]) else 0
+        lines[k][2] += " " + w[4]
+    vruns, hruns = [], []
+    def _clusters(items, key, tol):
+        # 좌표가 조금씩 다른 눈금(오른쪽 맞춤이 1~4pt 어긋남)도 한 줄로: 가까운 값끼리 이어 묶는다
+        items = sorted(items, key=key)
+        out, cur = [], []
+        for it in items:
+            if cur and key(it) - key(cur[-1]) > tol:
+                out.append(cur)
+                cur = []
+            cur.append(it)
+        if cur:
+            out.append(cur)
+        return out
+    for g in _clusters(ticks, lambda t: t[1].x1, 2.5):
+        vruns.extend(_axis_runs(g, lambda t: (t[1].y0 + t[1].y1) / 2))
+    for g in _clusters(ticks, lambda t: t[1].y1, 2.0):
+        hruns.extend(_axis_runs(g, lambda t: (t[1].x0 + t[1].x1) / 2))
+    regs = []
+    for vr in vruns:
+        vx0 = min(t[1].x0 for t in vr)
+        vx1 = max(t[1].x1 for t in vr)
+        vy0 = min(t[1].y0 for t in vr)
+        vy1 = max(t[1].y1 for t in vr)
+        step = (vy1 - vy0) / max(len(vr) - 1, 1)
+        for hr in hruns:
+            hx0 = min(t[1].x0 for t in hr)
+            hx1 = max(t[1].x1 for t in hr)
+            hy0 = min(t[1].y0 for t in hr)
+            hy1 = max(t[1].y1 for t in hr)
+            # 축 모서리: 가로축 눈금은 세로축 눈금 맨 아래 근처(아래쪽), 세로축 눈금 오른쪽에서 시작
+            if not (vy1 - 4 <= hy0 <= vy1 + 2 * step + 10 and vx1 - 15 <= hx0 <= vx1 + 3 * step + 40):
+                continue
+            sz = max(hy1 - hy0, 8.0)
+            base = fitz.Rect(vx0, vy0, hx1, hy1)
+            ticks_box = fitz.Rect(base.x0 - 3.5 * sz, base.y0 - 0.6 * sz, base.x1 + 1.5 * sz, base.y1 + 2.6 * sz)
+            # 눈금 바로 위·아래의 짧은 줄(낱말 4개 이하, 문장 끝 부호 없음)은 축 이름·단위·둘째 축 눈금이다:
+            # 세로축 위 '∆T in K', 가로축 아래 '3 4 5 … 10 in' 다음 'Extension neck / lagging length'.
+            # 'Notes: Area A for continuous operation' 같은 문장은 들어오지 않는다
+            for ln in sorted(lines.values(), key=lambda q: q[0].y0):
+                r, n_alpha, txt = ln
+                short = n_alpha <= 4 and not re.search(r"[.!?]\s*$", txt)
+                if not short or r.height > 3 * sz:
+                    continue
+                if (r.y1 <= ticks_box.y0 + 0.5 * sz and ticks_box.y0 - r.y1 <= 2.5 * sz
+                        and vx0 - 4 * sz <= r.x0 <= vx1 + 8 * sz):
+                    ticks_box.y0 = r.y0 - 0.3 * sz
+            for ln in sorted(lines.values(), key=lambda q: q[0].y0):
+                r, n_alpha, txt = ln
+                short = n_alpha <= 4 and not re.search(r"[.!?]\s*$", txt)
+                if not short or r.height > 3 * sz:
+                    continue
+                if (r.y0 >= ticks_box.y1 - 0.5 * sz and r.y0 - ticks_box.y1 <= 1.0 * sz
+                        and r.x0 < hx1 and r.x1 > hx0):
+                    ticks_box.y1 = r.y1 + 0.3 * sz
+            lim = base + (-0.2 * base.width - 20, -0.2 * base.height - 20, 0.2 * base.width + 20, 0.2 * base.height + 20)
+            # 그래프 틀·격자·곡선·범례 선(그림 선)까지 넓힌다: 축 눈금 밖의 범례('Process temperature')·
+            # 단위 이름('∆T in K')·둘째 가로축('3 4 5 … 10 in')도 그래프의 일부. 쪽 테두리처럼 훨씬 큰 선은 제외
+            try:
+                for d in page.get_drawings():
+                    r = fitz.Rect(d.get("rect") or (0, 0, 0, 0))
+                    if r.is_empty and r.width == 0 and r.height == 0:
+                        continue
+                    if r in lim and r.intersects(base + (-sz, -sz, sz, sz)):
+                        base |= r
+            except Exception:  # noqa: BLE001
+                pass
+            # (축 이름 여백은 눈금 상자에만. 선 상자는 조금만 넓혀 그래프 바로 아래 'Notes:' 문장이 들어오지 않게)
+            regs.append((ticks_box | (base + (-0.5 * sz, -0.5 * sz, 0.5 * sz, 0.5 * sz))) & page.rect)
+            break
+    return regs
 
 
 def smooth_scopes(pages: list[int], scopes: dict, units_by_page: dict) -> None:
@@ -211,6 +353,26 @@ def smooth_scopes(pages: list[int], scopes: dict, units_by_page: dict) -> None:
         if not us or is_prose_page(us) or is_toc_page(us):
             continue
         scopes[p] = (False, "앞뒤 쪽이 모두 원문 유지(데이터시트/도면) → 같은 문서의 쪽으로 보고 원문 유지")
+    # 그래프 문서 사이의 쪽들 (최대 4쪽): 그림으로 넣은 그래프('START UP CURVES' 기동 곡선 이미지)와
+    # 설명 쪽('General notes')은 글자 눈금이 없어 그래프로 못 잡는다 → 앞뒤가 모두 그래프 쪽이면 같은 그래프 문서
+    i = 0
+    while i < len(pages):
+        p = pages[i]
+        j = i
+        while j < len(pages) and pages[j] == p + (j - i) and before.get(pages[j], (True, "")) == (True, ""):
+            j += 1
+        run = pages[i:j]
+        if run and len(run) <= 4 and (p - 1) in have and (run[-1] + 1) in have:
+            (oa, wa), (ob, wb) = before.get(p - 1, (True, "")), before.get(run[-1] + 1, (True, ""))
+            if not oa and not ob and wa.startswith("그래프") and wb.startswith("그래프"):
+                for q in run:
+                    us = [u for u in units_by_page.get(q, []) if not (u.scope_keep or "").startswith("글머리 기호")]
+                    if us and (is_prose_page(us) or is_toc_page(us)):
+                        break
+                else:
+                    for q in run:
+                        scopes[q] = (False, "그래프 문서의 쪽 (앞뒤 쪽이 그래프) → 설명 문장만 번역")
+        i = max(j, i + 1)
 
 
 def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]:
@@ -245,6 +407,17 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     body_hits = [m.group(0) for m in (rx.search(text_all) for rx in CERT_BODY_RES) if m]
     if len(body_hits) >= 2 and not is_toc_page(units):
         return False, f"인증서/성적서 '{body_hits[0]}' → 번역 제외(원문 유지)"
+    prose_page = is_prose_page(units)
+    if not prose_page and sum(abs(r) for r in graph_regions(page)) >= 0.3 * abs(page.rect):
+        # 그래프 쪽(운전 범위·기동 곡선·압력 선도 - 그래프가 쪽의 30% 이상): 그래프 자체(제목·축·곡선 라벨)는 원문,
+        # 아래 Notes 설명 문장만 번역. (매뉴얼 쪽 안의 작은 그래프는 쪽 판단은 그대로 두고 그래프 영역만 원문 유지)
+        return False, "그래프 페이지 (축 눈금) → 설명 문장만 번역"
+    H = page.rect.height
+    foot = " | ".join(u.text for u in units if u.rect.y0 >= page.rect.y0 + 0.78 * H)
+    tb = [rx.pattern for rx in TITLE_BLOCK_RES if rx.search(foot)]
+    if len(tb) >= 5 and not prose_page:
+        # CAD 도면·리스트 표제란(Document title / Doc. number / Sheet / Worked by / Checked by / Machine No.)
+        return False, "도면/리스트 페이지 (아래쪽 표제란 'Document title / Sheet …')"
     # 제조사 카탈로그 데이터시트(제목에 키워드가 없음): 'Technical data' 표 제목과 다른 데이터시트 절 제목
     # ('Technical features', 'Accessories', 'Solenoid operators', 'Dimensions')이 함께 있고 문장 위주가 아닌 쪽
     heads = [u.text.strip().rstrip(":").lower() for u in units if len(u.text) <= 40 and u.cell is None]
@@ -254,7 +427,9 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     if ((("technical data" in cat_heads and len(cat_heads) >= 2)
          or {"solenoid operators", "accessories"} <= cat_heads) and not is_prose_page(units)):
         return False, f"제외 문서 제목 '{sorted(cat_heads)[0]}' (제조사 카탈로그 데이터시트: technical data)"
-    m = EXCLUDE_TITLE_RE.search(title)
+    ms = list(EXCLUDE_TITLE_RE.finditer(title))
+    # 여러 키워드가 있으면 개략도('… SCHEME')보다 목록·데이터시트 쪽 키워드를 사유로 (설명 문장 번역 여부가 갈린다)
+    m = next((x for x in ms if not re.search(r"scheme", x.group(0), re.I)), ms[0] if ms else None)
     if m and not re.search(r"contents|목차", title, re.I):
         numbered = [u for u in units if re.match(r"^\s*\d{1,2}(?:\.\d{1,2})+\.?\s+[A-Za-z]", u.text) or
                     re.match(r"^\s*\d{1,2}\.?\s+[A-Z][A-Za-z]", u.text)]
@@ -274,6 +449,13 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
             return True, f"제목에 '{m.group(0)}'가 있으나 선 도면이 아닌 설명/표지 쪽이라 번역"
         return False, f"제외 문서 제목 '{m.group(0)}'"
     if units and not is_prose_page(units):
+        # 매뉴얼 안의 도면·문서 목록 표('Name | Document No. Customer | Document No. Siemens' + 'P&ID STEAM SYSTEM',
+        # 'INSTRUMENT LIST' …): 행 이름에 제외 키워드가 있어도 데이터시트가 아니라 문서 목록 → 번역
+        doc_hdr = any(re.fullmatch(r"(?i)(?:doc(?:ument)?|drawing|dwg)\.?\s*(?:no\.?|number)\b.{0,20}", u.text.strip())
+                      for u in units)
+        doc_nos = sum(1 for u in units if re.fullmatch(r"[\dA-Z]{2,}(?:\s?[-./]\s?[\dA-Z]{1,}){2,}", u.text.strip()))
+        if doc_hdr and doc_nos >= 8:
+            return True, "문서 목록 페이지 (도면·문서 번호 표)"
         # 양식형 데이터시트: 글이 거의 다 표 칸 안에 있고, 제목 칸(페이지 아래 표제란 포함)에 제외 키워드가 있음
         in_cells = sum(1 for u in units if u.cell is not None)
         # 표 밖에 설명 문장(8낱말 이상)이 있으면 매뉴얼 쪽의 작은 사양표다 ('Technical data' 표 + Note 문단) → 번역

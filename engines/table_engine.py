@@ -541,18 +541,144 @@ def extend_last_column(cells: list[tuple], hedges: list, page_w: float) -> list[
     return out
 
 
+# ── AI 배치 분석(get_layout) 미리 계산 ─────────────────────────────────────────────
+# PyMuPDF(1.27+)는 pymupdf.layout(onnxruntime)이 깔려 있으면 find_tables 전에 AI 배치 분석을 돌려
+# 괘선 없는 표까지 찾는다. 그런데 이 분석이 일부 쪽(STG 매뉴얼 333쪽)에서 파이썬째 죽는다(segfault, try 로 못 막음).
+# → 배치 분석만 별도 프로세스에서 미리 돌려 결과를 받아 두고, 표 찾기는 그 결과로 한다.
+#   별도 프로세스가 어떤 쪽에서 죽으면 그 쪽만 '배치 분석 없음'(괘선 기반 표 찾기)으로 하고 다음 쪽부터 이어서 돌린다.
+_LAYOUT_PRE: dict = {}  # (문서 경로, 쪽 번호) → layout_information (None = 배치 분석 실패 → 괘선 기반)
+
+_LAYOUT_CHILD = r"""
+import sys, json
+import pymupdf
+src, out, pages = sys.argv[1], sys.argv[2], [int(x) for x in sys.argv[3].split(",") if x]
+doc = pymupdf.open(src)
+with open(out, "a", encoding="utf-8") as f:
+    for p in pages:
+        f.write(json.dumps({"start": p}) + "\n"); f.flush()
+        page = doc[p]
+        pymupdf.TOOLS.unset_quad_corrections(True)
+        page.get_layout()
+        info = page.layout_information
+        if info is not None:
+            info = [[float(v) if not isinstance(v, str) else v for v in b] for b in info]
+        f.write(json.dumps({"p": p, "info": info}) + "\n"); f.flush()
+"""
+
+
+def layout_available() -> bool:
+    try:
+        return bool(getattr(fitz, "_layout_enabled", False)) and bool(fitz._layout_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def precompute_layouts(doc, pages, label: str = "") -> list:
+    """doc 의 pages 에 대해 AI 배치 분석을 별도 프로세스에서 미리 계산해 둔다. 배치 분석이 죽은 쪽 번호 목록을 돌려준다."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    if not layout_available() or getattr(sys, "frozen", False):
+        return []
+    name = getattr(doc, "name", "") or ""
+    todo = [p for p in pages if (name, p) not in _LAYOUT_PRE]
+    if not todo:
+        return []
+    tmpdir = tempfile.mkdtemp(prefix="omlayout_")
+    src = name
+    if not (name and os.path.isfile(name)) or getattr(doc, "is_dirty", False):
+        src = os.path.join(tmpdir, "doc.pdf")
+        with open(src, "wb") as f:
+            f.write(doc.tobytes())
+    out = os.path.join(tmpdir, "layout.jsonl")
+    crashed = []
+    done: dict = {}
+    remaining = list(todo)
+    try:
+        while remaining:
+            open(out, "w").close()
+            try:
+                r = subprocess.run([sys.executable, "-c", _LAYOUT_CHILD, src, out, ",".join(map(str, remaining))],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=max(600, 30 * len(remaining)))
+                rc = r.returncode
+            except Exception:  # noqa: BLE001  (시간 초과 등)
+                rc = -1
+            started = None
+            with open(out, encoding="utf-8") as f:
+                for ln in f:
+                    try:
+                        d = json.loads(ln)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if "start" in d:
+                        started = d["start"]
+                    elif "p" in d:
+                        done[d["p"]] = d["info"]
+                        started = None
+            if rc == 0 and started is None:
+                break
+            if started is None:
+                break  # 시작도 못 함(배치 분석 모듈 오류 등): 남은 쪽은 보통 방식(같은 프로세스)으로
+            crashed.append(started)
+            done[started] = None  # 이 쪽은 배치 분석 없이
+            remaining = [p for p in remaining if p not in done]
+    finally:
+        try:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        except Exception:  # noqa: BLE001
+            pass
+    for p, info in done.items():
+        _LAYOUT_PRE[(name, p)] = info
+    if crashed and label:
+        print(f"  [{label}] ! p.{', p.'.join(str(c + 1) for c in crashed)} AI 배치 분석 중 오류 → 이 쪽은 괘선 기반으로만 표를 찾습니다")
+    return crashed
+
+
+def _find_tables(page):
+    """find_tables (미리 계산한 배치 분석이 있으면 그것으로). 반환: (TableFinder, 배치 분석 사용 여부)"""
+    key = (getattr(page.parent, "name", "") or "", page.number)
+    if key in _LAYOUT_PRE:
+        info = _LAYOUT_PRE[key]
+        # 이 쪽 객체만 get_layout() 을 다시 돌리지 않고 넣어 둔 결과를 쓰게 한다
+        # (전역 스위치 _layout_enabled 를 끄면 표 찾기의 글자 상자 방식까지 바뀐다)
+        page.layout_information = info
+        page.get_layout = lambda *a, **k: None
+        try:
+            return page.find_tables(), info is not None
+        finally:
+            try:
+                del page.get_layout
+            except Exception:  # noqa: BLE001
+                pass
+    return page.find_tables(), layout_available()
+
+
 def find_table_cells(page) -> list[tuple]:
     """괘선 표(2x2 이상)의 셀 목록 [(Rect, table_id, row, col)] (PyMuPDF find_tables)."""
     if not hasattr(page, "find_tables"):
         return []
     try:
-        tf = page.find_tables()
+        tf, used_layout = _find_tables(page)
     except Exception:  # noqa: BLE001
         return []
     cells = []
+    parea = max(abs(page.rect), 1.0)
     for ti, t in enumerate(getattr(tf, "tables", [])):
         if t.row_count < 2 or t.col_count < 2:
             continue
+        try:
+            # 배치 분석 없이 찾은 경우: 쪽 테두리·도면 틀(쪽 거의 전체를 두르고, 쪽의 40% 이상을 덮는 칸이 있는 '표')은
+            # 표가 아니라 틀이다 (배치 분석이 있을 때처럼 제외. 경고 상자처럼 쪽 일부만 두른 2칸 표는 그대로)
+            tb = fitz.Rect(t.bbox)
+            if (not used_layout and tb.width >= 0.85 * page.rect.width and tb.height >= 0.85 * page.rect.height
+                    and any(c and abs(fitz.Rect(c)) >= 0.4 * parea for c in t.cells)):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         try:
             rows = t.rows
         except Exception:  # noqa: BLE001
