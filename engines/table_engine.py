@@ -140,6 +140,14 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
             and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 8 and not re.search(r"[,;]\s*$", a["_text"])
             and not WORD_CONNECTOR_END_RE.search(a["_text"])):
         return False  # 제목 줄 아래의 '항목 이름 : 값' 줄('TW Biomass Cogeneration Plant' / 'Contractor Job No : 220202')
+    if a["_text"].strip() == b["_text"].strip() and len(a["_text"].strip()) > 3 and (a.get("_rowmate") or b.get("_rowmate")):
+        return False  # 표의 같은 값이 행마다 ('switched off (…)' ×3): 한 문장이 아니다
+    lab = re.compile(r"[A-Z][a-z]+(?: [a-z]+)?:\s+\S")
+    if lab.match(b["_text"].strip()) and lab.match(a["_text"].strip()):
+        return False  # 'Green: spark detector is …' / 'Yellow: spark detector has …' 처럼 항목 이름이 줄마다
+    if re.search(r"[A-Za-z0-9]-\s*$", a["_text"]) and re.match(r"[A-Z0-9][A-Z0-9+\-]{3,}", b["_text"].strip()) \
+            and abs(a["_size"] - b["_size"]) <= 0.6:
+        return True  # 줄 끝에서 나뉜 문서·부품 번호('… document 100023-' / 'A1HHE++++-MDC3751')
     if re.match(r"\*{1,3}\d{0,2}\)?\s*\S", b["_text"].strip()) and re.match(r"\*{1,3}", a["_text"].strip()):
         return False  # 별표 각주가 줄마다 ('* Suggested … after 2 years service' / '** Suggested … after 5 years')
     if re.fullmatch(r"\(?\d{1,3}\)?", a["_text"].strip()) and re.match(r"[A-Z]", b["_text"].strip()):
@@ -212,8 +220,11 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         if "⟦I" in a["_text"] and not TERMINAL_RE.search(a["_text"]):
             return True
         # 쉼표로 끝난 꽉 찬 본문 줄('… DIN EN ISO 4126-1, DIN EN 12266,' / 'DIN EN 12516, …')도 문장이 끝나지 않았다
-        comma = (bool(re.search(r",\s*$", a["_text"])) and width >= 0.85 * max(limit - left, 1.0)
-                 and not a.get("_rowmate") and not b.get("_rowmate"))
+        comma = ((bool(re.search(r",\s*$", a["_text"])) and width >= 0.85 * max(limit - left, 1.0)
+                  and not a.get("_rowmate") and not b.get("_rowmate"))
+                 # 쉼표로 끝난 줄 + 소문자로 시작하는 줄('… KELEX 1/8,' / 'sensor channels 1 and 2 …'): 문장 중간
+                 or (bool(re.search(r",\s*$", a["_text"])) and bool(re.match(r"[a-z]{2,}", b["_text"].lstrip()))
+                     and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) >= 3 and not a.get("_rowmate") and not b.get("_rowmate")))
         if not (soft and (filled or avail < 2.0 * fw)) and not WORD_CONNECTOR_END_RE.search(a["_text"]) and not comma:
             return False  # (연결어로 끝난 줄은 빈자리가 남아도 문장이 끝나지 않았다)
     return True
@@ -349,7 +360,8 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
     groups: list[list[dict]] = []
     prev: list[list[dict]] = []
     first_x = min((s["bbox"][0] for s in segs), default=0.0)
-    for row in rows:
+    for ri_, row in enumerate(rows):
+        last_row = rows[ri_ - 1] if ri_ else None
         row.sort(key=lambda s: s["bbox"][0])
         match = []
         for s in row:
@@ -398,7 +410,23 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
         # (칸 너비가 좁아 줄마다 꽉 찬 목록은 빈자리로 구분이 안 된다: 대문자로 시작하는 칸은 윗줄이 연결어로
         #  끝날 때만 이어 붙이고, 그 밖에는 새 항목 - 'Leak into condensate' / 'Make-up water quality')
         cur = []
-        for s, g in zip(row, match):
+        # 바로 오른쪽 칸이 새 값('-40 °C to +70 °C')이고, 윗줄도 바로 오른쪽에 제 값('-25 °C to +70 °C')이 있으면
+        # 표의 새 행: 소문자로 시작해도 윗줄에 붙이지 않는다 ('with VdS recognition' / 'without VdS recognition')
+        def _right_value(cells, seg):
+            right = [x for x in cells if x is not seg and x["bbox"][0] >= seg["bbox"][2] - 1]
+            if not right:
+                return None
+            nxt = min(right, key=lambda x: x["bbox"][0])
+            return nxt if VALUE_LINE_RE.match(nxt["_text"]) else None
+        for i_, (s, g) in enumerate(zip(row, match)):
+            if g is not None and not WORD_CONNECTOR_END_RE.search(g[-1]["_text"]) \
+                    and not re.search(r"[,;/\-–]\s*$", g[-1]["_text"]):
+                rv = _right_value(row, s)
+                pv = _right_value(last_row, g[-1]) if last_row else None
+                if rv is not None and pv is not None and match[row.index(rv)] is None:
+                    groups.append([s])
+                    cur.append(groups[-1])
+                    continue
             if g is not None and _col_continues(g[-1], s) and not _col_new_item(g[-1], s, len(g)):
                 g.append(s)
                 cur.append(g)
@@ -785,6 +813,34 @@ def mark_free_parts_lists(units: list[Unit]):
     """괘선이 없어 표로 인식되지 않은 부품 목록('Item | Description | Qty | Part Number' 머리글 줄 + 품번이 있는 행):
     머리글 줄과 품번(398870-0013 등)이 있는 행을 통째로 원문 유지한다 (BOM 원문 유지 원칙)."""
     free = [u for u in units if u.kind == "text" and not u.tkey and not u.rotated and u.text.strip()]
+    # 머리글 없는 주문 번호 목록('Cover screws KELEX 9 | 5815884EX', 'Signal distributor SVT 1/9 | 513550'):
+    # 같은 x 에 맞춰 세로로 늘어선 품번 5개 이상 → 그 왼쪽 이름까지 부품 목록으로 원문 유지
+    alltext = [u for u in units if u.kind == "text" and not u.rotated and u.text.strip()]
+    nums = [u for u in alltext if re.fullmatch(r"\d{5,8}[A-Z]{0,3}", u.text.strip())]
+    cols: dict = {}
+    for n_ in nums:
+        cols.setdefault(round(n_.rect.x0 / 6), []).append(n_)
+    for k_, col in list(cols.items()):
+        col = col + cols.get(k_ + 1, []) if k_ + 1 in cols else col
+        if len(col) < 5:
+            continue
+        ys = sorted((n_.rect.y0 + n_.rect.y1) / 2 for n_ in col)
+        gaps = sorted(b_ - a_ for a_, b_ in zip(ys, ys[1:]))
+        sz_ = max(col[0].size or 10.0, 1.0)
+        if gaps and gaps[len(gaps) // 2] > 3.0 * sz_:
+            continue  # 품번이 드문드문(설명 문단 사이) = 목록 표가 아니라 설명 쪽의 '항목 이름: 값'
+        cx0 = min(n_.rect.x0 for n_ in col)
+        y0_, y1_ = min(n_.rect.y0 for n_ in col), max(n_.rect.y1 for n_ in col)
+        lefts = [n_ for n_ in alltext if (n_.rect.x1 <= cx0 + 2 or re.search(r"\s\d{5,8}[A-Za-z]{0,3}$", n_.text.strip())) and n_.rect.x1 >= cx0 - 300
+                 and n_.rect.y1 >= y0_ - 25 and n_.rect.y0 <= y1_ + 2]
+        lx0 = min((o.rect.x0 for o in lefts if any(abs((o.rect.y0 + o.rect.y1) / 2 - (n_.rect.y0 + n_.rect.y1) / 2) < 5 for n_ in col)),
+                  default=cx0)
+        if any(re.fullmatch(r"(?i)\s*(?:part\s*(?:number|no\.?)|order\s*(?:number|no\.?)|quantity|qty\.?)\s*:?\s*", o.text)
+               for o in lefts):
+            continue  # 'Quantity: 1' / 'Part number: 509928' 처럼 항목 이름이 붙은 설명 쪽
+        for o in col + [o for o in lefts if o.rect.x0 >= lx0 - 2]:
+            if len(re.findall(r"\b[a-z]{2,}\b", o.text)) < 7:
+                o.scope_keep = o.scope_keep or "부품목록 표 → 원문 유지"
     for h in free:
         if not (QTY_HDR_RE.match(re.sub(r"[:\s]+$", "", h.text.strip()))):
             continue
