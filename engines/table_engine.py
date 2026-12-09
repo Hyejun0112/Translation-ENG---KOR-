@@ -49,7 +49,20 @@ def _hrule_between(lb, sb, hedges) -> bool:
 # ----------------------------------------------------------------------------
 # 줄 이어 붙이기 규칙 (본문 문단 / 괘선 없는 표 / 표 셀 공통)
 # ----------------------------------------------------------------------------
-TERMINAL_RE = re.compile(r"[.:;!?]['\")\]]?\s*$")
+class _TerminalRe:
+    """줄 끝이 문장 끝 부호인가 (re 객체처럼 .search 로 쓴다).
+    줄 끝의 약어('… use galvanised steel pipe i.a.w.' / 'DIN 2440, …', 'e.g.', 'approx.')는 문장 끝이 아니다."""
+    _re = re.compile(r"[.:;!?]['\")\]]?\s*$")
+    _abbr = re.compile(r"(?:(?<![A-Za-z])(?:[A-Za-z]\.){2,}|\b(?:acc|approx|incl|resp|cf|vs|ca|corr|min|max)\.)\s*$")
+
+    def search(self, s):
+        m = self._re.search(s)
+        if m and self._abbr.search(s) and not re.search(r"\b(?:[A-Z]\.){2,}\s*$", s):
+            return None  # (대문자 약어 'U.S.A.' 는 문장 끝일 수 있어 그대로)
+        return m
+
+
+TERMINAL_RE = _TerminalRe()
 CONT_WORDS = {"of", "and", "or", "to", "in", "on", "for", "with", "by", "from", "at", "as", "the", "than",
               "that", "which", "nor", "but", "under", "over", "into", "per"}
 
@@ -93,7 +106,7 @@ LEGEND_ENTRY_RE = re.compile(r"^\s*[A-Za-zØø∅ΔΦφ][A-Za-z0-9₀-₉]{0,3}\
 LABEL_NUM_RE = re.compile(r"^\s*(?:Fig(?:ure)?|Tab(?:le)?|Abb|Bild|Pos|Item)\.?\s*\d+[a-z]?\b", re.I)
 
 
-WORD_CONNECTOR_END_RE = re.compile(r"\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|than|per|via|about|approx\.?|approximately|every|within|between|least|after|before|during)\s*$", re.I)
+WORD_CONNECTOR_END_RE = re.compile(r"\b(?:and|or|of|the|a|an|to|with|for|in|on|by|from|at|as|into|than|per|via|too|about|approx\.?|approximately|every|within|between|least|after|before|during)\s*$", re.I)
 # 표 칸 안의 값 줄('-50 up to 130°C', '15-25', '≥ 10 bar'): 줄마다 다른 행의 값
 VALUE_LINE_RE = re.compile(r"^\s*[-+–−±≤≥<>~]?\s*\d[\d.,]*\s*(?:[^\s\d][^\d]{0,12})?(?:\s*(?:up\s+to|to|bis|-|–|~)\s*[-+–−]?\d[\d.,]*\s*\S{0,6})?\s*$", re.I)
 
@@ -111,8 +124,24 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     size = max(a["_size"], 1.0)
     part_ref = (bool(re.match(r"\s*\(0\d{1,2}\)\s+[a-z]", b["_text"])) and not TERMINAL_RE.search(a["_text"])
                 and not b.get("_marker"))  # '… together with nut' / '(04) and washer (03).' 의 부품 번호는 목록 번호가 아니다
-    if (b.get("_marker") or BULLET_RE.match(b["_text"])) and not part_ref:
+    # 연결어로 끝난 미완 문장 다음 줄이 '2.5 mm (0.1 in.) …', 'L/S cable.' 처럼 번호·기호처럼 보이는 낱말로 시작:
+    # 목록 번호가 아니라 이어지는 문장 ('The gap is set at approximately' / '2.5 mm …')
+    conn_cont = (bool(WORD_CONNECTOR_END_RE.search(a["_text"])) and not TERMINAL_RE.search(a["_text"])
+                 and bool(re.match(r"\d+(?:[.,]\d+)?\s*(?:mm|cm|m|in|ft|°|bar|psi|kg|g|%|nm|kw|w|v|a|hz|rpm|l|ml|s|min|h)\b"
+                                   r"|[A-Z]{1,3}/[A-Z]{1,3}\b", b["_text"].strip(), re.I)))
+    if (b.get("_marker") or BULLET_RE.match(b["_text"])) and not part_ref and not conn_cont:
         return False
+    if (re.search(r"(?<![A-Za-z])(?:[a-z]\.){2,}\s*$|\b(?:acc\.\s*to|approx\.|incl\.|cf\.|ca\.)\s*$", a["_text"])
+            and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) >= 5  # (주소 줄 'Bickel & Wolf s.r.o.' / 'Na Okraji 335/42' 은 따로)
+            and abs(a["_size"] - b["_size"]) <= 0.6 and abs(b["bbox"][0] - a["bbox"][0]) <= 2 * size
+            and -0.3 * size <= b["bbox"][1] - a["bbox"][3] <= 0.8 * size):
+        return True  # 줄 끝이 문장 중간 약어('… galvanised steel pipe i.a.w.' / 'DIN 2440, …', 'e.g.'): 이어지는 문장
+    if (re.match(r"[A-Z][A-Za-z.'’ /-]{1,30}?\s*:\s*[\w./-]*\d", b["_text"].strip()) and ":" not in a["_text"]
+            and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 8 and not re.search(r"[,;]\s*$", a["_text"])
+            and not WORD_CONNECTOR_END_RE.search(a["_text"])):
+        return False  # 제목 줄 아래의 '항목 이름 : 값' 줄('TW Biomass Cogeneration Plant' / 'Contractor Job No : 220202')
+    if re.match(r"\*{1,3}\d{0,2}\)?\s*\S", b["_text"].strip()) and re.match(r"\*{1,3}", a["_text"].strip()):
+        return False  # 별표 각주가 줄마다 ('* Suggested … after 2 years service' / '** Suggested … after 5 years')
     if re.fullmatch(r"\(?\d{1,3}\)?", a["_text"].strip()) and re.match(r"[A-Z]", b["_text"].strip()):
         return False  # 그림·표의 위치 번호('15') 아래의 이름('Blind flange above DN 32')은 번호와 따로
     if LABEL_NUM_RE.match(b["_text"]) and LABEL_NUM_RE.match(a["_text"]):
@@ -157,6 +186,11 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     # 윗줄이 연결어(according to / of / and …)로 끝나면 아랫줄이 대문자·규격 번호로 시작해도 이어지는 문장
     # ('Installation with sealing between flanges according to' / 'DIN EN 1092-1 Form B1, …')
     soft = strong_continuation(a, b) or bool(WORD_CONNECTOR_END_RE.search(a["_text"]))
+    if not soft and not TERMINAL_RE.search(a["_text"]):
+        # 대문자로만 쓴 문단('… AFTER VALVE INLET PRESSURE' / 'LOSSES.'): 대문자 낱말로 시작해도 이어지는 문장
+        aw_, bw_ = re.findall(r"[A-Za-z]{2,}", a["_text"]), re.findall(r"[A-Za-z]{2,}", b["_text"])
+        soft = (len(aw_) >= 5 and all(w.isupper() for w in aw_) and bool(bw_) and all(w.isupper() for w in bw_)
+                and not b.get("_marker"))
     # 표 칸(옆 열이 있는 줄)이나 덜 찬 줄 다음의 대문자 명령형 줄은 새 지시문. 꽉 찬 본문 줄 다음은 같은 문단의 다음 문장
     if (imperative and IMPERATIVE_START_RE.match(b["_text"]) and not CONNECTOR_END_RE.search(a["_text"])
             and _lower_word(re.split(r"[.,;:!?]", b["_text"])[0], True)  # '… to select' / 'Open or Close.' 은 낱말 나열
@@ -165,7 +199,10 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         return False
     if pitch > a.get("_pitch", 1.35 * size) + max(1.2, 0.15 * size):
         # 줄 간격이 넓은 문단(1.5줄 간격)만 예외. 옆에 다른 열이 있는 줄(표의 행)은 예외 없음
-        if not (soft and filled and pitch <= 2.0 * size and not a.get("_rowmate") and not b.get("_rowmate")):
+        # 단, 쪽 전체가 2줄 간격으로 쓰인 문서(_wpitch: 분명히 이어지는 줄들의 간격)는 그 간격까지 같은 문단
+        wp = a.get("_wpitch")
+        if not (soft and filled and pitch <= 2.0 * size and not a.get("_rowmate") and not b.get("_rowmate")) and \
+                not (wp and soft and abs(pitch - wp) <= max(1.0, 0.1 * size)):
             return False
     if _hrule_between(a["bbox"], b["bbox"], hedges):
         return False
@@ -197,8 +234,10 @@ def strong_continuation(a: dict, b: dict) -> bool:
     """글 내용으로 볼 때 이어지는 문장인가 (앞 줄이 문장 끝이 아니고, 다음 줄이 소문자로 시작)
     낱말 수는 지금까지 모인 문단 전체(_grp_text)로 센다: 좁은 표 칸에서 'Normally no serious' / 'consequences' /
     'but boiler water' 처럼 한 낱말짜리 줄이 끼어 있어도 문장이 이어지는 중이면 끊지 않는다."""
-    if len(re.findall(r"[A-Za-z]{2,}", a.get("_grp_text") or a["_text"])) < 2:
-        return False  # 기호/한 낱말(⌀D, c₄, 3)은 문장이 아니다
+    same_cell = a.get("_cell") is not None and a.get("_cell") == b.get("_cell")
+    if len(re.findall(r"[A-Za-z]{2,}", a.get("_grp_text") or a["_text"])) < 2 and not (
+            same_cell and re.fullmatch(r"[A-Za-z]{2,}", (a.get("_grp_text") or a["_text"]).strip())):
+        return False  # 기호/한 낱말(⌀D, c₄, 3)은 문장이 아니다 (좁은 표 칸에서 한 낱말씩 꺾인 'Bad' / 'connection' 은 예외)
     if TERMINAL_RE.search(a["_text"]):
         return False
     if (a.get("_item") and not b.get("_marker") and re.search(r"[a-z]{3,}\W*$", a["_text"])
@@ -457,7 +496,14 @@ def cell_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]
     """표 셀 안의 줄: 같은 행의 조각은 한 그룹, 아래 줄은 이어지는 문장일 때만 붙인다
     (행 구분선이 없는 표에서 'Less than 30 mm / Less than 20 mm …' 가 한 문장으로 합쳐지지 않게).
     셀 안에 세로선 없이 여러 열이 있으면(같은 줄에 멀리 떨어진 글) 열별로 나눈다."""
-    if is_tabular(segs):
+    xs0, xs1 = min(s["bbox"][0] for s in segs), max(s["bbox"][2] for s in segs)
+    narrow_just = (xs1 - xs0 < 120 and all(re.fullmatch(r"(?:[A-Za-z][A-Za-z.,()/-]*\s*)+", s["_text"] + " ") for s in segs)
+                   # 같은 줄의 오른쪽 조각이 모두 소문자 낱말로 시작해야 한 문구('between      shaft'). 'Dimensions | SW' 는 열
+                   and all(re.match(r"[a-z]{2,}", b_["_text"].strip())
+                           for a_ in segs for b_ in segs if a_ is not b_ and same_row(a_, b_) and b_["bbox"][0] > a_["bbox"][2]))
+    # 좁은 칸에 한두 낱말씩 양쪽 정렬로 꺾인 글('Bad connection' / 'between      shaft' / 'and bearing'):
+    # 같은 줄의 넓은 낱말 사이를 열로 보지 않는다
+    if is_tabular(segs) and not narrow_just:
         return column_merge(segs, hedges)
     segs = sorted(segs, key=lambda s: (round(s["_oy"], 1), s["bbox"][0]))
     groups: list[list[dict]] = []
@@ -732,6 +778,40 @@ MAT_HDR_RE = re.compile(r"^(?:materials?|mat(?:l|')?\.?)$", re.I)
 POS_HDR_RE = re.compile(r"^(?:pos(?:ition)?\.?|item|it|no\.?|nr\.?)$", re.I)
 
 
+PARTNO_VAL_RE = re.compile(r"^[A-Z0-9]{2,}(?:[-./][A-Z0-9]{1,}){1,}$|^\d{5,}$")
+
+
+def mark_free_parts_lists(units: list[Unit]):
+    """괘선이 없어 표로 인식되지 않은 부품 목록('Item | Description | Qty | Part Number' 머리글 줄 + 품번이 있는 행):
+    머리글 줄과 품번(398870-0013 등)이 있는 행을 통째로 원문 유지한다 (BOM 원문 유지 원칙)."""
+    free = [u for u in units if u.kind == "text" and not u.tkey and not u.rotated and u.text.strip()]
+    for h in free:
+        if not (QTY_HDR_RE.match(re.sub(r"[:\s]+$", "", h.text.strip()))):
+            continue
+        row = [o for o in free if abs((o.rect.y0 + o.rect.y1) / 2 - (h.rect.y0 + h.rect.y1) / 2) < 0.5 * max(h.size, 1.0)]
+        heads = [re.sub(r"[:\s]+$", "", o.text.strip()) for o in row]
+        if len(row) < 3 or not any(PARTNO_HDR_RE.match(t) or POS_HDR_RE.match(t) for t in heads):
+            continue
+        x0, x1 = min(o.rect.x0 for o in row) - 15, max(o.rect.x1 for o in row) + 15
+        for o in row:
+            o.scope_keep = o.scope_keep or "부품목록 표 → 원문 유지"
+        # 머리글 아래로 이어지는 행: 같은 줄에 품번 값이 있는 행만 (행 사이 설명 문단은 그대로 번역)
+        y = h.rect.y1
+        for _ in range(60):
+            nxt = [o for o in free if o.rect.y0 >= y - 1 and o.rect.y0 <= y + 3.0 * max(h.size, 1.0)
+                   and o.rect.x0 >= x0 and o.rect.x1 <= x1]
+            if not nxt:
+                break
+            top = min(o.rect.y0 for o in nxt)
+            line = [o for o in nxt if o.rect.y0 < top + 0.6 * max(h.size, 1.0)]
+            if not any(PARTNO_VAL_RE.match(o.text.strip()) for o in line):
+                break
+            for o in line:
+                if len(re.findall(r"\b[a-z]{2,}\b", o.text)) < 7:
+                    o.scope_keep = o.scope_keep or "부품목록 표 → 원문 유지"
+            y = max(o.rect.y1 for o in line)
+
+
 def mark_keep_tables(units: list[Unit]):
     """표 전체를 원문 유지한다.
     (1) 숫자 칸이 70% 이상인 수치표(계수·용량·치수·압력-온도 표): 머리글만 번역되면 'αw max.' → '최대 w' 처럼 깨진다
@@ -751,6 +831,10 @@ def mark_keep_tables(units: list[Unit]):
         if not reason:
             heads = [re.sub(r"[:\s]+$", "", c.text.strip()) for c in cs if c.tkey[1] == 0]
             if any(MAT_HDR_RE.match(h) for h in heads) and any(QTY_HDR_RE.match(h) or POS_HDR_RE.match(h) for h in heads):
+                reason = "부품목록 표 → 원문 유지"
+            elif (any(QTY_HDR_RE.match(h) for h in heads) and any(POS_HDR_RE.match(h) for h in heads)
+                  and any(re.match(r"(?i)^(?:descriptions?|designation|part\s*name|name)$", h) for h in heads)):
+                # 위치 번호 + 수량 + 이름 열의 부품 목록('Pos. | Pcs. | Description', 'No | Descriptions | Qty')
                 reason = "부품목록 표 → 원문 유지"
             elif any(QTY_HDR_RE.match(h) for h in heads) and any(PARTNO_HDR_RE.match(h) for h in heads):
                 # 수량 + 부품 번호 열이 있는 예비품·부품 목록('PART N° | UNIT Q.TY | NOTE | PART DESCRIPTION'):

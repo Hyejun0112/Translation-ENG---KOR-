@@ -127,6 +127,7 @@ MARKUP_BOOKMARK_RE = re.compile(r"\bCommented\s+Page\s*:\s*\d+", re.I)
 import config  # noqa: E402
 from config import Config  # noqa: E402
 from engines.glossary_engine import (  # noqa: E402
+    fix_punct_artifacts,
     fix_wire_terms,
     Glossary, Protector, fix_particles, load_keep_patterns, missing_protected, restore_tokens,
 )
@@ -453,9 +454,9 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 hit = tm_get(cache, u.text)
                 if hit is not None and untranslated_sentence(u.text, hit):
                     hit = None  # 예전에 영어 문장 그대로 저장된 번역 → 다시 번역
-                if hit is not None and doc_terms and any(ko not in hit for en, ko, note in tgloss.find(u.text)
-                                                          if note == "문서 용어(자동)"):
-                    hit = None  # 예전 번역이 문서 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
+                if hit is not None and any(ko not in hit for en, ko, note in tgloss.find(u.text)
+                                           if note in ("문서 용어(자동)", "장비 용어") and ko != "KEEP"):
+                    hit = None  # 예전 번역이 문서 용어·장비 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
                 # (예전엔 아래 두 줄이 위 if 안에 들어가 있어, 다시 번역해야 할 문구가 '번역 없음'인 채
                 #  FROM_TM 으로 표시돼 API 번역에서 빠지고 영어로 남았다 — 배치 실행에서 누락의 주원인)
                 if hit is not None:
@@ -486,6 +487,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 u.ko = fix_particles(u.ko)  # 예전에 저장된 번역 메모리 항목도 조사 보정
             if u.status != "OVERRIDE":
                 u.ko = fix_wire_terms(u.text, u.ko)  # '3-wire' → '3선' 처럼 짧게 옮긴 것을 '3선식'으로 통일
+                u.ko = fix_punct_artifacts(u.text, u.ko)  # '10216-5.에' → '10216-5에', '((m))' → '(m)'
             if clean_text(u.ko) == u.text:
                 u.ko, u.status = None, "UNCHANGED"
                 continue

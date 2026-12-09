@@ -415,6 +415,23 @@ def fix_wire_terms(src: str, ko: str) -> str:
     return _WIRE_KO_RE.sub(lambda m: m.group(1) + "선식", ko)
 
 
+_CODE_DOT_PARTICLE_RE = re.compile(
+    r"(?<=[0-9A-Za-z])(?<!\bNo)(?<!\bNr)(?<!Fig)(?<!Pos)(?<!etc)\.(?=(?:에서|에는|에|와|과|을|를|이|가|의|으로|로|은|는|도)(?:\s|[,.)\]]|$))")
+_DOUBLE_PAREN_RE = re.compile(r"\(\(([^()]{1,30})\)\)")
+
+
+def fix_punct_artifacts(src: str, ko: str) -> str:
+    """번역문에 끼어든 문장부호 찌꺼기 정리:
+    - 문장 끝 규격 번호의 마침표가 조사 앞에 남은 것: 'DIN EN 10216-5.에 따른' → 'DIN EN 10216-5에 따른'
+    - 원문에 없는 이중 괄호: '케이블 길이((m))' → '케이블 길이(m)'"""
+    if not ko:
+        return ko
+    ko = _CODE_DOT_PARTICLE_RE.sub("", ko)
+    if "((" not in (src or ""):
+        ko = _DOUBLE_PAREN_RE.sub(r"(\1)", ko)
+    return ko
+
+
 def fix_particles(ko: str) -> str:
     """'PUB002-041을(를)' → 'PUB002-041을', '5A을(를)' → '5A를', '-PS1은(는)' → '-PS1은' (한글/숫자/영문 대문자 기준)"""
     if not ko or "(" not in ko and "로" not in ko:

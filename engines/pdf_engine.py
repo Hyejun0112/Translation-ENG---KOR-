@@ -41,7 +41,7 @@ from config import Config
 from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_translation
 from engines.scope_engine import A4_AREA, graph_regions, load_scope_keywords, page_scope, smooth_scopes
 from engines.table_engine import (
-    cell_merge, column_merge, continues, find_table_cells, is_tabular, layout_available, line_merge, mark_keep_columns,
+    TERMINAL_RE, WORD_CONNECTOR_END_RE, mark_free_parts_lists, cell_merge, column_merge, continues, find_table_cells, is_tabular, layout_available, line_merge, mark_keep_columns,
     mark_keep_tables, precompute_layouts,
     merge_unruled_cells, strong_continuation, x_ok, extend_last_column, _centered, _ink_x0, _ink_x1,
 )
@@ -129,7 +129,16 @@ def classify_page(page) -> str:
     for im in imgs:
         cov = max(cov, abs(fitz.Rect(im["bbox"]) & page.rect) / area)
     if len(s) < 5:
-        return "scanned" if imgs else "empty"
+        if imgs:
+            return "scanned"
+        # 글자가 모두 윤곽선(벡터 도형)으로 바뀐 쪽(글자층도 그림도 없음): 윤곽선 글자 OCR 로 읽는다
+        # (빈 쪽으로 보면 경고문·설명이 통째로 영어로 남는다)
+        try:
+            if len(page.get_cdrawings()) >= 200 and outlined_text_regions(page, []):
+                return "native"
+        except Exception:  # noqa: BLE001
+            pass
+        return "empty"
     bad = sum(1 for c in s if c == "\ufffd" or 0xE000 <= ord(c) <= 0xF8FF or ord(c) < 32)
     punct = sum(1 for c in s if c in PUNCT)
     letters = sum(1 for c in s if c.isalpha())
@@ -294,6 +303,10 @@ def split_icon_spans(page, d: dict) -> None:
                     def gap_used(m) -> bool:
                         """빈자리에 다른 글자가 찍혀 있거나(세로 분수 등), 열 간격처럼 아주 넓은가"""
                         gx0, gx1 = cs[m.start() - 1]["bbox"][2], cs[m.end()]["bbox"][0]
+                        right = re.split(r"\S {3,}", t[m.end():])[0]
+                        if (re.search(r"[a-z]{2,}[.!?]$", t[:m.start()]) and len(re.findall(r"[A-Za-z]{2,}", right)) >= 3
+                                and re.search(r"[.!?]\s*$", right.strip()) and not _base_jump(cs[m.start() - 1], cs[m.end()], sp["size"])):
+                            return False  # 문단 마지막 줄의 문장 사이 긴 빈칸('… double socket.     Recommendation: …adhesive.')
                         if gx1 - gx0 >= 4.0 * sp["size"]:
                             return True
                         if _base_jump(cs[m.start() - 1], cs[m.end()], sp["size"]):
@@ -341,7 +354,12 @@ def split_icon_spans(page, d: dict) -> None:
             ln["spans"] = new
 
 
-RKSJ_UNIT_FIX = {"\u060f": "MΩ", "\u060e": "kΩ"}
+RKSJ_UNIT_FIX = {"\u060f": "MΩ", "\u060e": "kΩ",
+                 # 같은 글꼴의 기호가 다른 문자 코드로 읽힌다 (원본 글꼴로 그린 모양을 보고 맞춤):
+                 # 'ƃ' = ≥, 'ž' = ±, 'ţ' = °, 'Ƙ' = ※, 'ƛ' = ◯(표의 동그라미 표시 - 글머리표로 보지 않게 큰 원), 'Ӌ' = •, '۝'·'۞' = ⑤·⑥ (①~④ 는 앞 번호)
+                 "\u0183": "≥", "\u017e": "±", "\u0163": "°", "\u0198": "※", "\u019b": "◯", "\u04cb": "•",
+                 "\u06d9": "①", "\u06da": "②", "\u06db": "③", "\u06dc": "④", "\u06dd": "⑤",
+                 "\u06de": "⑥"}
 
 
 def _fix_span(s: dict) -> dict:
@@ -435,7 +453,12 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
                     re.search(r"[A-Za-z]{2,}", s["text"]):
                 ic = _icon_in_gap(icons, px, nx, y0, y1, size)
             icon_gap = ic is not None
-            hard = wall or bullet or (col and not icon_gap) or (gap > max(6.0, 0.8 * size) and not justified and not icon_gap)
+            # 좁은 칸의 양쪽 정렬 줄('between      shaft'): 두 낱말 사이가 넓어도 한 문구 (다음 낱말이 소문자)
+            narrow_just = (ln["bbox"][2] - ln["bbox"][0] < 120 and len(real) == 2 and gap < 6.0 * size
+                           and re.fullmatch(r"[A-Za-z]{2,}", last["text"].strip() or "-") is not None
+                           and re.fullmatch(r"[a-z]{2,}[.,]?", s["text"].strip()) is not None)
+            hard = wall or bullet or (col and not icon_gap) or (gap > max(6.0, 0.8 * size) and not justified and not icon_gap
+                                                                 and not narrow_just)
             if hard or math_edge:
                 segs.append(cur)
                 cur = []
@@ -566,6 +589,21 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
                 w[(round(s["size"], 1), s["color"], bold)] += n_al * 1000 + len(s["text"].strip())
                 alnum[bold] += sum(1 for ch in s["text"] if ch.isalnum())
     (size, color, bold), _ = w.most_common(1)[0]
+    # 작은 대문자(small caps: 'O' 10pt + 'PERATING' 8pt): 작은 글자가 많아 작은 크기가 대표가 되면
+    # 번역문이 작게 그려진다 → 첫 글자(큰 대문자) 크기를 쓴다
+    sc_big, sc_n, tot_n = 0.0, 0, 0
+    for ln in g:
+        sps = [x for x in ln["spans"] if x["text"].strip()]
+        for x in sps:
+            tot_n += sum(1 for ch in x["text"] if ch.isalnum())
+        for a_, b_ in zip(sps, sps[1:]):
+            ta, tb = a_["text"].strip(), b_["text"].strip()
+            if (re.fullmatch(r"[A-Z]", ta[-1:] or "") and (len(ta) == 1 or ta[-2:-1] == " ")
+                    and re.fullmatch(r"[A-Z][A-Z'’\-]*", tb) and 0.65 * a_["size"] <= b_["size"] <= 0.9 * a_["size"]):
+                sc_big = max(sc_big, a_["size"])
+                sc_n += len(tb) + 1
+    if sc_big and tot_n and sc_n >= 0.5 * tot_n and size < sc_big:
+        size = round(sc_big, 1)
     if alnum[True] + alnum[False]:
         # 굵기는 글자·숫자로만 정한다: 앞머리만 굵은 문장('For version … only: Slide thrower …')은 보통 글씨,
         # 굵은 제목 뒤 보통 글씨 점선('2. Safety Instructions……')은 굵은 글씨 (점선 개수에 끌려가지 않게)
@@ -672,7 +710,16 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                 # 가운데 맞춘 문단의 마지막 줄(줄 상자의 공백 때문에 가운데가 몇 pt 어긋남): 윗줄이 연결어로 끝나고
                 # 아랫줄이 소문자로 시작하며 문단 폭 안에 있으면 같은 문단 ('… damage to' / 'euipment or installations.')
                 inside = (b.rect.x0 >= a.rect.x0 - 1 and b.rect.x1 <= a.rect.x1 + 1 and b.rect.x0 > a.rect.x0 + 2.0
-                          and strong_continuation(a.segs[-1], b.segs[0]) and _WORD_CONN_END_RE.search(a.segs[-1]["_text"]))
+                          and strong_continuation(a.segs[-1], b.segs[0])
+                          and (_WORD_CONN_END_RE.search(a.segs[-1]["_text"])
+                               or (re.match(r"[a-z]", b.text.lstrip())
+                                   and abs((a.rect.x0 + a.rect.x1) / 2 - (b.rect.x0 + b.rect.x1) / 2) < 0.6 * max(a.size, 1.0))))
+                # 가운데 맞춘 경고 상자 글('… there is a possible danger from rotating parts' / 'and/or live terminals.'):
+                # 줄마다 시작 위치가 달라 x_ok 가 맞지 않는다 → 가운데가 같고 바로 아래 줄이며 윗줄이 문장 끝이 아니면 같은 문단
+                if (not inside and _centered(a.segs[-1], b.segs[0]) and not re.search(r"[.!?:;]\s*$", a.segs[-1]["_text"])
+                        and -1.0 <= b.rect.y0 - a.rect.y1 <= 0.8 * max(a.size, 1.0) and abs(a.rect.x0 - b.rect.x0) > 2.0
+                        and (re.match(r"[a-z]", b.text.lstrip()) or _WORD_CONN_END_RE.search(a.segs[-1]["_text"]))):
+                    inside = True
                 if (not x_ok(a.segs, b.segs[0]) and not inside) or not continues(a.segs[-1], b.segs[0], hedges):
                     continue
                 # 같은 높이에 다른 글이 나란히 있으면(표의 행) 문단이 아니다
@@ -1213,6 +1260,37 @@ def annotate_segments(blocks: list, cells: list, vedges: list, thin: list) -> se
                 page_pitch.setdefault(round(a["_size"]), Counter())[round(pitch * 2) / 2] += 1
         block_pitch.append(min(vals) if len(vals) >= 2 else None)
     mode = {k: min(p for p, n in c.items() if n == max(c.values())) for k, c in page_pitch.items()}
+    # 줄 간격이 넓은 문서(2줄 간격, 줄마다 따로 저장): 바로 아래 줄이 문장을 분명히 잇는 경우
+    # ('… specification in' / 'plant construction.', 'Air leak at suction side of' / 'pump')의 줄 간격이
+    # 쪽 안에서 3번 이상 같으면 그 간격을 이 글자 크기의 '보통 줄 간격'으로 본다 (_wpitch)
+    wide_cnt: dict[int, Counter] = {}
+    by_x = sorted(allsegs, key=lambda q: (round(q["bbox"][0]), q["_oy"]))
+    for a in allsegs:
+        ta = "".join(sp["text"] for sp in a["spans"]).strip()
+        if not ta or TERMINAL_RE.search(ta) or len(re.findall(r"[A-Za-z]{2,}", ta)) < 2:
+            continue
+        below = [b for b in by_x if b is not a and -1.0 < b["bbox"][0] - a["bbox"][0] < 3.0 * max(a["_size"], 1.0)
+                 and abs(b["_size"] - a["_size"]) < 0.6 and 0 < b["_oy"] - a["_oy"] <= 2.6 * max(a["_size"], 1.0)]
+        if not below:
+            continue
+        b = min(below, key=lambda q: q["_oy"])
+        tb = "".join(sp["text"] for sp in b["spans"]).strip()
+        if not (re.match(r"[a-z]", tb) or WORD_CONNECTOR_END_RE.search(ta)):
+            continue
+        pitch = b["_oy"] - a["_oy"]
+        if pitch > 2.0 * a["_size"] * 0.75:
+            wide_cnt.setdefault(round(a["_size"]), Counter())[round(pitch)] += 1
+    wide = {}
+    for k, c in wide_cnt.items():
+        pv, n = max(c.items(), key=lambda kv: kv[1])
+        n += c.get(pv - 1, 0) + c.get(pv + 1, 0)
+        if n >= 3:
+            wide[k] = float(pv)
+    if wide:
+        for sg in allsegs:
+            w = wide.get(round(sg["_size"]))
+            if w:
+                sg["_wpitch"] = w
     used_rules = set()
     free = [sg for sg in allsegs if sg["_cell"] is None]
     cell_segs: dict[int, list] = {}
@@ -1389,6 +1467,13 @@ def split_space_runs(page, d: dict) -> int:
                 cuts = []
                 for m in re.finditer(r"(?<=\S) {4,}(?=\S)", t):
                     gx0, gx1 = chars[m.start() - 1]["bbox"][2], chars[m.end()]["bbox"][0]
+                    left, right = t[:m.start()], re.split(r"\S {4,}", t[m.end():])[0]
+                    if (re.search(r"[a-z]{2,}[.!?]$", left)
+                            and len(re.findall(r"[A-Za-z]{2,}", right)) >= 3 and re.search(r"[.!?]\s*$", right.strip())):
+                        continue  # 문단 마지막 줄의 문장 사이 긴 빈칸('… double socket.     Recommendation: Loctite 542 adhesive.')
+                    if (sp["bbox"][2] - sp["bbox"][0] < 120 and re.fullmatch(r"\s*[A-Za-z]{2,}", left)
+                            and re.fullmatch(r"[a-z]{2,}[.,]?\s*", t[m.end():])):
+                        continue  # 좁은 표 칸의 양쪽 정렬 줄('between      shaft'): 한 문구
                     if gx1 - gx0 >= 1.5 * size:
                         cuts.append((m.start(), m.end()))
                 if not cuts:
@@ -1927,6 +2012,7 @@ def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
     mark_inline_icons(page, units)
     mark_keep_columns(units)
     mark_keep_tables(units)
+    mark_free_parts_lists(units)
     try:
         mk = flattened_markup(page)
     except Exception:  # noqa: BLE001
@@ -2608,7 +2694,8 @@ def _graph_sentence(u) -> bool:
         return False
     ws = _WORD_RE.findall(u.text)
     low = sum(1 for w in ws if w[0].islower())
-    if re.search(r"\d", u.text) and not re.search(r"[.!?]\s*$", u.text.strip()):
+    if (re.search(r"\d", u.text) and re.search(r"[A-Za-z.]\s*:", u.text)
+            and not re.search(r"[.!?]\s*$", u.text.strip())):
         return False  # 값이 섞인 항목 줄 ('more than 14 hours Flange temp.:', 'less than 4 hours Flange temp.: more than 340 °C')
     if len(ws) >= 5 and low >= 3:
         return True
@@ -4697,7 +4784,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 69  # 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 72  # 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):

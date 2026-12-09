@@ -353,6 +353,23 @@ def smooth_scopes(pages: list[int], scopes: dict, units_by_page: dict) -> None:
         if not us or is_prose_page(us) or is_toc_page(us):
             continue
         scopes[p] = (False, "앞뒤 쪽이 모두 원문 유지(데이터시트/도면) → 같은 문서의 쪽으로 보고 원문 유지")
+    # 양식형 데이터시트의 다음 쪽(제목 없이 표 칸만 이어지는 2쪽: 전동기 SPECIFICATION SHEET 2/2):
+    # 바로 앞 쪽이 양식형 데이터시트이고 이 쪽도 글 대부분이 표 칸 안이면 같은 데이터시트 (설명 문장만 번역)
+    for p in pages:
+        ok, why = before.get(p, (True, ""))
+        if not ok or why or (p - 1) not in have:
+            continue
+        oa, wa = before.get(p - 1, (True, ""))
+        if oa or not wa.startswith("데이터시트/양식 페이지") or re.search(r"(?i)certificat|인증|성적", wa):
+            continue  # (인증서 양식 다음의 치수 쪽은 같은 데이터시트가 아니다)
+        us = [u for u in units_by_page.get(p, []) if not (u.scope_keep or "").startswith("글머리 기호")]
+        if len(us) < 20 or is_toc_page(us):
+            continue
+        # (아래쪽 각주 설명 '*1 For argument's sake …' 이 길어 문장 위주로 보여도: 문장은 데이터시트 설명문 규칙으로 번역)
+        cells = sum(1 for u in us if u.cell is not None)
+        if cells >= 0.6 * len(us) or (cells >= 15 and min((u.rect.y0 for u in us if u.cell is not None), default=1e9)
+                                       <= min(u.rect.y0 for u in us) + 30):
+            scopes[p] = (False, re.sub(r"\s*→.*$", "", wa) + " (다음 쪽, 같은 양식)")
     # 그래프 문서 사이의 쪽들 (최대 4쪽): 그림으로 넣은 그래프('START UP CURVES' 기동 곡선 이미지)와
     # 설명 쪽('General notes')은 글자 눈금이 없어 그래프로 못 잡는다 → 앞뒤가 모두 그래프 쪽이면 같은 그래프 문서
     i = 0

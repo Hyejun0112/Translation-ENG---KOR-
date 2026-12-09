@@ -73,7 +73,8 @@ translate or output it.
 9. Some items come from OCR of scanned pages and may contain recognition errors ("rn"<->"m", "0"<->"O", \
 "l"<->"1", broken hyphenation). Silently infer the intended English and translate that. Never "fix" tokens.
 10. {tone}
-11. Output ONLY valid JSON: {{"translations":[{{"id":"<same id>","ko":"<Korean text>"}}]}}"""
+11. Engineering usage (mistakes seen in past output): "3 off" / "2 Off" = quantity (3개, 2개), never "오프"; "Typ." on a dimension = typical value (대표값); "Rigid" (foundation / support) = 강성(강체); "Seismic sensor/probe" = 속도형 진동 센서; "Medium" as a grade, hardness or viscosity class = 중간 (not 매체); a lance or tube "fouling" another part = 간섭(접촉), not contamination; "Removed" vs "Installed" must keep the original sense. Write Korean only in Hangul (never Chinese characters such as 通電) and never mix Hangul and Latin letters inside one word (Teflon = 테프론).
+12. Output ONLY valid JSON: {{"translations":[{{"id":"<same id>","ko":"<Korean text>"}}]}}"""
 
 
 def parse_json_loose(text: str) -> dict:
