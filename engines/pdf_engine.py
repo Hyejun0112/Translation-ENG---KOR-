@@ -731,6 +731,7 @@ _EN_WORDS |= {
     "data", "table", "figure", "type", "size", "class", "body", "bonnet", "stem", "wedge", "seat", "gasket",
     "packing", "bolts", "nuts", "zero", "auto", "radio", "ratio", "info", "piano", "also", "into", "onto",
     "via", "per", "pro", "studio", "video", "audio", "portfolio", "scenario", "manifold", "turbo", "logo",
+    "bara", "barg", "psia", "psig", "china", "india", "korea", "italia", "nema", "sigma", "delta", "alpha",
 }
 
 
