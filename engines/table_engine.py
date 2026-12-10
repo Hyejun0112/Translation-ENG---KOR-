@@ -866,7 +866,11 @@ def mark_free_parts_lists(units: list[Unit]):
                 break
             top = min(o.rect.y0 for o in nxt)
             line = [o for o in nxt if o.rect.y0 < top + 0.6 * max(h.size, 1.0)]
-            if not any(PARTNO_VAL_RE.match(o.text.strip()) for o in line):
+            # 행 판단: 품번 값이 있거나, 위치 번호 열('Pos.')에 작은 번호(1, 2, … 11)가 있는 행
+            pos_h = [o for o in row if POS_HDR_RE.match(re.sub(r"[:\s]+$", "", o.text.strip()))]
+            pos_row = any(re.fullmatch(r"\d{1,3}", o.text.strip()) and any(
+                o.rect.x0 < ph.rect.x1 + 8 and o.rect.x1 > ph.rect.x0 - 8 for ph in pos_h) for o in line)
+            if not any(PARTNO_VAL_RE.match(o.text.strip()) for o in line) and not pos_row:
                 break
             for o in line:
                 if len(re.findall(r"\b[a-z]{2,}\b", o.text)) < 7:
