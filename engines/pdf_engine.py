@@ -695,6 +695,120 @@ def _row_label(units: list, r, size: float) -> bool:
                and o.text.rstrip().endswith(":") and len(o.text) <= 60 for o in units)
 
 
+# ─── 영어가 아닌 글(이탈리아어·독일어·프랑스어·스페인어) 원문 유지 ─────────────────────────
+# 2개 국어 매뉴얼(영어 | 이탈리아어 나란히, 0023-0032 Valvosider)에서 이탈리아어 단까지 번역하면 같은 내용이
+# 두 번 나오고, 양쪽 정렬로 낱말 사이가 벌어진 줄은 낱말마다 쪼개져 번역돼 조각이 흩어진다 → 영어만 번역
+_EN_WORDS = {
+    "the", "and", "of", "to", "is", "are", "be", "must", "with", "for", "this", "that", "from", "by", "all",
+    "before", "after", "should", "will", "can", "not", "it", "its", "which", "when", "into", "been", "has", "have",
+    "at", "as", "or", "on", "any", "such", "these", "those", "during", "between", "valve", "valves", "pressure",
+    "installation", "maintenance", "operation", "instructions", "manual", "directive", "user", "if", "may",
+    "only", "where", "each", "other", "than", "also", "their", "they", "you", "your", "do", "does", "out",
+}
+_FOREIGN_WORDS = {
+    "it": {"il", "lo", "gli", "di", "del", "della", "delle", "dei", "degli", "dello", "che", "sono", "è", "essere",
+           "deve", "devono", "una", "uno", "nel", "nella", "nelle", "negli", "alla", "alle", "ai", "agli", "dal",
+           "dalla", "dalle", "sul", "sulla", "sulle", "prima", "dopo", "tutte", "tutti", "tutto", "questo", "questa",
+           "quando", "ed", "anche", "sia", "ogni", "valvola", "valvole", "installazione", "manutenzione",
+           "istruzioni", "funzionamento", "direttiva", "pressione", "più", "possono", "viene", "vengono", "tra",
+           "oppure", "ovvero", "eventuali", "ecc", "utilizzatore", "impianto", "esplosioni", "protezione",
+           "prevenzione", "manuale", "uso", "garanzia", "avvertenze", "attenzione", "pericolo", "tenuta"},
+    "de": {"der", "das", "und", "ist", "mit", "für", "von", "zu", "den", "dem", "des", "nicht", "auf", "werden",
+           "wird", "eine", "einer", "ein", "sind", "bei", "oder", "aus", "nach", "durch", "müssen", "muss", "können",
+           "sowie", "über", "unter", "zwischen", "betriebsanleitung", "ventil", "armatur", "druck"},
+    "fr": {"les", "des", "du", "et", "est", "une", "avec", "dans", "sont", "être", "doit", "doivent", "cette",
+           "aux", "ne", "pas", "qui", "que", "lors", "vanne", "vannes", "sécurité", "entretien"},
+    "es": {"el", "los", "las", "del", "es", "con", "para", "una", "por", "que", "debe", "deben", "se", "como",
+           "válvula", "válvulas", "instalación", "mantenimiento", "presión"},
+}
+_FOREIGN_APOS_RE = re.compile(r"(?i)\b(?:l|dell|all|dall|nell|sull|un|quest|d|qu|n|c|j|s)['’][a-zà-ü]")
+_IT_SUFFIX_RE = re.compile(r"(?i)^[a-zà-ü]{2,}(?:zione|zioni|mento|menti|ità|ibile|abile|issimo)$")
+# 영어 매뉴얼에 흔한 명사(끝소리가 a/i/o 인 것 포함): 외국어 판단에서 영어 쪽 근거로 센다
+_EN_WORDS |= {
+    "spare", "parts", "part", "general", "operating", "rules", "practices", "gate", "check", "swing", "globe",
+    "piston", "ratings", "rating", "temperature", "drawing", "section", "list", "components", "assembly",
+    "disassembly", "procedure", "warning", "note", "notes", "safety", "explosion", "prevention", "protection",
+    "data", "table", "figure", "type", "size", "class", "body", "bonnet", "stem", "wedge", "seat", "gasket",
+    "packing", "bolts", "nuts", "zero", "auto", "radio", "ratio", "info", "piano", "also", "into", "onto",
+    "via", "per", "pro", "studio", "video", "audio", "portfolio", "scenario", "manifold", "turbo", "logo",
+}
+
+
+def _lang_score(text: str) -> tuple[int, int, int]:
+    """(영어 근거, 외국어 낱말 수(낱말 목록·어미·축약 l'), 외국어식 끝소리 낱말 수(a/i/o 로 끝나는 4글자 이상))
+    영어 근거 = 영어 낱말 목록 + 자음으로 끝나는 4글자 이상 낱말(이탈리아어는 낱말이 거의 모음으로 끝난다:
+    'Recommended Tightening Torques', 'USAGE PRECAUTIONS'). 대문자 약어(ANSI, ASME)는 세지 않는다."""
+    raw = re.findall(r"[A-Za-zÀ-ÿ]+", text or "")
+    ws = [w.lower() for w in raw]
+    allfo = set().union(*_FOREIGN_WORDS.values())
+    en = sum(1 for w in ws if w in _EN_WORDS)
+    en += sum(1 for r, w in zip(raw, ws) if len(w) >= 4 and w not in _EN_WORDS and w not in allfo
+              and not (r.isupper() and len(r) <= 5) and w[-1] not in "aeiouàèéìòùy")
+    best = 0
+    for lang, vocab in _FOREIGN_WORDS.items():
+        n = sum(1 for w in ws if w in vocab)
+        if lang == "it":
+            n += sum(1 for w in ws if w not in vocab and w not in _EN_WORDS and _IT_SUFFIX_RE.match(w))
+        if lang in ("it", "fr"):
+            n += len(_FOREIGN_APOS_RE.findall(text or ""))
+        best = max(best, n)
+    morph = sum(1 for r, w in zip(raw, ws) if len(w) >= 4 and w not in _EN_WORDS and w[-1] in "aioàìò"
+                and w not in allfo and not _IT_SUFFIX_RE.match(w) and not (r.isupper() and len(r) <= 5))
+    return en, best, morph
+
+
+def _is_foreign(text: str) -> Optional[bool]:
+    """True: 영어가 아닌 글 / False: 영어(또는 판단 근거 부족) / None: 판단할 낱말이 없음"""
+    en, fo, morph = _lang_score(text)
+    if en == 0 and fo == 0 and morph == 0:
+        return None
+    nw = len(re.findall(r"[A-Za-zÀ-ÿ]{2,}", text or ""))
+    tot = fo + morph
+    if tot >= 2 and tot > 2 * en and (fo >= 1 or morph >= 3):
+        return True  # 'Disegno in sezione con lista componenti', 'Controllare mensilmente il pacco baderna'
+    # 짧은 글은 4글자 이상 외국어 낱말이 있어야 한다 (영어 문서의 Tag 'SA-8182-HCD (ET)', 약어 'ES' 는 해당 없음)
+    allfo = set().union(*_FOREIGN_WORDS.values())
+    fo_long = sum(1 for w in re.findall(r"[A-Za-zÀ-ÿ]+", text or "")
+                  if len(w) >= 4 and (w.lower() in allfo or _IT_SUFFIX_RE.match(w)))
+    if en == 0 and (morph >= 2 or (fo_long >= 1 and nw <= 4)):
+        return True  # 짧은 제목·부품 이름 'INSTALLAZIONE', 'DIRETTIVA ATEX', 'Flangia premistoppa'
+    return False
+
+
+def mark_foreign_language(page, units: list[Unit]) -> int:
+    """영어가 아닌 글을 원문 유지로 표시. 판단할 낱말이 없는 조각('intatte', 'pulite' - 양쪽 정렬로 쪼개진 낱말)은
+    그 조각이 들어 있는 원본 글 묶음(PyMuPDF 블록) 전체로 판단한다. 반환: 표시한 수.
+    문서 전체가 영어가 아닌 경우(이탈리아어만 있는 매뉴얼)는 건드리지 않는다 - 그 판단은 페이지마다 영어가 있을 때만."""
+    cand = [u for u in units if not u.scope_keep and not u.ocr and re.search(r"[A-Za-zÀ-ÿ]{2,}", u.text or "")]
+    if not cand:
+        return 0
+    try:
+        blocks = [(fitz.Rect(b[:4]), b[4]) for b in page.get_text("blocks") if len(b) > 6 and b[6] == 0]
+    except Exception:  # noqa: BLE001
+        blocks = []
+    verdict: dict = {}
+    for u in cand:
+        v = _is_foreign(u.text)
+        if v is None and blocks:
+            best, area = None, 0.0
+            for r, t in blocks:
+                a = abs(r & u.rect) if r.intersects(u.rect) else 0.0
+                if a > area:
+                    best, area = t, a
+            if best and area >= 0.5 * max(abs(u.rect), 1e-6):
+                en, fo, morph = _lang_score(best)
+                v = en == 0 and fo >= 2 and fo + morph >= 3  # 영어가 섞이지 않은 외국어 글 묶음만
+        verdict[id(u)] = bool(v)
+    # 이 페이지에 영어 글이 있을 때만 (영어가 하나도 없는 쪽은 외국어 전용 문서일 수 있어 번역을 막지 않는다)
+    en_units = sum(1 for u in cand if not verdict[id(u)] and _lang_score(u.text)[0] >= 2)
+    fo_units = [u for u in cand if verdict[id(u)]]
+    if not fo_units or en_units == 0:
+        return 0
+    for u in fo_units:
+        u.scope_keep = "영어가 아닌 글(이탈리아어 등) → 원문 유지"
+    return len(fo_units)
+
+
 def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[Unit]:
     """블록이 나뉘어 따로 저장된 문단을 하나의 번역 단위로 합친다.
     블록 안에서 줄을 잇는 것과 같은 규칙(continues)을 쓴다. 표/다단 문구, 글머리표/번호/목차 줄은 합치지 않음."""
@@ -2272,6 +2386,32 @@ def text_image_regions(page, min_white: float = 0.6) -> list:
     return out
 
 
+_OCR_MIXED_RE = re.compile(r"[a-z][A-Z]|^[A-Z]{2,}[a-z]")  # 'PeCormTHANenNded', 'USagde', 'ADOVe'
+# 숫자 자리에 다른 글자가 끼어든 OCR 수치: '$38 °C'(538), '(B50 °F)'(850), '595 *C', '(850 "F}'
+_OCR_BAD_NUM_RE = re.compile(r"[$§£]\s?\d|\b[BOSlI]\d{2,}\s?°|\d[Oo]\d|\d\s?[*\"]\s?[CF]\b|°\s?[CF]\s?\}")
+
+
+def ocr_garbage_ratio(texts: list) -> tuple[float, int]:
+    """그림 속 글자 OCR 결과가 엉터리인 정도: (엉터리 비율, 엉터리 수).
+    엉터리 = 낱말 안에서 대소문자가 뒤섞인 것('PeCormTHANenNded', 'USagde', 'OFeT'), 모음 없는 3글자 이상 소문자 낱말,
+    3글자 이상 낱말이 하나도 없는 글자 조각('oe', 'ly', 'Lf', 'TG') - 저해상도 표 그림을 잘못 읽은 결과."""
+    bad = tot = 0
+    for t in texts:
+        if not re.search(r"[A-Za-z]", t or ""):
+            continue  # 숫자만 있는 칸은 판단에서 뺀다
+        ws = re.findall(r"[A-Za-z]{3,}", t)
+        if not ws:
+            tot += 1
+            if not re.search(r"\d", t):
+                bad += 1  # 숫자도 긴 낱말도 없는 글자 조각
+            continue
+        for w in ws:
+            tot += 1
+            if _OCR_MIXED_RE.search(w) or (not re.search(r"[aeiouyAEIOUY]", w) and not (w.isupper() and len(w) <= 5)):
+                bad += 1
+    return (bad / tot if tot else 0.0), bad
+
+
 def clean_ocr_image_text(t: str) -> str:
     """표 스크린샷 OCR 잡음 정리: 칸 테두리선을 읽은 '|', 물음표 앞 따옴표('operation’?'), 괄호 '{'."""
     t = re.sub(r"^[\s|]+|[\s|]+$", "", t)
@@ -2382,6 +2522,20 @@ def keep_image_numeric_cells(units: list) -> None:
         if any(v.page == u.page and (v is u or (u.cell is not None and v.cell is not None and same(u.cell, v.cell)))
                and re.search(r"\d", v.text) for v in units):
             u.scope_keep = "그림 속 수치·부호 → 원문 유지 (OCR 오인식 위험, 필요하면 '수정 번역(입력)' 열에 입력)"
+
+
+def keep_suspect_image_numbers(units: list, regions: list) -> None:
+    """표·문서 그림의 문장 속 수치가 OCR 오인식으로 보이면('At temperature over $38 °C' ← 538, '(B50 °F)' ← 850)
+    번역문에 틀린 수치가 들어가므로 원문 그림 그대로 둔다. 같은 그림 안의 수치가 든 다른 문장(주석 목록)도 함께
+    원문 유지 - 주석 (a)~(m) 중 일부만 번역되어 섞이지 않게. 수치 없는 문장('All data, subject to …')은 번역."""
+    for pno, _mode, clip in regions:
+        inside = [u for u in units if u.page == pno and not u.scope_keep
+                  and fitz.Rect(clip).contains(fitz.Point((u.rect.x0 + u.rect.x1) / 2, (u.rect.y0 + u.rect.y1) / 2))]
+        if not any(_OCR_BAD_NUM_RE.search(u.text or "") for u in inside):
+            continue
+        for u in inside:
+            if re.search(r"\d", u.text or "") and re.search(r"[A-Za-z]{3,}", u.text or ""):
+                u.scope_keep = "그림 속 수치 OCR 오인식 의심 → 원문 유지 (필요하면 '수정 번역(입력)' 열에 입력)"
 
 
 def _page_char_boxes(page) -> list:
@@ -4825,7 +4979,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 77  # 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 78  # 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -5153,6 +5307,14 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             if nw < 15:
                 res[i] = []
                 continue
+            # OCR 결과 대부분이 엉터리(저해상도 압력-온도 표: 'Fess !ihe, DUL NOL PeCormTHANenNded', 'oe', 'TG'):
+            # 읽힌 몇 줄만 번역하면 표 안에 한글·영어·엉터리가 섞이고, 오인식 수치('$38 °C')가 번역문에 들어간다
+            # → 그림 전체를 원본 그대로 둔다
+            ratio, nbad = ocr_garbage_ratio([b.text for b in res.get(i, [])])
+            if nbad >= 8 and ratio >= 0.25:
+                print(f"\n  · p.{jobs[i][0] + 1} 표 그림 글자 인식 불량({nbad}곳, {ratio:.0%}) → 그림 원본 유지", flush=True)
+                res[i] = []
+                continue
             # 프로그램 화면 캡처(버튼·창 이름만 있는 그림: 'Detector Service Program', 'Read Sensitivity', 'Poti Position'):
             # 문장이 없어 소문자로 시작하는 낱말이 거의 없다. 몇 개 라벨만 번역돼 화면 위에 엉뚱하게 덮이고
             # (빨간 동그라미 '7' → '@'), 본문이 가리키는 버튼 이름과도 달라지므로 그림 전체를 원본 그대로 둔다
@@ -5237,6 +5399,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 if u in per_page.get(u.page, []):
                     per_page[u.page].remove(u)
         keep_image_numeric_cells(img_units)
+        keep_suspect_image_numbers(img_units, [jobs[k][:3] for k in textimg_jobs])
         keep_drawing_image_labels(doc, img_units)
     for pno in pages:
         mark_ocr_logos(per_page.get(pno, []), doc[pno].rect)
@@ -5245,6 +5408,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         us = [u for u in per_page.get(pno, []) if u.text]
         us = merge_outline_paragraphs(us)
         us = merge_paragraphs(us, page_edges(doc[pno])[1])
+        mark_foreign_language(doc[pno], us)
         per_page[pno] = us
         if pno not in scopes:
             if cfg.scope == "om":
