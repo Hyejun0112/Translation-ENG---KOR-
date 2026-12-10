@@ -445,6 +445,9 @@ def fix_particles(ko: str) -> str:
         for f in forms:
             table[f] = (yes, no, rieul)
 
+    # 'EN 60079 을(를)' 처럼 원문 '60079 .' 의 띄어쓰기가 남아 조사가 떨어진 것 → 붙인 뒤 보정
+    ko = re.sub(r"(?<=[0-9A-Za-z)])[ \t]+(?=" + _PARTICLE_RE.pattern + ")", "", ko)
+
     def rep(m: "re.Match") -> str:
         form = m.group(1)
         j = _jong_of(ko[:m.start()])
@@ -514,7 +517,8 @@ def missing_protected(protector: "Protector", text: str, ko: str) -> list[str]:
     """원문에서 보호해야 하는 문자열(Tag/숫자/단위/규격 등)이 번역문에 그대로 있는지 검사.
     빠진 항목 목록을 돌려준다(공백 차이는 허용)."""
     _, toks = protector.protect(text, tokenize_numbers=True)  # 번역 검사는 문장 길이와 관계없이 모든 숫자 확인
-    need = Counter(_nospace(t) for t in toks if _nospace(t))
+    # 끝의 문장 마침표('…/reach.', 'EN206.')는 번역문에서 조사와 붙으며 빠지는 게 정상 ('…/reach를', 'EN206에') → 비교에서 뺀다
+    need = Counter((_nospace(t).rstrip(".,;:") or _nospace(t)) for t in toks if _nospace(t))
     ko_ns = _nospace(ko)
     miss = []
     for t, n in need.items():

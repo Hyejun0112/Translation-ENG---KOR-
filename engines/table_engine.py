@@ -802,6 +802,12 @@ def mark_keep_columns(units: list[Unit]):
                 continue
             if re.sub(r"[:\s]+$", "", u.text.strip()).lower() == headers[(u.tkey[0], u.tkey[2])].lower():
                 continue  # 한 표로 인식된 여러 표의 머리글이 다시 나온 행('Part Number'): 머리글은 첫 표처럼 번역
+            # 코드 열 안의 묶음 이름 행('Mechanical seal design', 'Drive', 'Motor size' - 오른쪽 설명 칸이 빈 행):
+            # 코드 값이 아니라 항목 제목이다 → 번역 (KSB 펌프 0045 형식 기호 설명표)
+            if (re.fullmatch(r"[A-Z][a-z]{2,}(?:[ -][a-z]{2,}){0,4}", u.text.strip())
+                    and not any(o is not u and o.tkey and o.tkey[0] == u.tkey[0] and o.tkey[1] == u.tkey[1]
+                                and o.tkey[2] > u.tkey[2] and o.text.strip() for o in units)):
+                continue
             u.scope_keep = f"표 '{headers[(u.tkey[0], u.tkey[2])]}' 열 원문유지"
 
 
