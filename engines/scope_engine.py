@@ -411,7 +411,10 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     why = cover_page_reason(page, units) or subdoc_cover_reason(page, units)
     if why:
         return True, why
-    title = REFERENCE_RE.sub(" ", page_title_text(page, units))
+    # 그림을 OCR 한 작은 라벨(도면 그림 속 글자)은 제목·문장 위주 판단에서 뺀다: 수가 많으면 글자 크기 중앙값이
+    # 작아져 본문 줄('Refractory - General Arrangement VP-…')이 제목으로 잡히고 문장 비율도 낮아진다
+    units_t = [u for u in units if getattr(u, "source", "") != "ocr-image"] or units
+    title = REFERENCE_RE.sub(" ", page_title_text(page, units_t))
     head_title = " | ".join(title.split(" | ")[:3])  # 맨 위 제목 몇 줄만 ('Glossary' 쪽의 용어 'Certificate of …' 제외)
     dm = DOC_CONF_RE.search(head_title)
     if dm:
@@ -424,7 +427,7 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     body_hits = [m.group(0) for m in (rx.search(text_all) for rx in CERT_BODY_RES) if m]
     if len(body_hits) >= 2 and not is_toc_page(units):
         return False, f"인증서/성적서 '{body_hits[0]}' → 번역 제외(원문 유지)"
-    prose_page = is_prose_page(units)
+    prose_page = is_prose_page(units_t)
     if not prose_page and sum(abs(r) for r in graph_regions(page)) >= 0.3 * abs(page.rect):
         # 그래프 쪽(운전 범위·기동 곡선·압력 선도 - 그래프가 쪽의 30% 이상): 그래프 자체(제목·축·곡선 라벨)는 원문,
         # 아래 Notes 설명 문장만 번역. (매뉴얼 쪽 안의 작은 그래프는 쪽 판단은 그대로 두고 그래프 영역만 원문 유지)
@@ -442,7 +445,7 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
                                                     r"ordering (?:data|information)|solenoid operators|options|materials?", h)}
     # (매뉴얼 쪽의 'Options' + 'Material' 같은 조합은 해당 없음: 'Technical data' 또는 'Solenoid operators'+'Accessories')
     if ((("technical data" in cat_heads and len(cat_heads) >= 2)
-         or {"solenoid operators", "accessories"} <= cat_heads) and not is_prose_page(units)):
+         or {"solenoid operators", "accessories"} <= cat_heads) and not is_prose_page(units_t)):
         return False, f"제외 문서 제목 '{sorted(cat_heads)[0]}' (제조사 카탈로그 데이터시트: technical data)"
     ms = list(EXCLUDE_TITLE_RE.finditer(title))
     # 여러 키워드가 있으면 개략도('… SCHEME')보다 목록·데이터시트 쪽 키워드를 사유로 (설명 문장 번역 여부가 갈린다)
@@ -456,7 +459,7 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
             # 장 첫 쪽의 하위 항목 목록('12. TECHNICAL DATA SHEETS' / '12.1 Steam Data Chart' / '12.2 Layout Sheets' …):
             # 데이터시트 자체가 아니라 매뉴얼의 장 제목 쪽 → 다른 장 제목처럼 번역
             return True, f"장 제목·항목 목록 쪽 (제목에 '{m.group(0)}')"
-        if is_prose_page(units):
+        if is_prose_page(units_t):
             return True, f"제목에 '{m.group(0)}'가 있으나 문장 위주 페이지라 번역"
         if (units and len(units) <= 45 and drawings_count < 80
                 and re.search(r"drawing|diagram|P\s*&\s*I|schematic|plan\b", m.group(0), re.I)
@@ -465,7 +468,7 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
             # 설명·범례가 있는 쪽: 선으로 그린 도면이 아니다 → 다른 매뉴얼 쪽처럼 번역 (그림 속 글자는 그대로)
             return True, f"제목에 '{m.group(0)}'가 있으나 선 도면이 아닌 설명/표지 쪽이라 번역"
         return False, f"제외 문서 제목 '{m.group(0)}'"
-    if units and not is_prose_page(units):
+    if units and not is_prose_page(units_t):
         # 매뉴얼 안의 도면·문서 목록 표('Name | Document No. Customer | Document No. Siemens' + 'P&ID STEAM SYSTEM',
         # 'INSTRUMENT LIST' …): 행 이름에 제외 키워드가 있어도 데이터시트가 아니라 문서 목록 → 번역
         doc_hdr = any(re.fullmatch(r"(?i)(?:doc(?:ument)?|drawing|dwg)\.?\s*(?:no\.?|number)\b.{0,20}", u.text.strip())

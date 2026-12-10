@@ -142,6 +142,12 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         return False  # 제목 줄 아래의 '항목 이름 : 값' 줄('TW Biomass Cogeneration Plant' / 'Contractor Job No : 220202')
     if a["_text"].strip() == b["_text"].strip() and len(a["_text"].strip()) > 3 and (a.get("_rowmate") or b.get("_rowmate")):
         return False  # 표의 같은 값이 행마다 ('switched off (…)' ×3): 한 문장이 아니다
+    if (re.fullmatch(r"[A-Z]{1,4}[-\d][\w.]*(?:-[\w.]+){2,}", b["_text"].strip())
+            and not WORD_CONNECTOR_END_RE.search(a["_text"]) and not re.search(r"[-:]\s*$", a["_text"])):
+        return False  # 문서 번호만 있는 줄('VP-220202-16-101-0007-0007')은 윗줄 제목에 붙지 않는다 (다음 항목의 번호)
+    if (re.search(r"\b[A-Z]{1,4}-[\w.]*(?:-[\w.]+){2,}\s*$", a["_text"]) and re.match(r"[A-Z]", b["_text"].strip())
+            and not WORD_CONNECTOR_END_RE.search(a["_text"])):
+        return False  # 문서 번호로 끝난 줄 다음의 대문자 줄은 다음 문서 ('… Metal bellows VP-…-0005' / 'Operation & …')
     lab = re.compile(r"[A-Z][a-z]+(?: [a-z]+)?:\s+\S")
     if lab.match(b["_text"].strip()) and lab.match(a["_text"].strip()):
         return False  # 'Green: spark detector is …' / 'Yellow: spark detector has …' 처럼 항목 이름이 줄마다

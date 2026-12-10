@@ -427,6 +427,10 @@ def fix_punct_artifacts(src: str, ko: str) -> str:
     if not ko:
         return ko
     ko = _CODE_DOT_PARTICLE_RE.sub("", ko)
+    if re.search(r"[가-힣]", ko):
+        # 그림·표 번호의 'Figure 10-4' / 'Table 10-4' 가 영어로 남은 것 → '그림 10-4' / '표 10-4'
+        ko = re.sub(r"\b(?:Figure|Fig\.)\s*(?=\d)", "그림 ", ko)
+        ko = re.sub(r"\bTable\s+(?=\d)", "표 ", ko)
     if "((" not in (src or ""):
         ko = _DOUBLE_PAREN_RE.sub(r"(\1)", ko)
     return ko
