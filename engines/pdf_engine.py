@@ -2797,8 +2797,11 @@ def unify_manual_figure_pages(pages: list, per_page: dict, scopes: dict, doc) ->
         # 부품 목록('Table 19: List of components')이 붙은 조립도 쪽은 원문 유지 그대로
         caps = [u for u in desc if _CAPTION_RE.match(u.text)]
         steps = [u for u in desc if not _CAPTION_RE.match(u.text) and not re.match(r"\s*\d+(?:\.\d+)+\s", u.text)
-                 and len(re.findall(r"[A-Za-z]{2,}", u.text)) >= 4]
-        plist = any(re.search(r"(?i)list\s+of\s+(?:components|parts)|parts?\s+list", u.text) for u in desc)
+                 and len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 3]  # 문장('The motor has been removed.'), 대문자 NOTE 제외
+        # 부품 목록이 붙은 조립도 쪽(Fisher 'Key | Description | Part Number', 'PARTS NOT SHOWN: KEY …')은 원문 유지
+        plist = any(re.search(r"(?i)list\s+of\s+(?:components|parts)|parts?\s+list|parts\s+not\s+shown", u.text)
+                    for u in desc) or any(re.fullmatch(r"(?i)key(?:\s+description)?", u.text.strip())
+                                          for u in per_page.get(p, []))
         manual = bool(caps and steps and not plist)
         if nums >= 40 and not manual:
             continue  # 숫자 칸이 빽빽한 데이터시트 쪽(치수·압력표)은 그림 쪽이 아니다
