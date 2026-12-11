@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover
     import fitz  # type: ignore
 
 from engines.glossary_engine import BULLET_RE
+from engines.lang_engine import language_switch
 
 from typing import TYPE_CHECKING
 
@@ -122,6 +123,10 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     단, a의 문장이 끝나지 않았고 b가 소문자로 시작하면(이어지는 문장) 줄 간격이 조금 넓거나
     빈자리가 조금 남았어도 이어진 것으로 본다."""
     size = max(a["_size"], 1.0)
+    if language_switch(a["_text"], b["_text"]):
+        # 병기 문서: 핀란드어 줄 다음 영어 줄('Karan tiivisteet/…' / 'Gland packing/…')은 다른 문구
+        # (한 문구로 묶이면 외국어 줄까지 번역된다)
+        return False
     part_ref = (bool(re.match(r"\s*\(\d{1,3}(?:\.\d{1,2})?\)\s+[a-z]", b["_text"])) and not TERMINAL_RE.search(a["_text"])
                 and not re.search(r"[:;]\s*$", a["_text"]) and bool(re.search(r"[a-z]{2,}\s*$", a["_text"]))
                 and not b.get("_marker"))  # ('… bottom (20) and top' / '(21) pinion o-rings' - 0028 9쪽)  # '… together with nut' / '(04) and washer (03).' 의 부품 번호는 목록 번호가 아니다

@@ -10,11 +10,26 @@ lang_engine.py - 영어가 아닌 글 판단 (병기 매뉴얼에서 영어만 �
   - 외국어 근거: 언어별 기능어 목록(관사·전치사·접속사), 이탈리아어 어미(-zione 등), 축약(l'acqua),
     영어에 없는 글자(ä ö ü ß å ø æ ą ę ł ś ż č ř š ž ő ű ı ş ğ …)가 든 낱말, 키릴·그리스 문자 낱말
 pdf_engine(번역 단위 판단)과 translation_engine(번역 요청 결과 검사)이 같은 기준을 쓴다.
+
+2026-12-11 보강 (0042·0043 AVS 볼밸브 카탈로그: 핀란드어/영어 병기인데 'Maadoitettu karan rakenne' 처럼
+ä·ö 가 없는 핀란드어 줄이 영어로 판정돼 어떤 줄은 번역되고 어떤 줄은 원문으로 남던 문제):
+  - 낱말 빈도 사전(data/lang_words.json.gz: 영어 11만 낱말 + 핀란드어·스웨덴어·독일어·이탈리아어·프랑스어·
+    스페인어·네덜란드어·덴마크어·노르웨이어·폴란드어·포르투갈어·체코어)으로 낱말마다 영어/외국어를 가린다.
+  - 사전에 없는 낱말(핀란드어·독일어 합성어 'lasikuituvahvistettu', 'Wartungsanleitung')은
+    언어별 세 글자 묶음(trigram) 빈도로 가린다.
+  - 문서에 실제로 나오는 외국어만 비교한다(set_doc_languages): 영어 'stem' 이 네덜란드어 'stem'(목소리) 때문에
+    외국어로 오판되지 않게.
+  - 사전 파일이 없으면 예전 방식(기능어 목록·어미·글자)으로 판단한다.
+  사전 자료: wordfreq (Robyn Speer, CC BY-SA 4.0) 의 낱말 빈도에서 뽑음 - data/README_lang_words.txt
 """
 from __future__ import annotations
 
+import functools
+import gzip
+import json
+import os
 import re
-from typing import Optional
+from typing import Iterable, Optional
 
 # 라틴 낱말(영어 + 서유럽·북유럽·동유럽 글자). × ÷ (U+00D7, U+00F7) 는 글자가 아니므로 뺀다
 _W = "A-Za-zÀ-ÖØ-öø-ÿĀ-ſ"
@@ -70,7 +85,7 @@ _FOREIGN_WORDS = {
 }
 LANG_KO = {"it": "이탈리아어", "de": "독일어", "fr": "프랑스어", "es": "스페인어", "nl": "네덜란드어",
            "sv": "스웨덴어", "fi": "핀란드어", "pl": "폴란드어", "cyr": "러시아어 등(키릴 문자)",
-           "el": "그리스어", "etc": "영어 외 언어"}
+           "el": "그리스어", "da": "덴마크어", "nb": "노르웨이어", "pt": "포르투갈어", "cs": "체코어", "etc": "영어 외 언어"}
 _ALLFO = set().union(*_FOREIGN_WORDS.values())
 _FOREIGN_APOS_RE = re.compile(r"(?i)\b(?:l|dell|all|dall|nell|sull|un|quest|d|qu|n|c|j|s)['’][a-zà-ü]")
 # 독일어 낱말 끝(합성어): Wartungsanleitung, Gleitringdichtung, Sicherheit, Genauigkeit, Gesellschaft
@@ -95,7 +110,7 @@ def _diacritic_words(raw: list[str]) -> int:
     return sum(1 for r in raw if _DIACRITIC_RE.search(r) and not _MOJIBAKE_RE.search(r))
 
 
-def _lang_score(text: str) -> tuple[int, int, int]:
+def _old_lang_score(text: str) -> tuple[int, int, int]:
     """(영어 근거, 외국어 낱말 수(낱말 목록·어미·축약 l'·영어에 없는 글자·키릴 문자), 외국어식 끝소리 낱말 수(a/i/o 로 끝나는 4글자 이상))
     영어 근거 = 영어 낱말 목록 + 자음으로 끝나는 4글자 이상 낱말(이탈리아어는 낱말이 거의 모음으로 끝난다:
     'Recommended Tightening Torques', 'USAGE PRECAUTIONS'). 대문자 약어(ANSI, ASME)는 세지 않는다."""
@@ -129,9 +144,9 @@ def _lang_score(text: str) -> tuple[int, int, int]:
     return en, best, morph
 
 
-def _is_foreign(text: str) -> Optional[bool]:
-    """True: 영어가 아닌 글 / False: 영어(또는 판단 근거 부족) / None: 판단할 낱말이 없음"""
-    en, fo, morph = _lang_score(text)
+def _old_is_foreign(text: str) -> Optional[bool]:
+    """(사전 파일이 없을 때) True: 영어가 아닌 글 / False: 영어(또는 판단 근거 부족) / None: 판단할 낱말이 없음"""
+    en, fo, morph = _old_lang_score(text)
     if en == 0 and fo == 0 and morph == 0:
         return None
     nw = len(_WORD2_RE.findall(text or "")) + len(_NONLATIN_RE.findall(text or ""))
@@ -149,8 +164,8 @@ def _is_foreign(text: str) -> Optional[bool]:
     return False
 
 
-def foreign_lang_name(text: str) -> str:
-    """영어가 아닌 글의 언어 이름(한글). 로그의 '병기 확인' 시트용 - 대략적인 추정"""
+def _old_foreign_lang_name(text: str) -> str:
+    """(사전 파일이 없을 때) 영어가 아닌 글의 언어 이름(한글)"""
     text = text or ""
     if re.search(r"[Ѐ-ӿ]{3,}", text):
         return LANG_KO["cyr"]
@@ -169,10 +184,28 @@ def foreign_lang_name(text: str) -> str:
     return LANG_KO[lang] if n > 0 else LANG_KO["etc"]
 
 
+def _en_known(w: str) -> bool:
+    """영어로 흔히 쓰는 낱말인가 (영어 사전 빈도 3.0 이상: 'lever', 'gear')."""
+    d = _load()
+    return bool(d) and d["words"]["en"].get(w.lower(), 0) >= 30
+
+
+def _all_en_known(seg: str) -> bool:
+    ws = [w for w in WORD_RE.findall(seg) if len(w) >= 3]
+    return bool(ws) and all(_en_known(w) for w in ws)
+
+
+def _en_piece(seg: str) -> bool:
+    """나란히 쓴 조각 하나가 영어인가 ('Valve', 'Opening angle'): 영어 근거만 있고 다른 나라 말 근거는 없다."""
+    en, fo, n_en, n_fo, _ = line_lang(seg)
+    return n_en > 0 and n_fo == 0 and en >= 1.0
+
+
+_PAR_SPLIT_RE = re.compile(r"\s*\|\s*|\s+/\s*|\s*/\s+")  # 언어별로 나란히 쓴 글의 구분 (' | ', ' / ')
 _SEG_SPLIT_RE = re.compile(r"\s+[/|]\s+|\s*;\s*|(?<=[.!?:])\s+")
 
 
-def foreign_words(src: str) -> list[str]:
+def _old_foreign_words(src: str) -> list[str]:
     """원문 속 외국어 낱말(4글자 이상): 낱말 목록·독일어 낱말 끝·영어에 없는 글자가 든 낱말, 그리고
     ' / ' · 문장 단위로 나눈 조각이 통째로 외국어면 그 조각의 낱말('Use only original spare parts. Nur
     Originalersatzteile verwenden.'). 'para'(=paragraph)처럼 영어로도 쓰는 낱말은 뺀다"""
@@ -181,7 +214,7 @@ def foreign_words(src: str) -> list[str]:
     segs = [x for x in _SEG_SPLIT_RE.split(src) if x.strip()]
     if len(segs) >= 2:
         for seg in segs:
-            if _is_foreign(seg):
+            if _old_is_foreign(seg):
                 seg_fo.update(w for w in WORD_RE.findall(seg) if len(w) >= 3)
     return [w for w in WORD_RE.findall(src) if (len(w) >= 4 or w in seg_fo) and w.lower() not in _EN_WORDS
             and w.lower() not in ("para",)
@@ -196,3 +229,270 @@ def foreign_dropped(src: str, ko: str) -> bool:
         return False
     fo = foreign_words(src)
     return bool(fo) and not all(w in ko for w in fo)
+
+
+# ─── 낱말 빈도 사전 판단 (2026-12-11) ────────────────────────────────────────────────────────────────
+_DATA_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "lang_words.json.gz")
+_DICT: Optional[dict] = None
+_DICT_TRIED = False
+_DOC_LANGS: Optional[frozenset] = None  # 이 문서에 나오는 외국어 (None = 모든 언어와 비교)
+
+
+def _load() -> Optional[dict]:
+    global _DICT, _DICT_TRIED
+    if not _DICT_TRIED:
+        _DICT_TRIED = True
+        try:
+            with gzip.open(_DATA_PATH, "rt", encoding="utf-8") as f:
+                _DICT = json.load(f)
+        except Exception:  # noqa: BLE001 - 사전이 없으면 예전 방식
+            _DICT = None
+    return _DICT
+
+
+def set_doc_languages(langs: Optional[Iterable[str]]) -> None:
+    """지금 처리하는 문서에 나오는 외국어(detect_doc_languages 결과). None 이면 모든 언어와 비교."""
+    global _DOC_LANGS
+    new = frozenset(langs) if langs is not None else None
+    if new != _DOC_LANGS:
+        _DOC_LANGS = new
+        _line_cached.cache_clear()
+        _word_cached.cache_clear()
+
+
+def _foreign_langs() -> list[str]:
+    d = _load()
+    if not d:
+        return []
+    allfo = [k for k in d["words"] if k != "en"]
+    if _DOC_LANGS is None:
+        return allfo
+    return [k for k in allfo if k in _DOC_LANGS]
+
+
+def _tri(w: str, lang: str) -> float:
+    t = _DICT["tri"][lang]
+    fl = t["_floor"]
+    s = "^" + w + "$"
+    n = len(s) - 2
+    return sum(t.get(s[i:i + 3], fl) for i in range(n)) / (100.0 * n)
+
+
+# 언어와 상관없는 단위·약어 (어느 나라 말에도 쓰인다: 'mm', 'kg', 'min', 'no.', 'info', 'byte')
+_NEUTRAL = {
+    "mm", "cm", "dm", "km", "kg", "mg", "kn", "kw", "kva", "kwh", "mw", "nm", "min", "max", "sek", "sec", "std",
+    "nr", "no", "nro", "pos", "ref", "typ", "info", "byte", "bytes", "bit", "bits", "www", "com", "http", "https",
+    "pdf", "ok", "ex", "led", "pc", "pcs", "st", "ca", "approx", "aisi", "din", "iso", "en",
+    "atex", "ip", "pn", "dn", "psi", "kv", "cv", "bar", "rpm", "hz", "vac", "vdc", "ac", "dc", "lcd", "plc", "usb",
+    "tel", "fax", "resp", "techn", "usgph", "gph", "gpm", "rev", "ed", "art", "mod",
+}
+_LETTERS_RE = re.compile(rf"(?<![0-9{_W}])[{_W}]+(?![0-9{_W}])")  # 숫자에 붙은 글자('0xE8', 'H2O')는 빼고
+_URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+\.\w+|\b\S+\.(?:com|fi|se|de|it|fr|es|net|org)\b")
+
+
+@functools.lru_cache(maxsize=200000)
+def _word_cached(w: str, cap: bool) -> tuple[float, str, bool]:
+    """(영어 쪽 점수 - 외국어 쪽 점수, 가장 가까운 외국어, 사전에 있는 낱말인가). 양수 = 영어.
+    w 는 소문자, cap = 원문이 대문자로 시작(고유명사일 수 있음)"""
+    d = _DICT["words"]
+    langs = _foreign_langs()
+    e = d["en"].get(w, 0) / 10.0
+    fl, f = "", 0.0
+    for lg in langs:
+        z = d[lg].get(w, 0) / 10.0
+        if z > f:
+            fl, f = lg, z
+    if w in _NEUTRAL:
+        return 0.0, "", True
+    if e or f:
+        diff = e - f
+        if e >= 3.8:
+            # 영어 매뉴얼이 기본: 영어로 흔히 쓰는 낱말은 다른 나라 말과 겹쳐도 영어 쪽 ('type', 'cause', 'lever')
+            # → 영어 사전에 흔한 낱말은 외국어 근거가 되더라도 약하게만 ('die' 독일어 관사 정도)
+            diff = max(diff + (1.0 if e >= 4.2 else 0.5), -1.0)
+        else:
+            # 영어로 드문 낱말(인명·지명이 섞임: 핀란드어 'kara', 'karan' 이 영어 사전엔 이름으로 있다)은 영어 근거가 약하다
+            diff = min(diff, 0.5)
+            if cap and f < 3.0:
+                diff *= 0.4  # 드문 대문자 낱말은 상표·이름일 수 있다 ('Viton', 'Onninen')
+        if not f and e:
+            diff = max(diff, 1.0)  # 영어 사전에만 있는 낱말 (드문 낱말이라도 영어)
+        if not e and f:
+            diff = min(diff, -1.0)
+        if abs(diff) < 0.5:
+            return 0.0, fl, True
+        return max(-3.0, min(3.0, diff)), fl, True
+    if len(w) < 4 or not langs:
+        return 0.0, "", False
+    if _DIACRITIC_RE.search(w):
+        best = max(langs, key=lambda lg: _tri(w, lg))
+        return -1.5, best, False
+    te = _tri(w, "en")
+    best = max(langs, key=lambda lg: _tri(w, lg))
+    diff = (te - _tri(w, best)) * 3.0
+    if cap:
+        diff *= 0.5  # 사전에 없는 대문자 낱말은 상표·이름일 수 있다 ('Ecostar', 'Valbia')
+    if abs(diff) < 0.5:
+        return 0.0, best, False
+    return max(-2.0, min(2.0, diff)), best, False
+
+
+def word_lang(raw: str) -> tuple[float, str, bool]:
+    """낱말 하나의 언어 점수 (양수 = 영어, 음수 = 외국어). 사전이 없거나 짧은 대문자 약어는 0"""
+    if not _load():
+        return 0.0, "", False
+    if len(raw) < 2 or _MOJIBAKE_RE.search(raw):
+        return 0.0, "", False
+    w = raw.lower()
+    if raw.isupper() and len(raw) <= 4 and _DICT["words"]["en"].get(w, 0) < 45:
+        # 대문자 약어 ('PTFE', 'WCB')는 세지 않는다 - 'THE', 'AND' 같은 흔한 영어 낱말과
+        # 영어엔 없고 외국어로 흔한 낱말('NIMI', 'KPL', 'OSA')은 센다
+        if _DICT["words"]["en"].get(w, 0) >= 25 or not any(
+                _DICT["words"][lg].get(w, 0) >= 40 for lg in _foreign_langs()):
+            return 0.0, "", False
+    cap = raw[:1].isupper() and not raw.isupper()
+    return _word_cached(w, cap)
+
+
+@functools.lru_cache(maxsize=100000)
+def _line_cached(text: str) -> tuple[float, float, int, int, str]:
+    en = fo = 0.0
+    n_en = n_fo = 0
+    votes: dict = {}
+    text = _URL_RE.sub(" ", text)
+    for r in _LETTERS_RE.findall(re.sub(r"[A-Za-z]+-\s*$", " ", text)):  # 줄끝 하이픈 조각('Num-')은 빼고
+        sc, lg, _ = word_lang(r)
+        if sc > 0:
+            en += sc
+            n_en += 1
+        elif sc < 0:
+            fo -= sc
+            n_fo += 1
+            votes[lg] = votes.get(lg, 0.0) - sc
+    nl = len(_NONLATIN_RE.findall(text))
+    if nl:
+        fo += 2.0 * nl
+        n_fo += nl
+        votes["cyr" if re.search(r"[Ѐ-ӿ]{3,}", text) else "el"] = 2.0 * nl
+    lang = max(votes.items(), key=lambda x: x[1])[0] if votes else ""
+    return en, fo, n_en, n_fo, lang
+
+
+def line_lang(text: str) -> tuple[float, float, int, int, str]:
+    """글 한 줄(문구)의 (영어 점수 합, 외국어 점수 합, 영어 낱말 수, 외국어 낱말 수, 외국어 이름 코드)"""
+    return _line_cached(text or "")
+
+
+def detect_doc_languages(texts: Iterable[str]) -> Optional[frozenset]:
+    """문서 글에서 실제로 쓰인 외국어를 찾는다: 사전에서 영어보다 그 언어 쪽이 뚜렷한 낱말(점수 -1.5 이하)을
+    언어별로 세어, 가장 많은 언어의 5% 이상이고 8낱말 이상인 언어. 사전이 없으면 None."""
+    if not _load():
+        return None
+    old = _DOC_LANGS
+    set_doc_languages(None)
+    cnt: dict = {}
+    seen: set = set()
+    for t in texts:
+        for r in WORD_RE.findall(t or ""):
+            if len(r) < 3 or r.lower() in seen:
+                continue
+            seen.add(r.lower())
+            sc, lg, known = word_lang(r)
+            if sc <= -1.5 and known and lg:
+                cnt[lg] = cnt.get(lg, 0) + 1
+    set_doc_languages(old)
+    if not cnt:
+        return frozenset()
+    top = max(cnt.values())
+    return frozenset(lg for lg, n in cnt.items() if n >= 8 and n >= 0.05 * top)
+
+
+def _lang_score(text: str) -> tuple[int, int, int]:
+    """(영어 낱말 수, 외국어 낱말 수, 0) - 사전이 없으면 예전 방식 (영어 근거, 외국어 근거, 외국어식 끝소리)"""
+    if not _load():
+        return _old_lang_score(text)
+    _, _, n_en, n_fo, _ = line_lang(text)
+    return n_en, n_fo, 0
+
+
+def _is_foreign(text: str) -> Optional[bool]:
+    """True: 영어가 아닌 글 / False: 영어(또는 영어가 섞인 글, 판단 근거 부족) / None: 판단할 낱말이 없음"""
+    if not _load():
+        return _old_is_foreign(text)
+    en, fo, n_en, n_fo, _ = line_lang(text)
+    if not n_en and not n_fo:
+        return None
+    segs = [x for x in _PAR_SPLIT_RE.split(text or "") if x.strip()]
+    if len(segs) >= 2 and any(_en_piece(x) for x in segs):
+        return False  # 'Kv arvot | Kv Värden | Kv Value': 영어 조각이 있는 나란히 쓰기 → 영어 조각만 번역 (섞인 문구)
+    if fo >= 0.9 and fo > 1.5 * en:
+        return True
+    if en == 0 and fo >= 0.5:
+        return True  # 사전에 없는 외국어 합성어 하나뿐인 칸 ('Lautasjouset', 'Lukituslevy')
+    return False
+
+
+def is_english(text: str) -> bool:
+    """뚜렷한 영어 글 (줄 잇기에서 언어가 바뀌는 곳 판단용)"""
+    if not _load():
+        return False
+    en, fo, _, _, _ = line_lang(text)
+    return en >= 1.5 and fo <= 0.3 * en
+
+
+def language_switch(a: str, b: str) -> bool:
+    """윗줄과 아랫줄이 서로 다른 언어인가 (한쪽은 뚜렷한 영어, 다른 쪽은 뚜렷한 외국어).
+    병기 문서에서 핀란드어 줄과 영어 줄이 한 문단으로 묶이면 외국어까지 함께 번역된다 → 문단을 끊는다."""
+    if not _load():
+        return False
+    ea, fa, _, _, _ = line_lang(a)
+    eb, fb, _, _, _ = line_lang(b)
+    a_fo = fa >= 0.9 and ea <= 0.3 * fa
+    b_fo = fb >= 0.9 and eb <= 0.3 * fb
+    return (a_fo and is_english(b)) or (b_fo and is_english(a))
+
+
+def foreign_lang_name(text: str) -> str:
+    """영어가 아닌 글의 언어 이름(한글). 로그의 '병기 확인' 시트용 - 대략적인 추정"""
+    if not _load():
+        return _old_foreign_lang_name(text)
+    lang = line_lang(text)[4]
+    return LANG_KO.get(lang, LANG_KO["etc"])
+
+
+def foreign_words(src: str) -> list[str]:
+    """원문 속 외국어 낱말(번역문에 원문 그대로 남아야 하는 낱말): 사전·글자 묶음으로 외국어인 낱말,
+    그리고 ' / ' · 문장 단위로 나눈 조각이 통째로 외국어면 그 조각의 3글자 이상 낱말."""
+    if not _load():
+        return _old_foreign_words(src)
+    src = src or ""
+    seg_fo: set[str] = set()
+    l_en, l_fo, _, _, _ = line_lang(src)
+    en_line = l_en >= 2.0 and l_en >= 2.5 * l_fo  # 영어 근거가 훨씬 많은 줄: 약한 외국어 판정은 믿지 않는다
+    segs = [x for x in _SEG_SPLIT_RE.split(src) if x.strip()]
+    if len(segs) >= 2:
+        for seg in segs:
+            if _is_foreign(seg):
+                if en_line and _all_en_known(seg):
+                    continue  # 'Lever / Gear unit' 의 Lever (스웨덴어 낱말과 철자만 같은 영어 낱말)
+                seg_fo.update(w for w in WORD_RE.findall(seg) if len(w) >= 3)
+    # 나란히 쓰기('Backslagsventil 2026 | Check valve 2026 | Takaiskuventtiili 2026'): 영어 조각이 따로 있으면
+    # 영어 근거가 없는 다른 조각은 다른 나라 말이다 (사전에 없는 낱말이라도)
+    par = [x for x in _PAR_SPLIT_RE.split(src) if x.strip()]
+    if len(par) >= 2 and any(_en_piece(x) for x in par):
+        for seg in par:
+            s_ne, s_nf = line_lang(seg)[2:4]
+            if s_ne == 0 and not ((en_line or not s_nf) and _all_en_known(seg)):
+                seg_fo.update(w for w in WORD_RE.findall(seg) if len(w) >= 2)  # 'Lkm St | Qty' 의 St 까지
+    out = []
+    for w in WORD_RE.findall(src):
+        if w in seg_fo:
+            out.append(w)
+            continue
+        if len(w) < 4 or w.lower() in ("para",):
+            continue
+        sc, _, _ = word_lang(w)
+        if sc <= (-2.0 if en_line and _en_known(w) else -1.0):
+            out.append(w)
+    return out
+

@@ -697,7 +697,26 @@ def _row_label(units: list, r, size: float) -> bool:
 
 
 # ─── 영어가 아닌 글 판단은 engines/lang_engine.py (번역 요청 쪽에서도 같은 기준을 쓴다) ───────────
-from engines.lang_engine import _is_foreign, _lang_score, foreign_lang_name  # noqa: E402
+from engines.lang_engine import (_is_foreign, _lang_score, detect_doc_languages, foreign_lang_name,  # noqa: E402
+                                 line_lang, set_doc_languages)
+
+
+def _doc_languages(doc, label: str = "") -> Optional[frozenset]:
+    """문서 글(많으면 고르게 600쪽까지)에서 쓰인 외국어 (lang_engine.detect_doc_languages)."""
+    n = len(doc)
+    step = max(1, n // 600)
+    texts = []
+    for i in range(0, n, step):
+        try:
+            texts.append(doc[i].get_text("text"))
+        except Exception:  # noqa: BLE001
+            pass
+    langs = detect_doc_languages(texts)
+    if langs:
+        from engines.lang_engine import LANG_KO
+        names = ", ".join(LANG_KO.get(x, x) for x in sorted(langs))
+        print(f"  [{label}] 영어 외 언어가 쓰인 문서: {names} → 이 언어 글은 번역하지 않고 원문 유지")
+    return langs
 
 
 def mark_foreign_language(page, units: list[Unit], force: bool = False) -> int:
@@ -752,6 +771,42 @@ def mark_foreign_language(page, units: list[Unit], force: bool = False) -> int:
     # 이 페이지에 영어 글이 있을 때만 (영어가 하나도 없는 쪽은 외국어 전용 문서일 수 있어 번역을 막지 않는다).
     # force: 문서의 다른 쪽에 영어 본문이 있는 병기 문서 → 영어가 없는 쪽(독일어 쪽 등)의 외국어 글도 원문 유지
     en_units = sum(1 for u in cand if not verdict[id(u)] and _lang_score(u.text)[0] >= 2)
+    # 표 단위: 외국어 칸이 여럿이고 뚜렷한 영어 칸이 없는 표(핀란드어 부품표)는 판단이 애매한 칸
+    # ('KPL', 'Kara', 'AISI 304', 'Vinyl')도 그 표의 언어를 따른다 → 표 하나가 반은 번역되고 반은 원문인 일 방지
+    tables: dict = {}
+    for u in cand:
+        if u.tkey:
+            tables.setdefault(u.tkey[0], []).append(u)
+            tables.setdefault((u.tkey[0], "col", u.tkey[2]), []).append(u)  # 열 단위도 (언어별 열이 나란한 표)
+    # 괘선으로 표를 못 잡은 표(배경색 칸만 있는 부품표)도 왼쪽 끝이 같은 짧은 문구들(한 열)을 한 묶음으로 본다
+    short = [u for u in cand if not u.tkey and len(re.findall(r"[A-Za-zÀ-ÿ]{2,}", u.text)) <= 4]
+    short.sort(key=lambda u: u.rect.x0)
+    run: list = []
+    for u in short + [None]:
+        if u is not None and run and abs(u.rect.x0 - run[0].rect.x0) <= 2.5:
+            run.append(u)
+            continue
+        if len(run) >= 4:
+            tables[("xcol", round(run[0].rect.x0))] = run
+        run = [u] if u is not None else []
+    for key, cells in tables.items():
+        n_fo = sum(1 for u in cells if verdict[id(u)] and line_lang(u.text)[1] >= 1.0)
+        n_en = sum(1 for u in cells if not verdict[id(u)] and line_lang(u.text)[0] >= 1.0)
+        n_en_strong = sum(1 for u in cells if not verdict[id(u)] and line_lang(u.text)[0] >= 2.0)
+        col = isinstance(key, tuple)
+        if n_fo >= 3 and (n_fo >= 4 * n_en or (col and n_en_strong == 0 and n_fo >= 2 * n_en)):
+            # 열 하나가 거의 외국어면 그 열의 애매한 칸('Buna-N', 'Nylon-6', 스웨덴어 열 머리글 'Material')도 원문
+            lim = 2.0 if col and n_en_strong == 0 else 1.0
+            for u in cells:
+                if not verdict[id(u)] and line_lang(u.text)[0] < lim:
+                    verdict[id(u)] = True
+    # 외국어 근거가 약한 문구(한 낱말 라벨 'Spanner', 'Lever', 상표 이름)는 이 쪽에 뚜렷한 외국어 글이 여럿
+    # (3개 이상) 있을 때만 외국어로 본다 → 영어 매뉴얼 쪽의 낱말 하나가 원문으로 남지 않게
+    strong = sum(1 for u in cand if verdict[id(u)] and line_lang(u.text)[1] >= 2.0)
+    if strong < 3:
+        for u in cand:
+            if verdict[id(u)] and line_lang(u.text)[1] < 2.0:
+                verdict[id(u)] = False
     fo_units = [u for u in cand if verdict[id(u)]]
     if not fo_units or (en_units == 0 and not force):
         return 0
@@ -4766,6 +4821,84 @@ def _fmt_num(v: float) -> bytes:
     return (s if s not in ("", "-0") else "0").encode()
 
 
+# (숫자는 뒤에 숫자·점이 오지 않게 끊어 읽는다 - 안 그러면 맞지 않는 TJ 에서 되짚기가 폭발해 멈춘다)
+_OVERPRINT_RE = re.compile(rb"/([A-Za-z0-9_.+-]+)\s+[\d.]+\s+Tf|\[((?:\s*(?:\([^()\\]*\)|-?(?:\d+(?:\.\d*)?|\.\d+)(?![\d.])))+)\s*\]\s*TJ")
+_TJ_ITEM_RE = re.compile(rb"\(([^()\\]*)\)|(-?(?:\d+(?:\.\d*)?|\.\d+))")
+
+
+def collapse_overprint_tj(page) -> int:
+    """같은 글을 같은 자리에 두 번 찍은 TJ('[(100)1668 (100)]TJ', '[(90)20 (0)1648 (90)20 (0)]TJ' - 차트 눈금 숫자를
+    굵게 보이려고 겹쳐 찍음)를 한 번 찍기로 바꾼다. 보이는 글자 자리는 같다. MuPDF 지우기(redaction)가 글자 명령을
+    다시 쓸 때 글자 폭 비율(Tz)이 있으면 두 번째 글자가 2pt 쯤 밀려 숫자가 두 겹으로 번져 보이던 문제
+    (0042 AVS 압력-온도 표). 가운데 보정값이 앞 절반의 글자 폭 합과 같을 때(= 정확히 같은 자리)만 바꾼다. 반환: 바꾼 수"""
+    try:
+        doc = page.parent
+        fonts = {f[4]: f[0] for f in page.get_fonts() if f[0]}
+        xrefs = page.get_contents()
+    except Exception:  # noqa: BLE001
+        return 0
+    widths: dict = {}
+
+    def font_widths(name: str):
+        if name not in widths:
+            widths[name] = None
+            x = fonts.get(name)
+            try:
+                if x and doc.xref_get_key(x, "Subtype")[1] in ("/TrueType", "/Type1"):
+                    fc = int(doc.xref_get_key(x, "FirstChar")[1])
+                    t, v = doc.xref_get_key(x, "Widths")
+                    if t == "xref":
+                        v = doc.xref_object(int(v.split()[0]))
+                    widths[name] = (fc, [float(w) for w in re.findall(r"-?[\d.]+", v)])
+            except Exception:  # noqa: BLE001
+                widths[name] = None
+        return widths[name]
+
+    n = 0
+    for x in xrefs:
+        try:
+            st = doc.xref_stream(x) or b""
+        except Exception:  # noqa: BLE001
+            continue
+        if b"TJ" not in st:
+            continue
+        font = [None]
+        hits = [0]
+
+        def rep(m):
+            if m.group(1) is not None:
+                font[0] = m.group(1).decode("latin-1")
+                return m.group(0)
+            items = [(it.group(1), it.group(2)) for it in _TJ_ITEM_RE.finditer(m.group(2))]
+            k = len(items)
+            if k < 3 or k % 2 == 0 or items[k // 2][1] is None:
+                return m.group(0)
+            half, rest = items[: k // 2], items[k // 2 + 1:]
+            same = all((a[0] == b[0]) if a[0] is not None else (b[0] is None and abs(float(a[1]) - float(b[1])) <= 0.1)
+                       for a, b in zip(half, rest))
+            if not same or not any(t for t, _ in half if t):
+                return m.group(0)
+            fw = font_widths(font[0]) if font[0] else None
+            if not fw:
+                return m.group(0)
+            fc, ws = fw
+            try:
+                adv = sum(ws[c - fc] for t, _ in half if t for c in t) - sum(float(v) for _, v in half if v)
+            except IndexError:
+                return m.group(0)
+            if adv <= 0 or abs(float(items[k // 2][1]) - adv) > 1.5:
+                return m.group(0)
+            hits[0] += 1
+            body = b" ".join(b"(" + t + b")" if t is not None else v for t, v in half)
+            return b"[" + body + b"]TJ"
+
+        new = _OVERPRINT_RE.sub(rep, st)
+        if hits[0]:
+            doc.update_stream(x, new)
+            n += hits[0]
+    return n
+
+
 def normalize_tiny_text_matrix(page) -> int:
     """아주 작은 글자 행렬(예: '0.0224 0 0 0.0245 … Tm' + '327.68 Tf')을 같은 모양의 보통 행렬로 바꿔 적는다.
     MuPDF 의 지우기 처리(redaction)는 페이지의 글자 명령을 다시 쓰면서, 행렬 배율이 0.03 쯤보다 작으면
@@ -5022,6 +5155,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     stats = {"ul_removed": 0, "drawn": 0}
     # 지우기(redaction) 전에: 아주 작은 글자 행렬을 보통 행렬로 (남는 원문 글자의 간격 보정이 사라져 밀리는 것 방지)
     normalize_tiny_text_matrix(page)
+    collapse_overprint_tj(page)  # 겹쳐 찍은 같은 글('[(100)1668 (100)]TJ')이 지우기 뒤 두 겹으로 밀리지 않게
     # 번역해도 원문과 같은 문구(사람 이름·날짜·코드 등)는 지우고 다시 쓰지 않고 원본 글꼴 그대로 둔다
     todo = [u for u in units if u.ko and not _same_as_source(u)]
     for u in list(todo):
@@ -5503,7 +5637,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 88  # 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 89  # 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -5688,6 +5822,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     n_t3 = fix_type3_font_bbox(doc)  # 엉터리 글자 상자 글꼴 바로잡기 (추출·지우기 모두에 영향 → 캐시 사용 전에)
     if n_t3:
         print(f"  [{label}] 글자 상자가 엉터리인 글꼴 {n_t3}개 바로잡음 (글자깨짐 쪽 줄 구분·지우기용, 보이는 모양은 그대로)")
+    # 병기 문서: 이 문서에 나오는 외국어를 먼저 찾는다 (줄 잇기·원문 유지·번역 결과 검사가 모두 이 언어만 비교)
+    set_doc_languages(_doc_languages(doc, label))
     ocr_ok = bool(ocr is not None and ocr.available and cfg.ocr_mode != "off" and cache is not None)
     # 분석 도중 네이티브 크래시로 죽었던 페이지는 건너뛴다(원문 유지). 지난 실행이 특정
     # 페이지 분석 중에 죽었으면, 그 페이지를 '건너뛸 페이지'로 등록한다 → 재실행이 또
