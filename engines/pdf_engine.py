@@ -1206,29 +1206,84 @@ def inline_icons(page) -> list[dict]:
         words = [fitz.Rect(w[:4]) for w in page.get_text("words")]
     except Exception:  # noqa: BLE001
         return []
-    # 붙어 있는 도형 조각 묶기
-    clusters: list = []
-    for r in sorted(vec, key=lambda r: (r.y0, r.x0)):
-        g = fitz.Rect(r)
-        merged = True
-        while merged:
-            merged = False
-            for c in clusters:
-                if (c + (-0.8, -0.8, 0.8, 0.8)).intersects(g):
-                    g |= c
-                    clusters.remove(c)
-                    merged = True
-                    break
-        clusters.append(g)
+    # 붙어 있는 도형 조각 묶기 (0.8pt 안에 닿는 조각끼리 한 묶음, 묶음 상자가 커지며 닿게 된 조각도 포함)
+    clusters = [fitz.Rect(b) for b in _cluster_boxes([tuple(r) for r in vec], 0.8)]
+    wb = [tuple(w) for w in words]
+    wgrid = _box_grid(wb)
     out = []
     for kind, rects in ((True, clusters), (False, img)):
         for r in rects:
             if not (2.0 <= r.width <= 30 and 2.0 <= r.height <= 30):
                 continue
-            if any((r & w).get_area() > 0.15 * max(r.get_area(), 1e-6) for w in words if r.intersects(w)):
+            ra = max(r.get_area(), 1e-6)
+            hit = False
+            for j in _grid_near(wgrid, tuple(r)):
+                w = wb[j]
+                ix = min(r.x1, w[2]) - max(r.x0, w[0])
+                iy = min(r.y1, w[3]) - max(r.y0, w[1])
+                if ix > 0 and iy > 0 and ix * iy > 0.15 * ra:
+                    hit = True
+                    break
+            if hit:
                 continue
             out.append({"r": r, "vec": kind, "id": len(out) + 1})
     return out
+
+
+_GRID = 32.0
+
+
+def _box_grid(boxes: list) -> dict:
+    """상자 목록 → {(칸x, 칸y): [번호]} (32pt 칸). 가까운 상자만 빨리 찾기 위함."""
+    g: dict = {}
+    for i, b in enumerate(boxes):
+        for gx in range(int(b[0] // _GRID), int(b[2] // _GRID) + 1):
+            for gy in range(int(b[1] // _GRID), int(b[3] // _GRID) + 1):
+                g.setdefault((gx, gy), []).append(i)
+    return g
+
+
+def _grid_near(g: dict, b, pad: float = 0.0) -> set:
+    out: set = set()
+    for gx in range(int((b[0] - pad) // _GRID), int((b[2] + pad) // _GRID) + 1):
+        for gy in range(int((b[1] - pad) // _GRID), int((b[3] + pad) // _GRID) + 1):
+            out.update(g.get((gx, gy), ()))
+    return out
+
+
+def _cluster_boxes(boxes: list, pad: float) -> list:
+    """pad 안으로 닿는 상자끼리 합친 묶음 상자들. 합친 상자가 다른 상자에 닿으면 다시 합친다 (더 안 바뀔 때까지).
+    (도형 조각이 수천 개인 쪽에서 예전 방식은 쪽마다 10~20초 걸렸다 - FHS 0057 p.3917~3918)"""
+    cur = list(boxes)
+    while True:
+        n = len(cur)
+        parent = list(range(n))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        g = _box_grid(cur)
+        for i, a in enumerate(cur):
+            for j in _grid_near(g, a, pad):
+                if j <= i:
+                    continue
+                b = cur[j]
+                if a[0] - pad < b[2] and b[0] < a[2] + pad and a[1] - pad < b[3] and b[1] < a[3] + pad:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+        groups: dict = {}
+        for i, a in enumerate(cur):
+            r = find(i)
+            x = groups.get(r)
+            groups[r] = a if x is None else (min(x[0], a[0]), min(x[1], a[1]), max(x[2], a[2]), max(x[3], a[3]))
+        nxt = list(groups.values())
+        if len(nxt) == n:
+            return nxt
+        cur = nxt
 
 
 def inline_icon_rects(page) -> list:
