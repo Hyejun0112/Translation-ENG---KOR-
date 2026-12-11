@@ -1083,13 +1083,22 @@ def merge_justified_rows(lines: list) -> list:
             if (abs(nx["bbox"][2] - row[-1]["bbox"][2]) < 2.0 and 0 < nx["bbox"][1] - row[0]["bbox"][1] < 2.0 * (
                     row[0]["bbox"][3] - row[0]["bbox"][1]) and len(re.findall(r"[A-Za-z]{2,}", nt)) >= 3):
                 need = 3
+        if need == 4 and len(row) == 3 and i > 0:
+            # 낱말 3개만 넓게 벌어진 줄: 바로 위 줄과 오른쪽 끝이 같으면 양쪽 정렬 문단의 가운데 줄
+            # ('bottom (20) and top' / '(21)   pinion   o-rings' - 0028 9쪽, '(21)' 이 따로 떨어져 그림 위로 겹치던 문제)
+            pv = lines[i - 1]
+            pt = "".join(sp["text"] for sp in pv["spans"])
+            if (abs(pv["bbox"][2] - row[-1]["bbox"][2]) < 2.0 and abs(pv["bbox"][0] - row[0]["bbox"][0]) < 2.0
+                    and 0 < row[0]["bbox"][1] - pv["bbox"][1] < 2.0 * (row[0]["bbox"][3] - row[0]["bbox"][1])
+                    and len(re.findall(r"[A-Za-z]{2,}", pt)) >= 2):
+                need = 3
         if len(row) >= need:
             size = max((sp["size"] for sp in row[0]["spans"]), default=10.0)
             gaps = [b["bbox"][0] - a["bbox"][2] for a, b in zip(row, row[1:])]
             toks = ["".join(sp["text"] for sp in ln["spans"]).strip() for ln in row]
             # 낱말 조각이 대부분이고, 나머지는 짧은 숫자/기호('Fig. 22 shows')일 때만 (표의 숫자 열은 제외)
             n_word = sum(1 for t in toks if re.search(r"[A-Za-z]{2,}", t))
-            words_ok = n_word >= need - 1 and n_word >= 0.7 * len(toks) and all(
+            words_ok = n_word >= need - 1 and n_word >= (0.6 if len(toks) == 3 else 0.7) * len(toks) and all(
                 re.search(r"[A-Za-z]{2,}", t) or re.fullmatch(r"[\d.,:;()%&/+=×x-]{1,6}", t) for t in toks)
             if words_ok and min(gaps) > 0 and max(gaps) <= 1.8 * min(gaps) and max(gaps) < 2.5 * size:
                 spans = []
@@ -2986,15 +2995,22 @@ def datasheet_prose_ids(units: list) -> set:
             if -1 <= gap <= 2.5 * h.size and (xov > 0 or abs(p.rect.x0 - h.rect.x0) < 15):
                 ids.add(id(h))
                 break
-    # 각주 목록('*2) Required connector, see below' … '*8) Connector not supplied'): 하나라도 번역되면 같은 목록 전부 번역
-    # (사용자 요청: 긴 '*6)' 한 줄만 번역되고 나머지는 영어로 남던 불일치 방지)
+    return expand_footnote_ids(units, ids)
+
+
+def expand_footnote_ids(units: list, ids: set) -> set:
+    """각주 목록('*2) Required connector, see below' … '*8) Connector not supplied'): 하나라도 번역되면 같은 목록 전부 번역.
+    (사용자 요청: 긴 '*6)' 한 줄만 번역되고 나머지는 영어로 남던 불일치 방지) 이웃 각주를 따라 이어서 넓힌다."""
     foot = [u for u in units if u.cell is None and not u.tkey and not u.rotated
             and _FOOTNOTE_RE.match(u.text) and re.search(r"[A-Za-z]{3,}", u.text)]
     picked = [u for u in foot if id(u) in ids]
-    for u in foot:
-        if id(u) not in ids and any(abs(u.rect.x0 - q.rect.x0) < 20 and abs(u.rect.y0 - q.rect.y0) < 12 * max(q.size, 4.0)
-                                    for q in picked):
+    ids = set(ids)
+    while picked:
+        new = [u for u in foot if id(u) not in ids
+               and any(abs(u.rect.x0 - q.rect.x0) < 20 and abs(u.rect.y0 - q.rect.y0) < 12 * max(q.size, 4.0) for q in picked)]
+        for u in new:
             ids.add(id(u))
+        picked = new
     return ids
 
 
@@ -3698,8 +3714,12 @@ def _vector_clamp_right(u, right: float, vec_rects: list) -> float:
            and r.y1 > y0 and r.y0 < y1) >= 3:
         return right
     # 글 끝에 바로 붙은 선(설명선 지시선)은 그림 시작이 아니다: 글 끝에서 4pt 이상 떨어진 조각만.
-    xs = sorted(r.x0 for r in vec_rects
-                if r.x0 >= u.rect.x1 + 4 and r.x0 < right and r.y1 > y0 and r.y0 < y1)
+    band = [r for r in vec_rects if r.x0 >= u.rect.x1 + 4 and r.x0 < right and r.y1 > y0 and r.y0 < y1]
+    # 그림 틀(테두리 상자, 가로·세로 30pt 이상) 하나만으로도 그림 시작으로 본다 ('Fig. 02' 틀 - 0028 13쪽)
+    frames = [r for r in band if r.width >= 30 and r.height >= 30 and r.height >= 2.5 * max(u.size, 4.0)]
+    if frames:
+        return max(u.rect.x1, min(right, min(r.x0 for r in frames) - 3))
+    xs = sorted(r.x0 for r in band)
     if len(xs) < 3:
         return right
     x = xs[0]
@@ -5098,7 +5118,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 83  # 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 85  # 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -5627,6 +5647,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             if top:
                 big = max(u.size for u in top)
                 prose = prose | {id(u) for u in top if u.size >= 0.95 * big}
+        if prose:
+            prose = expand_footnote_ids(us, prose)  # 카탈로그 문장 거르기 뒤에도 같은 각주 목록은 전부 번역
         run_ids = {id(u) for u in us if id(u) in running} if not ok else set()
         if prose:
             scopes[pno] = (False, f"{why} → 표 밖 설명 문장 {len(prose)}개는 번역")

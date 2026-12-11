@@ -122,8 +122,9 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     단, a의 문장이 끝나지 않았고 b가 소문자로 시작하면(이어지는 문장) 줄 간격이 조금 넓거나
     빈자리가 조금 남았어도 이어진 것으로 본다."""
     size = max(a["_size"], 1.0)
-    part_ref = (bool(re.match(r"\s*\(0\d{1,2}\)\s+[a-z]", b["_text"])) and not TERMINAL_RE.search(a["_text"])
-                and not b.get("_marker"))  # '… together with nut' / '(04) and washer (03).' 의 부품 번호는 목록 번호가 아니다
+    part_ref = (bool(re.match(r"\s*\(\d{1,3}(?:\.\d{1,2})?\)\s+[a-z]", b["_text"])) and not TERMINAL_RE.search(a["_text"])
+                and not re.search(r"[:;]\s*$", a["_text"]) and bool(re.search(r"[a-z]{2,}\s*$", a["_text"]))
+                and not b.get("_marker"))  # ('… bottom (20) and top' / '(21) pinion o-rings' - 0028 9쪽)  # '… together with nut' / '(04) and washer (03).' 의 부품 번호는 목록 번호가 아니다
     # 연결어로 끝난 미완 문장 다음 줄이 '2.5 mm (0.1 in.) …', 'L/S cable.' 처럼 번호·기호처럼 보이는 낱말로 시작:
     # 목록 번호가 아니라 이어지는 문장 ('The gap is set at approximately' / '2.5 mm …')
     conn_cont = (bool(WORD_CONNECTOR_END_RE.search(a["_text"])) and not TERMINAL_RE.search(a["_text"])

@@ -39,10 +39,10 @@ try:
 except ImportError:  # pragma: no cover
     pytesseract = None  # type: ignore
 
-OCR_VERSION = "22"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
+OCR_VERSION = "23"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
 
 DEFAULT_BULLET_RE = re.compile(
-    r"^\s*(?:[•●▪■◦○‣·*\-–—]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\d+(?:\.\d+)+\.?)\s+"
+    r"^\s*(?:\*{1,3}\d{1,2}\)|[•●▪■◦○‣·*\-–—]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\d+(?:\.\d+)+\.?)\s+"
 )
 NOISE_RE = re.compile(r"^[\W_]+$")
 
@@ -549,6 +549,9 @@ def ink_bands(gray: "np.ndarray", box: tuple) -> list[tuple[int, int]]:
 LABEL_RE = re.compile(r"^\(?\d{1,2}[.)]$|^\(?[A-Za-z][.)]$")  # '1.' '(2)' 'a)' - 번호/기호 목록은 글에 포함
 
 
+FOOTNOTE_MARK_RE = re.compile(r"\*{1,3}\d{1,2}[)\]}]{0,2}")
+
+
 def is_junk_marker(t: str, conf: float = 100.0, nxt: str = "") -> bool:
     """줄 맨 앞의 글머리표 조각 또는 로고/아이콘을 글자로 잘못 읽은 것 (')' '}' '»' ':Q)' 'Q)' …).
     번호 목록('1.', 'a)')은 글의 일부이므로 해당 없음. 단 신뢰도가 낮은(70 미만) 짧은 기호 섞인 조각은 로고로 본다.
@@ -556,6 +559,8 @@ def is_junk_marker(t: str, conf: float = 100.0, nxt: str = "") -> bool:
     대문자로 시작하는 낱말 앞의 외톨이 소문자 한 글자(관사 a 제외)는 글머리표로 본다."""
     if len(t) > 4:
         return False
+    if FOOTNOTE_MARK_RE.fullmatch(t):
+        return False  # 각주 번호('*2)' '**4' '*8]')는 글의 일부 (떼면 각주 목록이 각주로 안 보여 일부만 번역됨 - 0028 Norgren)
     if len(t) == 1 and t.islower() and t != "a" and nxt[:1].isupper():
         return True
     alnum = sum(c.isalnum() for c in t)
@@ -606,6 +611,8 @@ def words_to_lines(words: list[Word], gap_factor: float) -> list[Line]:
             if len(ws) < 2 or ws[1].x0 - ws[0].x1 > 3.5 * max(ws[1].h, 1.0):
                 break
             w0 = ws[0]
+            if FOOTNOTE_MARK_RE.fullmatch(w0.text) and w0.text[-1:] in "]}":
+                w0.text = re.sub(r"[)\]}]+$", ")", w0.text)  # OCR 이 ')' 를 ']' 로 읽은 각주 번호('*8]') 바로잡기
             if is_junk_marker(w0.text, w0.conf, ws[1].text) or (marker and len(w0.text) <= 2 and w0.conf <= 60):
                 # 로고 상자 안에 들어 있는 작은 조각들(로고의 일부를 글자로 읽은 것)도 함께 뗀다
                 ws = [w for w in ws[1:] if not (w.x0 >= w0.x0 - 1 and w.x1 <= w0.x1 + 1 and w.h < 0.8 * w0.h)]
