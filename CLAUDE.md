@@ -20,5 +20,5 @@
   (모드: normal/chaos/credit/oldsdk/nostruct/auth/ssl). 번역 내용 대조: `python tools/check_translation.py 원본.pdf 결과.pdf`
 - 원본 ↔ 결과를 페이지별로 자동 대조: `python tools/check_layout.py 원본.pdf 결과.pdf --png 폴더`
 - 결과 `Translation_Log.xlsx` 의 **최종검사** 시트(그림/괘선/주석/링크/글꼴/겹침)가 모두 OK 인지 본다.
-- 코드를 고친 뒤에는 종류가 다른 문서(본문 위주 매뉴얼, 데이터시트 합본, 스캔 카탈로그)를 함께 다시 돌려
-  회귀가 없는지 확인한다.
+- **점검 범위: 사용자가 이번에 첨부한 문서에 한해, 지시한 항목만 점검한다.** (2026-12-11 사용자 지시)
+  예전에 받은 다른 문서 전체 회귀 시험(17종 일괄 실행)은 사용자가 요청할 때만 한다.
