@@ -3689,9 +3689,17 @@ def _vector_clamp_right(u, right: float, vec_rects: list) -> float:
     원문 폭보다 좁게는 줄이지 않는다. 그림 조각이 3개 이상 모인 곳만 그림으로 본다(글머리 기호·밑줄 한 개는 제외)."""
     if not vec_rects or right <= u.rect.x1 + 2:
         return right
-    y0, y1 = u.rect.y0, u.rect.y1 + 1.2 * max(u.size, 4.0)
+    # 그림 안의 지시 라벨(PACKING RING, (KEY 12) 등)·표 머리글은 대상이 아니다: 문장형 글(소문자 낱말 3개 이상)만.
+    if len(re.findall(r"\b[a-z]{2,}\b", u.text)) < 3:
+        return right
+    y0, y1 = u.rect.y0 + 0.5, u.rect.y1 - 0.5  # 이 글 줄 높이만 (아래 표·로고까지 보면 멀쩡한 글을 줄인다)
+    # 글 왼쪽에도 그림 조각이 붙어 있으면 그림 속 글(설명선 라벨)로 본다.
+    if sum(1 for r in vec_rects if r.x1 <= u.rect.x0 + 1 and r.x1 >= u.rect.x0 - 60
+           and r.y1 > y0 and r.y0 < y1) >= 3:
+        return right
+    # 글 끝에 바로 붙은 선(설명선 지시선)은 그림 시작이 아니다: 글 끝에서 4pt 이상 떨어진 조각만.
     xs = sorted(r.x0 for r in vec_rects
-                if r.x0 >= u.rect.x1 - 1 and r.x0 < right and r.y1 > y0 and r.y0 < y1)
+                if r.x0 >= u.rect.x1 + 4 and r.x0 < right and r.y1 > y0 and r.y0 < y1)
     if len(xs) < 3:
         return right
     x = xs[0]
@@ -3702,6 +3710,10 @@ def _vector_clamp_right(u, right: float, vec_rects: list) -> float:
                 break
         else:
             return right
+    # 그 묶음이 그림 크기여야 한다: 걸친 조각들을 합친 높이가 글자 2줄 이상 (윤곽선으로 그린 글자·작은 기호 제외)
+    grp = [r for r in vec_rects if x - 0.5 <= r.x0 <= x + 40 and r.y1 > y0 and r.y0 < y1]
+    if grp and max(r.y1 for r in grp) - min(r.y0 for r in grp) < 2.0 * max(u.size, 4.0):
+        return right
     return max(u.rect.x1, min(right, x - 3))
 
 
