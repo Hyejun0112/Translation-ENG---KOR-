@@ -414,6 +414,13 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     # 그림을 OCR 한 작은 라벨(도면 그림 속 글자)은 제목·문장 위주 판단에서 뺀다: 수가 많으면 글자 크기 중앙값이
     # 작아져 본문 줄('Refractory - General Arrangement VP-…')이 제목으로 잡히고 문장 비율도 낮아진다
     units_t = [u for u in units if getattr(u, "source", "") != "ocr-image"] or units
+    # 단, 쪽 본문이 통째로 그림(스캔한 도면·안전 지침 시트)이고 텍스트층은 머리말·꼬리말뿐이면 그림 글을 빼지 않는다
+    # (빼면 머리말만 보고 '번역' 으로 판단해 도면 시트의 회전 글·작은 라벨까지 번역되어 겹침 - Minebea PR 6130 EN-48~50)
+    if units_t is not units:
+        _H = page.rect.height
+        _body = [u for u in units_t if page.rect.y0 + 0.08 * _H < u.rect.y0 and u.rect.y1 < page.rect.y1 - 0.08 * _H]
+        if len(_body) < 2:
+            units_t = units
     title = REFERENCE_RE.sub(" ", page_title_text(page, units_t))
     head_title = " | ".join(title.split(" | ")[:3])  # 맨 위 제목 몇 줄만 ('Glossary' 쪽의 용어 'Certificate of …' 제외)
     dm = DOC_CONF_RE.search(head_title)
