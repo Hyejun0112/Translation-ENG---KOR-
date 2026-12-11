@@ -74,7 +74,8 @@ LANG_KO = {"it": "이탈리아어", "de": "독일어", "fr": "프랑스어", "es
 _ALLFO = set().union(*_FOREIGN_WORDS.values())
 _FOREIGN_APOS_RE = re.compile(r"(?i)\b(?:l|dell|all|dall|nell|sull|un|quest|d|qu|n|c|j|s)['’][a-zà-ü]")
 # 독일어 낱말 끝(합성어): Wartungsanleitung, Gleitringdichtung, Sicherheit, Genauigkeit, Gesellschaft
-_DE_SUFFIX_RE = re.compile(r"(?i)^[a-zäöüß]{4,}(?:ung|ungen|heit|keit|schaft)$")
+# 영어에도 쓰는 낱말(Fahrenheit 등)은 제외: 끝이 -heit 라도 독일어 근거가 아니다
+_DE_SUFFIX_RE = re.compile(r"(?i)^(?!fahrenheit$)[a-zäöüß]{4,}(?:ung|ungen|heit|keit|schaft)$")
 _IT_SUFFIX_RE = re.compile(r"(?i)^[a-zà-ü]{2,}(?:zione|zioni|mento|menti|ità|ibile|abile|issimo)$")
 # 영어 매뉴얼에 흔한 명사(끝소리가 a/i/o 인 것 포함): 외국어 판단에서 영어 쪽 근거로 센다
 _EN_WORDS |= {

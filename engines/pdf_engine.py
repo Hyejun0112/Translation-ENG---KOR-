@@ -14,6 +14,7 @@ pdf_engine.py - PDF 레이아웃 유지 텍스트 교체
 """
 from __future__ import annotations
 
+import copy
 import gzip
 import hashlib
 import inspect
@@ -1928,9 +1929,70 @@ def join_bullet_lines(d: dict) -> None:
             b["lines"] = [ln for ln in b["lines"] if ln.get("spans")]
 
 
-def extract_units(page, table_cells: Optional[list] = None) -> list[Unit]:
-    """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출."""
+def join_garbled_fragments(d: dict) -> int:
+    """글자깨짐 쪽: 같은 기준선에서 서로 겹치거나 맞닿은 줄 조각을 한 줄로 잇는다. 반환: 이은 수.
+    깨진 Type3 글꼴은 글자 폭이 모두 1em 으로 적혀 있어(실제 위치는 따로 지정) 글자 상자가 다음 조각과 겹치고,
+    한 줄이 5~7 조각으로 나뉜다(FHS 0057 SKF 선언서) → 조각마다 따로 번역돼 좁은 칸에 아주 작은 글씨로 들어간다.
+    글자 내용은 어차피 OCR 로 다시 읽으므로 위치만 잇는다. 떨어진 칸(간격 0.5em 넘음)은 잇지 않는다"""
+    items = []
+    for bi, b in enumerate(d.get("blocks", [])):
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            sp = [s for s in ln.get("spans", []) if s.get("text", "").strip()]
+            if not sp or tuple(round(v, 2) for v in ln.get("dir", (1, 0))) != (1.0, 0.0):
+                continue
+            items.append([bi, ln, sp[0]["origin"][1], max(s["size"] for s in sp)])
+    items.sort(key=lambda t: (round(t[2], 0), t[1]["bbox"][0]))
+    gone = set()
+    n = 0
+    for i, (bi, ln, oy, sz) in enumerate(items):
+        if id(ln) in gone:
+            continue
+        for bj, ln2, oy2, sz2 in items[i + 1:]:
+            if id(ln2) in gone:
+                continue
+            if abs(oy2 - oy) > 0.25 * max(sz, sz2) or abs(sz2 - sz) > 0.15 * sz:
+                continue
+            if ln2["bbox"][0] < ln["bbox"][0] or ln2["bbox"][0] > ln["bbox"][2] + 0.5 * sz:
+                continue
+            ln["spans"] = ln["spans"] + ln2["spans"]
+            ln["bbox"] = (ln["bbox"][0], min(ln["bbox"][1], ln2["bbox"][1]),
+                          max(ln["bbox"][2], ln2["bbox"][2]), max(ln["bbox"][3], ln2["bbox"][3]))
+            gone.add(id(ln2))
+            n += 1
+    if gone:
+        for b in d.get("blocks", []):
+            if b.get("type") == 0:
+                b["lines"] = [ln for ln in b.get("lines", []) if id(ln) not in gone]
+        d["blocks"] = [b for b in d.get("blocks", []) if b.get("type") != 0 or b.get("lines")]
+    # 한 줄 안에서 서로 겹친 같은 글꼴 조각(1em 글자 폭 때문)도 한 조각으로: 겹친 조각은 뒤에서 따로 끊겨
+    # 'Tab' + 'le of contents' 처럼 낱말 중간이 갈라진다
+    for b in d.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            out = []
+            for sp in ln.get("spans", []):
+                pv = out[-1] if out else None
+                if (pv is not None and pv.get("font") == sp.get("font") and abs(pv["size"] - sp["size"]) < 0.1
+                        and pv.get("flags") == sp.get("flags") and pv.get("color") == sp.get("color")
+                        and sp["bbox"][0] <= pv["bbox"][2] + 0.5 * sp["size"]):
+                    pv["text"] = pv["text"] + sp["text"]
+                    pv["bbox"] = (min(pv["bbox"][0], sp["bbox"][0]), min(pv["bbox"][1], sp["bbox"][1]),
+                                  max(pv["bbox"][2], sp["bbox"][2]), max(pv["bbox"][3], sp["bbox"][3]))
+                    n += 1
+                    continue
+                out.append(dict(sp))
+            ln["spans"] = out
+    return n
+
+
+def extract_units(page, table_cells: Optional[list] = None, garbled: bool = False) -> list[Unit]:
+    """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출. garbled: 글자깨짐 쪽(줄 조각 잇기)"""
     d = page.get_text("dict", flags=TEXT_FLAGS)
+    if garbled:
+        join_garbled_fragments(d)
     join_char_lines(page, d)
     drop_hidden_spans(page, d)
     split_space_runs(page, d)
@@ -3162,36 +3224,421 @@ def run_ocr_jobs(doc, jobs: list, ocr, cache: Cache, fhash: str, cfg: Config, la
     return results
 
 
-def assign_ocr_words(units: list[Unit], words: list) -> None:
-    """글자깨짐 페이지: OCR 단어를 원본 텍스트 상자(Unit)에 넣어 글자 내용을 교체한다."""
-    rects = [(fitz.Rect(w.rect), w) for w in words]
+_T3_NUM_RE = re.compile(rb"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_T3_TOK_RE = re.compile(rb"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[A-Za-z*'\"]+|\[|\]|<<|>>|/[^\s/\[\]<>()]+")
+
+
+def _type3_glyph_box(stream: bytes) -> Optional[tuple]:
+    """Type3 글자 그리기 명령에서 실제로 그린 모양의 상자(글자 공간). 그림(BI/Do)이 들어 있으면 None, 빈 글자는 ()"""
+    if b" BI" in stream or b"\nBI" in stream or b" Do" in stream or b"\nDo" in stream:
+        return None
+    ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    stack = []
+    ops = []
+    xs, ys = [], []
+
+    def put(x, y):
+        a, b, c, d, e, f = ctm
+        xs.append(a * x + c * y + e)
+        ys.append(b * x + d * y + f)
+
+    for tok in _T3_TOK_RE.findall(stream):
+        if _T3_NUM_RE.fullmatch(tok):
+            ops.append(float(tok))
+            continue
+        op = tok
+        if op == b"q":
+            stack.append(list(ctm))
+        elif op == b"Q":
+            if stack:
+                ctm = stack.pop()
+        elif op == b"cm" and len(ops) >= 6:
+            a2, b2, c2, d2, e2, f2 = ops[-6:]
+            a, b, c, d, e, f = ctm
+            ctm = [a2 * a + b2 * c, a2 * b + b2 * d, c2 * a + d2 * c, c2 * b + d2 * d,
+                   e2 * a + f2 * c + e, e2 * b + f2 * d + f]
+        elif op in (b"m", b"l") and len(ops) >= 2:
+            put(ops[-2], ops[-1])
+        elif op == b"c" and len(ops) >= 6:
+            for k in range(0, 6, 2):
+                put(ops[-6 + k], ops[-5 + k])
+        elif op in (b"v", b"y") and len(ops) >= 4:
+            for k in range(0, 4, 2):
+                put(ops[-4 + k], ops[-3 + k])
+        elif op == b"re" and len(ops) >= 4:
+            x, y, w, h = ops[-4:]
+            put(x, y)
+            put(x + w, y + h)
+        ops = []
+    if not xs:
+        return ()  # 그린 것이 없는 글자(빈칸)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def fix_type3_font_bbox(doc) -> int:
+    """글자 상자(FontBBox·d1)가 실제 글자 모양보다 훨씬 큰 Type3 글꼴을 실제 크기로 바로잡는다. 반환: 고친 글꼴 수.
+    FHS 0057 SKF 선언서 쪽의 'T2' 글꼴: FontBBox [-10 -10 10 10] (글자 크기의 20배), 실제 글자는 0~1 안.
+    그대로 두면 (1) 줄 상자가 위아래 여러 줄을 덮어 글자깨짐 OCR 낱말이 뒤섞이고 번역문이 겹쳐 쌓이며,
+    (2) 한 줄을 지울 때(redaction) MuPDF 가 이 큰 상자로 판단해 위아래 줄의 글자(표준 번호 표, 형식 값)까지 지운다.
+    보이는 모양은 그대로다(실제로 그린 모양을 모두 담는 상자 + 여유 10%). 이미 정상인 글꼴은 건드리지 않는다"""
+    fixed = 0
+    try:
+        n = doc.xref_length()
+    except Exception:  # noqa: BLE001
+        return 0
+    for x in range(1, n):
+        try:
+            if doc.xref_get_key(x, "Subtype") != ("name", "/Type3"):
+                continue
+            t, bb = doc.xref_get_key(x, "FontBBox")
+            if t != "array":
+                continue
+            fb = [float(v) for v in bb.strip("[]").split()]
+            if len(fb) != 4:
+                continue
+            t, fm = doc.xref_get_key(x, "FontMatrix")
+            m = [float(v) for v in fm.strip("[]").split()] if t == "array" else [0.001, 0, 0, 0.001, 0, 0]
+            em = abs(m[3]) or 0.001  # 글자 공간 1 단위 = 글자 크기 × em
+            if (fb[3] - fb[1]) * em <= 3.0:
+                continue  # 정상 (높이가 글자 크기의 3배 이하)
+            t, cp = doc.xref_get_key(x, "CharProcs")
+            if t == "xref":
+                cp_xref = int(cp.split()[0])
+                cp_obj = doc.xref_object(cp_xref)
+            elif t == "dict":
+                cp_obj = cp
+            else:
+                continue
+            procs = [int(v) for v in re.findall(r"(\d+) 0 R", cp_obj)]
+            boxes = {}
+            ok = bool(procs)
+            for px in procs:
+                st = doc.xref_stream(px)
+                if not st:
+                    continue
+                gb = _type3_glyph_box(st)
+                if gb is None:
+                    ok = False
+                    break
+                boxes[px] = (st, gb)
+            drawn = [b[1] for b in boxes.values() if b[1]]
+            if not ok or not drawn:
+                continue
+            x0 = min(b[0] for b in drawn)
+            y0 = min(b[1] for b in drawn)
+            x1 = max(b[2] for b in drawn)
+            y1 = max(b[3] for b in drawn)
+            if (y1 - y0) * em > 3.0 or y1 <= y0:
+                continue  # 실제 글자도 큼 → 손대지 않음
+            mx, my = 0.1 * (x1 - x0), 0.1 * (y1 - y0)
+            nb = [x0 - mx, y0 - my, x1 + mx, y1 + my]
+            for px, (st, gb) in boxes.items():
+                # 'wx 0 llx lly urx ury d1' 의 상자만 실제 상자로 (d0 글자는 그대로)
+                new = re.sub(rb"^(\s*[-+\d.]+\s+[-+\d.]+\s+)[-+\d.]+\s+[-+\d.]+\s+[-+\d.]+\s+[-+\d.]+(\s+d1)",
+                             lambda mm: mm.group(1) + (" ".join(f"{v:.4f}" for v in nb)).encode() + mm.group(2),
+                             st, count=1)
+                if new != st:
+                    doc.update_stream(px, new)
+            doc.xref_set_key(x, "FontBBox", "[" + " ".join(f"{v:.4f}" for v in nb) + "]")
+            fixed += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return fixed
+
+
+def clean_font_rects(page) -> tuple[list, list]:
+    """글자깨짐 쪽에서 (멀쩡한 글꼴 글자 상자들, 깨진 Type3 글꼴 글자 상자들). 깨진 쪽 위에 따로 찍힌
+    쪽 번호 도장('354/4437', Arial) 같은 멀쩡한 글자는 OCR 로 바꾸지 않고 원래 글자 그대로 둔다"""
+    try:
+        t3 = {f[3] for f in page.get_fonts() if f[2] == "Type3"}
+        tr = page.get_texttrace()
+    except Exception:  # noqa: BLE001
+        return [], []
+    clean, bad = [], []
+    for t in tr:
+        if not t.get("chars"):
+            continue
+        r = fitz.Rect(t["bbox"])
+        (bad if t.get("font") in t3 else clean).append(r)
+    return clean, bad
+
+
+def clean_char_boxes(page) -> list:
+    """글자깨짐 쪽에서 멀쩡한 글꼴(Type3 이 아닌)로 찍힌 글자 하나하나의 상자 (쪽 번호 도장 '352/4437' 등).
+    깨진 글꼴 문구를 지울 때 이 글자는 피한다 (머리글 끝 'B' 에 걸친 도장의 '3' 이 같이 지워지지 않게)"""
+    try:
+        t3 = {f[3] for f in page.get_fonts() if f[2] == "Type3"}
+        if not t3:
+            return []
+        out = []
+        for t in page.get_texttrace():
+            if t.get("font") in t3:
+                continue
+            for ch in t.get("chars") or ():
+                if len(ch) >= 4 and chr(ch[0]).strip():
+                    r = fitz.Rect(ch[3])
+                    if not r.is_empty:
+                        out.append(r)
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _split_around(r, lr, keep: list) -> list:
+    """지우기 상자 r 을 지키는 글자 상자들(keep)과 겹치지 않게 나눈다. lr = 원문 줄 상자.
+    줄 밖(왼쪽·오른쪽)에 중심이 있는 글자 → 그 쪽 끝을 줄인다.
+    줄 위·아래로 삐져나온 글자(위첨자처럼 찍힌 도장) → 그 글자 폭만큼은 위·아래를 깎은 조각으로 지운다."""
+    pieces = [fitz.Rect(r)]
+    for c in keep:
+        if not c.intersects(r):
+            continue
+        cx, cy = (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2
+        out = []
+        for p in pieces:
+            if not c.intersects(p):
+                out.append(p)
+                continue
+            if cx > lr.x1 - 0.1:
+                out.append(fitz.Rect(p.x0, p.y0, min(p.x1, c.x0 - 0.1), p.y1))
+            elif cx < lr.x0 + 0.1:
+                out.append(fitz.Rect(max(p.x0, c.x1 + 0.1), p.y0, p.x1, p.y1))
+            elif cy < lr.y0 + 0.2 * lr.height or cy > lr.y1 - 0.2 * lr.height:
+                above = cy < (lr.y0 + lr.y1) / 2
+                out.append(fitz.Rect(p.x0, p.y0, min(p.x1, c.x0 - 0.1), p.y1))
+                out.append(fitz.Rect(max(p.x0, c.x1 + 0.1), p.y0, p.x1, p.y1))
+                mid = (fitz.Rect(max(p.x0, c.x0 - 0.1), max(p.y0, c.y1 + 0.1), min(p.x1, c.x1 + 0.1), p.y1) if above
+                       else fitz.Rect(max(p.x0, c.x0 - 0.1), p.y0, min(p.x1, c.x1 + 0.1), min(p.y1, c.y0 - 0.1)))
+                out.append(mid)
+            else:
+                out.append(p)  # 줄 한가운데 있는 멀쩡한 글자는 이 줄의 글자다: 그대로 지운다
+        pieces = [p for p in out if not p.is_empty and p.width > 0.05 and p.height > 0.05]
+    return pieces
+
+
+def assign_ocr_words(units: list[Unit], words: list, page=None) -> None:
+    """글자깨짐 페이지: OCR 단어를 원본 텍스트 상자(Unit)에 넣어 글자 내용을 교체한다.
+    page 를 주면 멀쩡한 글꼴로 적힌 문구(쪽 번호 도장 등)는 원래 글자를 그대로 두고, 그 글자와 붙어 읽힌
+    OCR 낱말('notice354/4437')에서는 그 글자를 뺀다"""
+    if page is not None:
+        good, bad = clean_font_rects(page)
+        if good and bad:
+            # 멀쩡한 글자(쪽 번호 도장)에 걸친 OCR 낱말은 그 글자 자리만큼 잘라낸다 ('notic@54/4437' → 'notic')
+            for w in words:
+                wr = fitz.Rect(w.rect)
+                for r in good:
+                    if not wr.intersects(r) or wr.width <= 0:
+                        continue
+                    if min(wr.y1, r.y1) - max(wr.y0, r.y0) < 0.4 * min(wr.height, r.height):
+                        continue
+                    n = len(w.text)
+                    if r.x0 <= wr.x0 + 0.5 and r.x1 >= wr.x1 - 0.5:
+                        w.text = ""
+                    elif r.x0 > wr.x0 + 0.5 and r.x1 >= wr.x1 - 0.5:  # 도장이 낱말 오른쪽을 덮음
+                        k = int(round(n * (r.x0 - wr.x0) / wr.width))
+                        w.text = w.text[:k].rstrip("@©®")
+                        wr.x1 = r.x0
+                    elif r.x0 <= wr.x0 + 0.5 and r.x1 < wr.x1 - 0.5:  # 왼쪽을 덮음
+                        k = int(round(n * (wr.x1 - r.x1) / wr.width))
+                        w.text = w.text[n - k:].lstrip("@©®") if k else ""
+                        wr.x0 = r.x1
+                    w.rect = tuple(wr) if isinstance(w.rect, tuple) else wr
+                    if not w.text:
+                        break
+            words = [w for w in words if w.text]
+            keep = []
+            for u in units:
+                ur = fitz.Rect(u.rect)
+                a = max(abs(ur), 1e-6)
+                g = sum(abs(ur & r) for r in good if ur.intersects(r))
+                bd = sum(abs(ur & r) for r in bad if ur.intersects(r))
+                if g >= 0.5 * a and bd < 0.1 * a and re.search(r"[A-Za-z0-9]{2,}", u.text or ""):
+                    keep.append(u)
+            if keep:
+                kept = [(fitz.Rect(u.rect), u.text.strip()) for u in keep]
+                for w in words:
+                    wr = fitz.Rect(w.rect)
+                    for r, t in kept:
+                        if len(t) >= 3 and t in w.text and wr.intersects(r):
+                            w.text = w.text.replace(t, " ").strip()
+                words = [w for w in words if w.text]
+                units = [u for u in units if u not in keep]
+    # 낱말 하나는 한 문구에만 넣는다: 낱말 가운데를 품은 원문 줄 가운데 가장 작은 줄의 문구.
+    # (목차처럼 번호 열·제목 열이 따로 묶여 문구 상자끼리 겹치면, 상자 기준으로는 같은 낱말이 두 문구에
+    #  함께 들어가 번역문이 겹쳐 찍힌다 - FHS 0057 SKF 목차 '4.7 Processing …')
+    owned: dict[int, list] = {id(u): [] for u in units}
+    for w in words:
+        wr = fitz.Rect(w.rect)
+        c = fitz.Point((wr.x0 + wr.x1) / 2, (wr.y0 + wr.y1) / 2)
+        best = None
+        for u in units:
+            for k, ln in enumerate(u.lines or [(u.rect.x0, u.rect.y0, u.rect.x1, u.rect.y1)]):
+                lr = fitz.Rect(ln[:4]) + (-1.5, -1.5, 1.5, 1.5)
+                if not lr.contains(c):
+                    continue
+                # 위아래 줄 상자가 살짝 겹치면 낱말 높이 가운데가 가장 가까운 줄, 같으면 작은 줄
+                key = abs((lr.y0 + lr.y1) / 2 - c.y) + 1e-5 * abs(lr)
+                if best is None or key < best[0]:
+                    best = (key, u, k)
+        if best is None:
+            for u in units:
+                box = fitz.Rect(u.rect) + (-1.5, -1.5, 1.5, 1.5)
+                if box.contains(c) and (best is None or abs(box) < best[0]):
+                    lns = u.lines or [(u.rect.x0, u.rect.y0, u.rect.x1, u.rect.y1)]
+                    k = min(range(len(lns)), key=lambda i: abs((lns[i][1] + lns[i][3]) / 2 - c.y))
+                    best = (abs(box), u, k)
+        if best is not None:
+            owned[id(best[1])].append((best[2], w))
     for u in units:
-        box = fitz.Rect(u.rect) + (-1.5, -1.5, 1.5, 1.5)
-        inside = [w for r, w in rects if box.contains(fitz.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))]
+        inside = [w for _, w in owned[id(u)]]
         if not inside:
             u.text = ""  # 인식된 글자 없음 → 번역하지 않고 원본 그대로
             continue
-        inside.sort(key=lambda w: ((w.rect[1] + w.rect[3]) / 2, w.rect[0]))
-        lines: list[list] = []
-        for w in inside:
-            cy = (w.rect[1] + w.rect[3]) / 2
-            h = max(1.0, w.rect[3] - w.rect[1])
-            if lines and abs(cy - (lines[-1][-1].rect[1] + lines[-1][-1].rect[3]) / 2) < 0.5 * h:
-                lines[-1].append(w)
-            else:
-                lines.append([w])
-        text = ""
-        for ln in lines:
-            t = " ".join(w.text for w in sorted(ln, key=lambda w: w.rect[0]))
-            if text.endswith("-") and len(text) > 2 and text[-2].isalpha() and t[:1].islower():
-                text = text[:-1] + t
-            else:
-                text = (text + " " + t).strip()
-        u.text = clean_text(text)
+        u._line_texts = {}  # 원문 줄 번호 → 그 줄의 OCR 글 (목차 항목 나누기용)
+        u._line_words = {}
+        for k in sorted({k for k, _ in owned[id(u)]}):
+            u._line_words[k] = sorted((w for kk, w in owned[id(u)] if kk == k), key=lambda w: w.rect[0])
+            u._line_texts[k] = _join_ocr_rows(u._line_words[k])
+        u.text = clean_text(_join_ocr_rows(inside))
+        if not re.search(r"[A-Za-z]{2,}", u.text):
+            # 번호·기호뿐인 문구: 원래 글자 모양은 멀쩡하다 → OCR 글('4.7' → '4./')로 바꿔 쓰지 않고 원본 그대로
+            u.scope_keep = "글자깨짐 쪽의 번호·기호 → 원본 글자 그대로"
         u.conf = sum(w.conf for w in inside) / len(inside)
         u.source = "native-ocr"
         if u.conf < 80:
             u.notes.append(f"OCR_LOW_CONF({u.conf:.0f}) 원문 확인")
+
+
+def _join_ocr_rows(ws: list) -> str:
+    """OCR 낱말들을 위→아래 행, 행 안에서 왼쪽→오른쪽으로 이어 붙인다 (줄끝 하이픈 낱말은 붙임)."""
+    ws = sorted(ws, key=lambda w: ((w.rect[1] + w.rect[3]) / 2, w.rect[0]))
+    rows: list[list] = []
+    for w in ws:
+        cy = (w.rect[1] + w.rect[3]) / 2
+        h = max(1.0, w.rect[3] - w.rect[1])
+        if rows and abs(cy - (rows[-1][-1].rect[1] + rows[-1][-1].rect[3]) / 2) < 0.5 * h:
+            rows[-1].append(w)
+        else:
+            rows.append([w])
+    text = ""
+    for ln in rows:
+        t = " ".join(w.text for w in sorted(ln, key=lambda w: w.rect[0]))
+        if text.endswith("-") and len(text) > 2 and text[-2].isalpha() and t[:1].islower():
+            text = text[:-1] + t
+        else:
+            text = (text + " " + t).strip()
+    return text
+
+
+_TOC_NUM_ONLY_RE = re.compile(r"^(?=.*\d)[\d./,:;|]{1,9}$")  # 장 번호만 ('4.7', OCR 이 잘못 읽은 '4./' 포함)
+_TOC_START_RE = re.compile(r"^(?=.*\d)[\d./,:;|]{1,9}(?:\s|$)")
+_TOC_PAGE_END_RE = re.compile(r"[A-Za-z)\]][^\w\s]{0,3}(?:(?:\s*[.·…,:])+\s*|\s+)(\d{1,3})$")
+
+
+def _set_toc_lines(v: Unit, lines: list) -> None:
+    """나눈·합친 목차 문구의 줄과 그에 딸린 값(상자, 첫 줄 기준선, 마지막 줄 끝)을 다시 맞춘다."""
+    v.lines = list(lines)
+    r = fitz.Rect(lines[0][:4])
+    for ln in lines[1:]:
+        r |= fitz.Rect(ln[:4])
+    v.rect = r
+    if len(lines[0]) >= 5:
+        v.origin_y = lines[0][4]
+    v.last_x1 = lines[-1][2]
+    v.hang, v.first_w, v.segs, v.obstacles = 0.0, 0.0, [], []
+
+
+def split_garbled_toc(units: list[Unit], page_rect) -> list[Unit]:
+    """글자깨짐 쪽의 목차: 원문 글자로는 항목을 못 가르므로(글자가 엉터리) 여러 목차 항목·번호가 한 문구로
+    묶인다('4.7 … 33 4.7.1 … 33 4.7.2 … 33') → 한 상자에 작은 글씨로 몰리고 이웃 문구와 겹친다.
+    OCR 로 읽은 줄 글을 보고 항목마다 나눈다: 장 번호로 시작하는 줄, 쪽번호로 끝난 줄 다음, 번호만 있는 줄 다음.
+    번호 열과 따로 묶인 둘째 줄('and monitoring of the pump …… 33')은 바로 위 제목 줄 문구에 붙인다.
+    점선은 OCR 이 몇 개만 읽거나 빼먹는다 → 목차 항목이면 점선 목차 꼴로 맞춰 렌더링이 점선을 다시 채우게 한다."""
+    texts = [t for u in units for t in (getattr(u, "_line_texts", None) or {}).values()]
+    if sum(1 for t in texts if _TOC_PAGE_END_RE.search(t)) < 5:
+        return units
+    out: list[Unit] = []
+    for u in units:
+        lt = getattr(u, "_line_texts", None) or {}
+        lns = u.lines or []
+        if len(lns) < 2 or len(lt) < 2:
+            out.append(u)
+            continue
+        groups: list[list[int]] = []
+        for k in range(len(lns)):
+            t = lt.get(k, "")
+            prev = " ".join(lt.get(i, "") for i in groups[-1]).strip() if groups else ""
+            if (not groups or (t and _TOC_START_RE.match(t)) or _TOC_PAGE_END_RE.search(prev)
+                    or _TOC_NUM_ONLY_RE.match(prev)):
+                groups.append([k])
+            else:
+                groups[-1].append(k)
+        if len(groups) < 2:
+            out.append(u)
+            continue
+        lw = getattr(u, "_line_words", None) or {}
+        for g in groups:
+            v = copy.copy(u)
+            _set_toc_lines(v, [lns[k] for k in g])
+            v.notes = list(u.notes)
+            v._line_texts = {i: lt[k] for i, k in enumerate(g) if k in lt}
+            v._line_words = {i: lw[k] for i, k in enumerate(g) if k in lw}
+            v.text = clean_text(" ".join(lt.get(k, "") for k in g).strip())
+            if not re.search(r"[A-Za-z]{2,}", v.text):
+                v.scope_keep = "글자깨짐 쪽의 번호·기호 → 원본 글자 그대로"
+            out.append(v)
+    # 장 번호와 제목이 한 줄로 묶인 항목('4.7.1   Visualization …'): 번호는 원본 글자 그대로 두고 제목만 번역
+    # (번호까지 번역문에 넣으면 제목 열이 번호 폭만큼 어긋나고 번호를 OCR 글로 바꿔 쓰게 된다)
+    nums: list[Unit] = []
+    for v in out:
+        ws = (getattr(v, "_line_words", None) or {}).get(0) or []
+        if len(ws) < 2 or not v.lines or not _TOC_NUM_ONLY_RE.match(ws[0].text):
+            continue
+        size = max(v.size or 0, 1.0)
+        nx1, tx0 = ws[0].rect[2], ws[1].rect[0]
+        if tx0 - nx1 < 0.8 * size:
+            continue
+        l0 = v.lines[0]
+        n = copy.copy(v)
+        _set_toc_lines(n, [(l0[0], l0[1], nx1 + 0.5, l0[3]) + tuple(l0[4:])])
+        n.text = ws[0].text
+        n.notes = list(v.notes)
+        n._line_texts, n._line_words = {0: ws[0].text}, {0: ws[:1]}
+        n.scope_keep = "글자깨짐 쪽의 번호·기호 → 원본 글자 그대로"
+        nums.append(n)
+        _set_toc_lines(v, [(tx0 - 0.5, l0[1], l0[2], l0[3]) + tuple(l0[4:])] + list(v.lines[1:]))
+        v._line_words = dict(v._line_words)
+        v._line_words[0] = ws[1:]
+        v._line_texts = dict(v._line_texts)
+        v._line_texts[0] = _join_ocr_rows(ws[1:])
+        v.text = clean_text(" ".join(v._line_texts.get(i, "") for i in range(len(v.lines))).strip())
+    out += nums
+    # 번호 열과 따로 묶인 이어지는 줄 → 바로 위 제목 줄 문구에 붙인다
+    merged = set()
+    for v in out:
+        if id(v) in merged or not v.text or _TOC_START_RE.match(v.text) or len(v.lines or []) != 1:
+            continue
+        l0 = fitz.Rect(v.lines[0][:4])
+        size = max(v.size or 0, 1.0)
+        for w in out:
+            if w is v or id(w) in merged or not w.text or not w.lines or _TOC_PAGE_END_RE.search(w.text):
+                continue
+            lw = fitz.Rect(w.lines[-1][:4])
+            if abs(lw.x0 - l0.x0) <= 2 and 0 <= l0.y0 - lw.y1 <= 0.6 * size and abs((w.size or 0) - (v.size or 0)) <= 0.15 * size:
+                _set_toc_lines(w, list(w.lines) + list(v.lines))
+                w.text = clean_text(w.text + " " + v.text)
+                merged.add(id(v))
+                break
+    out = [v for v in out if id(v) not in merged]
+    for v in out:  # 점선 목차 꼴로 맞춤 (넓은 줄의 '제목 … 33' 만)
+        m = _TOC_PAGE_END_RE.search(v.text)
+        if not m or not v.lines:
+            continue
+        last = fitz.Rect(v.lines[-1][:4])
+        if last.width < 15 * max(v.size or 0, 1.0):
+            continue
+        head = re.sub(r"(?:\s*[.·…,:])+\s*$", "", v.text[:m.start(1)]).rstrip()
+        v.text = head + " " + "." * 8 + " " + m.group(1)
+    return out
 
 
 def mark_ocr_logos(units: list[Unit], page_rect) -> None:
@@ -4750,6 +5197,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         page_words = []
     vclips: dict[int, list] = {}  # 문구별 줄마다 (위 한계, 아래 한계): 2차 지우기도 같은 한계를 지킨다
     page_chars = None  # 글자 단위 상자 (필요할 때만 읽음)
+    clean_chars = None  # 글자깨짐 쪽의 멀쩡한 글꼴 글자 상자 (필요할 때만 읽음)
     for u in todo:
         if not u.ocr:
             # 문구 전체 상자가 아니라 '원문 줄마다, 글자가 실제로 찍힌 영역'만 지운다
@@ -4799,10 +5247,18 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
                             r.x1 = min(r.x1, wr.x0 - 0.1)
                         else:
                             r.x0 = max(r.x0, wr.x1 + 0.1)
-                if r.is_empty:
-                    continue
-                page.add_redact_annot(r, fill=(1, 1, 1) if cfg.whiteout else False)
-                n_redact += 1
+                pieces = [r]
+                if u.source == "native-ocr" and not u.rotated:
+                    # 글자깨짐 쪽: 깨진 글꼴 줄에 걸친 멀쩡한 글꼴 글자(머리글 끝 'B' 위에 걸친 쪽 번호 도장의 '3')는
+                    # 지우지 않는다. 지우기는 글자 상자가 조금만 겹쳐도 지우므로, 그 글자 자리만 비켜서 나눠 지운다
+                    if clean_chars is None:
+                        clean_chars = clean_char_boxes(page)
+                    pieces = _split_around(r, fitz.Rect(ln[:4]), clean_chars)
+                for pr in pieces:
+                    if pr.is_empty:
+                        continue
+                    page.add_redact_annot(pr, fill=(1, 1, 1) if cfg.whiteout else False)
+                    n_redact += 1
         elif has_text_layer and u.source == "ocr-page":
             page.add_redact_annot(fitz.Rect(u.rect) + (-1, -1, 1, 1), fill=False)
             n_redact += 1
@@ -5047,7 +5503,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 86  # 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 88  # 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -5229,6 +5685,9 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     반환: (units, {pno: page_class}, n_figure_regions, {pno: (번역여부, 사유)})"""
     pages = cfg.pages if cfg.pages is not None else list(range(len(doc)))
     load_scope_keywords()
+    n_t3 = fix_type3_font_bbox(doc)  # 엉터리 글자 상자 글꼴 바로잡기 (추출·지우기 모두에 영향 → 캐시 사용 전에)
+    if n_t3:
+        print(f"  [{label}] 글자 상자가 엉터리인 글꼴 {n_t3}개 바로잡음 (글자깨짐 쪽 줄 구분·지우기용, 보이는 모양은 그대로)")
     ocr_ok = bool(ocr is not None and ocr.available and cfg.ocr_mode != "off" and cache is not None)
     # 분석 도중 네이티브 크래시로 죽었던 페이지는 건너뛴다(원문 유지). 지난 실행이 특정
     # 페이지 분석 중에 죽었으면, 그 페이지를 '건너뛸 페이지'로 등록한다 → 재실행이 또
@@ -5299,8 +5758,11 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             continue
         if cls == "garbled":
             # 글자깨짐 페이지: 글자 위치/크기/굵기는 PDF 원본 그대로, 글자 내용만 OCR로 읽는다
+            # 깨진 글꼴은 글자 높이(ascender/descender)도 엉터리인 경우가 많다(FHS 0057 SKF 선언서 'T2' 글꼴:
+            # ±10 = 글자 크기의 20배) → 줄 상자가 위아래 여러 줄을 덮어 OCR 낱말이 뒤섞이고 번역문이 겹친다
+            # (그런 글꼴의 글자 상자는 prepare_units 첫머리의 fix_type3_font_bbox 가 실제 글자 모양 크기로 바로잡는다)
             try:
-                units = extract_units(page)
+                units = extract_units(page, garbled=True)
             except Exception as e:  # noqa: BLE001
                 print(f"  ! p.{pno + 1} 추출 실패: {e}", file=sys.stderr)
                 units = []
@@ -5408,7 +5870,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 res[i] = []
         for i, (pno, mode, clip, excl) in enumerate(jobs):
             if mode == "words":
-                assign_ocr_words(per_page.get(pno, []), res.get(i, []))
+                assign_ocr_words(per_page.get(pno, []), res.get(i, []), doc[pno])
+                per_page[pno] = split_garbled_toc(per_page.get(pno, []), doc[pno].rect)
                 continue
             for b in res.get(i, []):
                 # 신뢰도가 낮은 짧은 조각(그림·로고·괘선을 글자로 잘못 읽은 것)은 버린다
