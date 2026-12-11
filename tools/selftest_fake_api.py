@@ -38,9 +38,17 @@ def ko_of(t):
     def rep(m):
         w = m.group(0); h = int(hashlib.md5(w.lower().encode()).hexdigest(), 16)
         return "".join(SYL[(h >> (5 * k)) % len(SYL)] for k in range(max(1, round(len(w) * 0.5))))
+    # 번역 요청 규칙 12 흉내: 영어가 없는 문구는 그대로, 섞인 문구는 외국어 낱말을 그대로 둔다
+    from engines.lang_engine import WORD_RE, _is_foreign, foreign_words
+    if _is_foreign(re.sub(r"\[\[K\d+\]\]", " ", t)):
+        return t
+    keep = set(foreign_words(t))
+    def rep2(m):
+        w = m.group(0)
+        return w if (w in keep or len(w) < 2 or not re.search(r"[A-Za-z]", w)) else rep(m)
     parts = re.split(r"(\[\[K\d+\]\])", t)
     last = max((i for i, p in enumerate(parts) if p.startswith("[[K")), default=-1)
-    return "".join(p + ("을(를)" if i == last else "") if p.startswith("[[K") else re.sub(r"[A-Za-z]{2,}", rep, p) for i, p in enumerate(parts))
+    return "".join(p + ("을(를)" if i == last else "") if p.startswith("[[K") else WORD_RE.sub(rep2, p) for i, p in enumerate(parts))
 class Stats:
     lock = threading.Lock(); calls = 0; items = 0; kinds = {}
 def bump(k):

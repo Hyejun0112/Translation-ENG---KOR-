@@ -695,88 +695,11 @@ def _row_label(units: list, r, size: float) -> bool:
                and o.text.rstrip().endswith(":") and len(o.text) <= 60 for o in units)
 
 
-# ─── 영어가 아닌 글(이탈리아어·독일어·프랑스어·스페인어) 원문 유지 ─────────────────────────
-# 2개 국어 매뉴얼(영어 | 이탈리아어 나란히, 0023-0032 Valvosider)에서 이탈리아어 단까지 번역하면 같은 내용이
-# 두 번 나오고, 양쪽 정렬로 낱말 사이가 벌어진 줄은 낱말마다 쪼개져 번역돼 조각이 흩어진다 → 영어만 번역
-_EN_WORDS = {
-    "the", "and", "of", "to", "is", "are", "be", "must", "with", "for", "this", "that", "from", "by", "all",
-    "before", "after", "should", "will", "can", "not", "it", "its", "which", "when", "into", "been", "has", "have",
-    "at", "as", "or", "on", "any", "such", "these", "those", "during", "between", "valve", "valves", "pressure",
-    "installation", "maintenance", "operation", "instructions", "manual", "directive", "user", "if", "may",
-    "only", "where", "each", "other", "than", "also", "their", "they", "you", "your", "do", "does", "out",
-}
-_FOREIGN_WORDS = {
-    "it": {"il", "lo", "gli", "di", "del", "della", "delle", "dei", "degli", "dello", "che", "sono", "è", "essere",
-           "deve", "devono", "una", "uno", "nel", "nella", "nelle", "negli", "alla", "alle", "ai", "agli", "dal",
-           "dalla", "dalle", "sul", "sulla", "sulle", "prima", "dopo", "tutte", "tutti", "tutto", "questo", "questa",
-           "quando", "ed", "anche", "sia", "ogni", "valvola", "valvole", "installazione", "manutenzione",
-           "istruzioni", "funzionamento", "direttiva", "pressione", "più", "possono", "viene", "vengono", "tra",
-           "oppure", "ovvero", "eventuali", "ecc", "utilizzatore", "impianto", "esplosioni", "protezione",
-           "prevenzione", "manuale", "uso", "garanzia", "avvertenze", "attenzione", "pericolo", "tenuta"},
-    "de": {"der", "das", "und", "ist", "mit", "für", "von", "zu", "den", "dem", "des", "nicht", "auf", "werden",
-           "wird", "eine", "einer", "ein", "sind", "bei", "oder", "aus", "nach", "durch", "müssen", "muss", "können",
-           "sowie", "über", "unter", "zwischen", "betriebsanleitung", "ventil", "armatur", "druck"},
-    "fr": {"les", "des", "du", "et", "est", "une", "avec", "dans", "sont", "être", "doit", "doivent", "cette",
-           "aux", "ne", "pas", "qui", "que", "lors", "vanne", "vannes", "sécurité", "entretien"},
-    "es": {"el", "los", "las", "del", "es", "con", "para", "una", "por", "que", "debe", "deben", "se", "como",
-           "válvula", "válvulas", "instalación", "mantenimiento", "presión"},
-}
-_FOREIGN_APOS_RE = re.compile(r"(?i)\b(?:l|dell|all|dall|nell|sull|un|quest|d|qu|n|c|j|s)['’][a-zà-ü]")
-_IT_SUFFIX_RE = re.compile(r"(?i)^[a-zà-ü]{2,}(?:zione|zioni|mento|menti|ità|ibile|abile|issimo)$")
-# 영어 매뉴얼에 흔한 명사(끝소리가 a/i/o 인 것 포함): 외국어 판단에서 영어 쪽 근거로 센다
-_EN_WORDS |= {
-    "spare", "parts", "part", "general", "operating", "rules", "practices", "gate", "check", "swing", "globe",
-    "piston", "ratings", "rating", "temperature", "drawing", "section", "list", "components", "assembly",
-    "disassembly", "procedure", "warning", "note", "notes", "safety", "explosion", "prevention", "protection",
-    "data", "table", "figure", "type", "size", "class", "body", "bonnet", "stem", "wedge", "seat", "gasket",
-    "packing", "bolts", "nuts", "zero", "auto", "radio", "ratio", "info", "piano", "also", "into", "onto",
-    "via", "per", "pro", "studio", "video", "audio", "portfolio", "scenario", "manifold", "turbo", "logo",
-    "bara", "barg", "psia", "psig", "china", "india", "korea", "italia", "nema", "sigma", "delta", "alpha",
-}
+# ─── 영어가 아닌 글 판단은 engines/lang_engine.py (번역 요청 쪽에서도 같은 기준을 쓴다) ───────────
+from engines.lang_engine import _is_foreign, _lang_score, foreign_lang_name  # noqa: E402
 
 
-def _lang_score(text: str) -> tuple[int, int, int]:
-    """(영어 근거, 외국어 낱말 수(낱말 목록·어미·축약 l'), 외국어식 끝소리 낱말 수(a/i/o 로 끝나는 4글자 이상))
-    영어 근거 = 영어 낱말 목록 + 자음으로 끝나는 4글자 이상 낱말(이탈리아어는 낱말이 거의 모음으로 끝난다:
-    'Recommended Tightening Torques', 'USAGE PRECAUTIONS'). 대문자 약어(ANSI, ASME)는 세지 않는다."""
-    raw = re.findall(r"[A-Za-zÀ-ÿ]+", text or "")
-    ws = [w.lower() for w in raw]
-    allfo = set().union(*_FOREIGN_WORDS.values())
-    en = sum(1 for w in ws if w in _EN_WORDS)
-    en += sum(1 for r, w in zip(raw, ws) if len(w) >= 4 and w not in _EN_WORDS and w not in allfo
-              and not (r.isupper() and len(r) <= 5) and w[-1] not in "aeiouàèéìòùy")
-    best = 0
-    for lang, vocab in _FOREIGN_WORDS.items():
-        n = sum(1 for w in ws if w in vocab)
-        if lang == "it":
-            n += sum(1 for w in ws if w not in vocab and w not in _EN_WORDS and _IT_SUFFIX_RE.match(w))
-        if lang in ("it", "fr"):
-            n += len(_FOREIGN_APOS_RE.findall(text or ""))
-        best = max(best, n)
-    morph = sum(1 for r, w in zip(raw, ws) if len(w) >= 4 and w not in _EN_WORDS and w[-1] in "aioàìò"
-                and w not in allfo and not _IT_SUFFIX_RE.match(w) and not (r.isupper() and len(r) <= 5))
-    return en, best, morph
-
-
-def _is_foreign(text: str) -> Optional[bool]:
-    """True: 영어가 아닌 글 / False: 영어(또는 판단 근거 부족) / None: 판단할 낱말이 없음"""
-    en, fo, morph = _lang_score(text)
-    if en == 0 and fo == 0 and morph == 0:
-        return None
-    nw = len(re.findall(r"[A-Za-zÀ-ÿ]{2,}", text or ""))
-    tot = fo + morph
-    if tot >= 2 and tot > 2 * en and (fo >= 1 or morph >= 3):
-        return True  # 'Disegno in sezione con lista componenti', 'Controllare mensilmente il pacco baderna'
-    # 짧은 글은 4글자 이상 외국어 낱말이 있어야 한다 (영어 문서의 Tag 'SA-8182-HCD (ET)', 약어 'ES' 는 해당 없음)
-    allfo = set().union(*_FOREIGN_WORDS.values())
-    fo_long = sum(1 for w in re.findall(r"[A-Za-zÀ-ÿ]+", text or "")
-                  if len(w) >= 4 and (w.lower() in allfo or _IT_SUFFIX_RE.match(w)))
-    if en == 0 and (morph >= 2 or (fo_long >= 1 and nw <= 4)):
-        return True  # 짧은 제목·부품 이름 'INSTALLAZIONE', 'DIRETTIVA ATEX', 'Flangia premistoppa'
-    return False
-
-
-def mark_foreign_language(page, units: list[Unit]) -> int:
+def mark_foreign_language(page, units: list[Unit], force: bool = False) -> int:
     """영어가 아닌 글을 원문 유지로 표시. 판단할 낱말이 없는 조각('intatte', 'pulite' - 양쪽 정렬로 쪼개진 낱말)은
     그 조각이 들어 있는 원본 글 묶음(PyMuPDF 블록) 전체로 판단한다. 반환: 표시한 수.
     문서 전체가 영어가 아닌 경우(이탈리아어만 있는 매뉴얼)는 건드리지 않는다 - 그 판단은 페이지마다 영어가 있을 때만."""
@@ -825,14 +748,20 @@ def mark_foreign_language(page, units: list[Unit]) -> int:
         en_n = sum(1 for _, o in nb if not verdict[id(o)] and _lang_score(o.text)[0] >= 1)
         if fo_n and verdict[id(nb[0][1])] and fo_n > en_n:
             verdict[id(u)] = True
-    # 이 페이지에 영어 글이 있을 때만 (영어가 하나도 없는 쪽은 외국어 전용 문서일 수 있어 번역을 막지 않는다)
+    # 이 페이지에 영어 글이 있을 때만 (영어가 하나도 없는 쪽은 외국어 전용 문서일 수 있어 번역을 막지 않는다).
+    # force: 문서의 다른 쪽에 영어 본문이 있는 병기 문서 → 영어가 없는 쪽(독일어 쪽 등)의 외국어 글도 원문 유지
     en_units = sum(1 for u in cand if not verdict[id(u)] and _lang_score(u.text)[0] >= 2)
     fo_units = [u for u in cand if verdict[id(u)]]
-    if not fo_units or en_units == 0:
+    if not fo_units or (en_units == 0 and not force):
         return 0
     for u in fo_units:
-        u.scope_keep = "영어가 아닌 글(이탈리아어 등) → 원문 유지"
+        u.scope_keep = f"병기: 영어 외 언어({foreign_lang_name(u.text)}) → 원문 유지"
     return len(fo_units)
+
+
+def english_prose_units(units: list[Unit]) -> int:
+    """영어 문장(영어 근거 3개 이상이고 외국어가 아닌 글) 수 - 문서에 영어 본문이 있는 쪽인지 판단용"""
+    return sum(1 for u in units if not u.ocr and _lang_score(u.text)[0] >= 3 and _is_foreign(u.text) is False)
 
 
 def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[Unit]:
@@ -5118,7 +5047,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 85  # 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 86  # 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -5546,9 +5475,14 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     for pno in pages:
         us = [u for u in per_page.get(pno, []) if u.text]
         us = merge_outline_paragraphs(us)
-        us = merge_paragraphs(us, page_edges(doc[pno])[1])
-        mark_foreign_language(doc[pno], us)
-        per_page[pno] = us
+        per_page[pno] = merge_paragraphs(us, page_edges(doc[pno])[1])
+    # 병기 문서 판단: 영어 본문이 있는 쪽이 2쪽 이상이면 영어가 아닌 글은 어느 쪽에 있든 번역하지 않는다
+    # (영어 쪽·독일어 쪽이 번갈아 나오는 매뉴얼에서 독일어 쪽까지 번역되던 문제). 영어가 거의 없는 외국어 전용 문서는 그대로 번역
+    en_pages = sum(1 for pno in pages if english_prose_units(per_page[pno]) >= 3)
+    bilingual_doc = en_pages >= 2
+    for pno in pages:
+        us = per_page[pno]
+        mark_foreign_language(doc[pno], us, force=bilingual_doc)
         if pno not in scopes:
             if cfg.scope == "om":
                 scopes[pno] = page_scope(doc[pno], us, drawing_counts.get(pno, 0))

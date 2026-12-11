@@ -136,7 +136,8 @@ from engines.pdf_engine import (  # noqa: E402
     draw_layout_debug, parse_pages, prepare_units, remap_toc, render_page, restore_annotations, select_pages_safe,
     save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup, UNITS_CACHE_SCHEMA,
 )
-from engines.qa_engine import load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
+from engines.lang_engine import foreign_dropped  # noqa: E402
+from engines.qa_engine import bilingual_rows, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
     MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
     untranslated_sentence,
@@ -319,7 +320,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-11c"
+LAYOUT_VERSION = "2026-12-11d"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -452,8 +453,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 if re.search(r"\b\d{1,2}[.)][A-Z]{3,}", u.text):
                     continue  # '1.FUSES:' 처럼 번호+대문자 제목: 예전 보호 규칙으로 저장된 번역은 다시 번역
                 hit = tm_get(cache, u.text)
-                if hit is not None and untranslated_sentence(u.text, hit):
-                    hit = None  # 예전에 영어 문장 그대로 저장된 번역 → 다시 번역
+                if hit is not None and (untranslated_sentence(u.text, hit) or foreign_dropped(u.text, hit)):
+                    hit = None  # 예전에 영어 문장 그대로 저장된 번역, 병기 문구의 외국어까지 번역된 예전 번역 → 다시 번역
                 if hit is not None and any(ko not in hit for en, ko, note in tgloss.find(u.text)
                                            if note in ("문서 용어(자동)", "장비 용어") and ko != "KEEP"):
                     hit = None  # 예전 번역이 문서 용어·장비 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
@@ -637,6 +638,21 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                                       if miss else " (번역 대상 문장은 모두 한글)")))
     if miss:
         print(f"  ! 번역 누락 의심 {len(miss)}건 (p.{', '.join(map(str, pg_miss[:15]))}) → 로그 '비고'에 표시", file=sys.stderr)
+    # 병기(영어 + 다른 나라 말): 영어만 번역했는지. 상세는 로그 '병기 확인' 시트
+    brows = bilingual_rows(units)
+    if brows:
+        n_keep = sum(1 for r in brows if r[1].startswith("원문 유지"))
+        n_mix = len(brows) - n_keep
+        n_bad = sum(1 for r in brows if r[5].startswith("확인필요"))
+        langs = Counter(r[2] for r in brows if r[1].startswith("원문 유지"))
+        pg_b = sorted({r[0] for r in brows})
+        checks.append(("병기(영어만 번역)", "OK" if not n_bad else "확인필요",
+                       f"영어 외 언어 원문 유지 {n_keep}곳" + (f" ({', '.join(f'{k} {v}' for k, v in langs.most_common())})"
+                                                         if langs else "")
+                       + f", 섞인 문구 {n_mix}건" + (f" 중 외국어까지 번역 {n_bad}건" if n_bad else "")
+                       + f" | p.{', '.join(map(str, pg_b[:30]))}{' …' if len(pg_b) > 30 else ''} → '병기 확인' 시트"))
+        print(f"  병기 문서: 영어만 번역 - 영어 외 언어 {n_keep}곳 원문 유지, 섞인 문구 {n_mix}건"
+              + (f" (외국어까지 번역 {n_bad}건 확인필요)" if n_bad else "") + " → 로그 '병기 확인' 시트")
     skipped = sorted(p + 1 for p, (ok_, why_) in scopes.items() if (why_ or "").startswith("분석 중 반복 오류"))
     checks.append(("분석 건너뛴 페이지", "OK" if not skipped else "확인필요",
                    "없음" if not skipped else f"p.{', '.join(map(str, skipped))} (분석 중 프로그램이 연속으로 멈춰 원문 유지)"))

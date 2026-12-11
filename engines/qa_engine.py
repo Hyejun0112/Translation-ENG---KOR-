@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover
     import fitz  # type: ignore
 
 from engines.glossary_engine import STOP, Glossary, clean_text, optional_path, read_text_auto
+from engines.lang_engine import foreign_dropped, foreign_lang_name, foreign_words
 from engines.pdf_engine import PAGE_CLASS_KO, Unit
 
 
@@ -209,6 +210,24 @@ def _xlsx_sheet(wb, title, header, rows, widths, wrap_cols=()):
     return ws
 
 
+def bilingual_rows(units: list[Unit]) -> list[list]:
+    """병기 확인 시트: (1) 영어가 아닌 글이라 원문 그대로 둔 문구, (2) 영어와 다른 나라 말이 한 문구에 섞여
+    영어 부분만 번역한 문구(외국어 부분이 번역문에 그대로 남았는지 확인). 사업주 제출 전 병기 양식 확인용"""
+    rows = []
+    for u in units:
+        if u.kind != "text":
+            continue
+        if (u.scope_keep or "").startswith("병기:"):
+            lang = u.scope_keep.split("(", 1)[1].split(")", 1)[0] if "(" in u.scope_keep else ""
+            rows.append([u.page + 1, "원문 유지(영어 외 언어)", lang, u.text, "", "원문 그대로"])
+        elif u.ko and u.status in ("TRANSLATED", "FROM_TM", "OVERRIDE", "UNCHANGED") and foreign_words(u.text):
+            ok = not foreign_dropped(u.text, u.ko)
+            rows.append([u.page + 1, "섞인 문구(영어만 번역)", foreign_lang_name(u.text), u.text, u.ko,
+                         "OK (외국어 부분 그대로)" if ok else "확인필요 (외국어 부분이 바뀜)"])
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return rows
+
+
 def write_log_xlsx(path: Path, src_name: str, units: list[Unit], classes: dict, scopes: dict,
                    checks: list, pages: list[int]):
     """Translation_Log.xlsx: 번역로그 / 페이지 / 최종검사. '수정 번역(입력)' 열에 고쳐 쓰고
@@ -248,6 +267,14 @@ def write_log_xlsx(path: Path, src_name: str, units: list[Unit], classes: dict, 
         prow.append([pno + 1, PAGE_CLASS_KO.get(classes.get(pno, ""), classes.get(pno, "")),
                      "번역" if ok else "원문유지", why, n_tr])
     _xlsx_sheet(wb, "페이지", ["페이지", "PDF 종류", "번역 여부", "사유", "번역 블록 수"], prow, [8, 16, 11, 50, 13])
+    brow = bilingual_rows(units)
+    if brow:
+        bws = _xlsx_sheet(wb, "병기 확인", ["페이지", "처리", "언어(추정)", "원문", "번역", "결과"], brow,
+                          [7, 22, 16, 60, 60, 30], (4, 5))
+        for r in bws.iter_rows(min_row=2):
+            if (r[5].value or "").startswith("확인필요"):
+                for c in r:
+                    c.fill = warn_fill
     cnt = Counter(u.status for u in units)
     stat = [[STATUS_KO.get(k, k), v] for k, v in cnt.most_common()]
     _xlsx_sheet(wb, "최종검사", ["항목", "결과", "상세"], [list(c) for c in checks] + [["", "", ""]] +

@@ -25,6 +25,7 @@ from typing import Optional
 
 from config import Config
 from engines.glossary_engine import STOP, TOKEN_RE, Glossary, clean_text, numbers_ok, tokens_ok
+from engines.lang_engine import _is_foreign, foreign_dropped
 
 TONES = {
     "formal": "문체: 공손한 설명체. 설명문은 '~합니다', 지시문은 '~하십시오'를 사용합니다.",
@@ -74,7 +75,8 @@ translate or output it.
 "l"<->"1", broken hyphenation). Silently infer the intended English and translate that. Never "fix" tokens.
 10. {tone}
 11. Engineering usage (mistakes seen in past output): "3 off" / "2 Off" = quantity (3개, 2개), never "오프"; "Typ." on a dimension = typical value (대표값); "Rigid" (foundation / support) = 강성(강체); "Seismic sensor/probe" = 속도형 진동 센서; "Medium" as a grade, hardness or viscosity class = 중간 (not 매체); a lance or tube "fouling" another part = 간섭(접촉), not contamination; "Removed" vs "Installed" must keep the original sense. Write Korean only in Hangul (never Chinese characters such as 通電) and never mix Hangul and Latin letters inside one word (Teflon = 테프론).
-12. Output ONLY valid JSON: {{"translations":[{{"id":"<same id>","ko":"<Korean text>"}}]}}"""
+12. Bilingual / multilingual text: translate ONLY the English. When an item mixes English with another language (German, Italian, French, Spanish, Dutch, Swedish, Finnish, Polish, Russian, ...), e.g. "Ventil / Valve" or "Benennung / Description", copy the non-English part EXACTLY as written (same spelling, same position, same separators "/", "|", "-", parentheses) and translate only the English part: "Ventil / Valve" -> "Ventil / 밸브". If an item contains no English at all, return it unchanged.
+13. Output ONLY valid JSON: {{"translations":[{{"id":"<same id>","ko":"<Korean text>"}}]}}"""
 
 
 def parse_json_loose(text: str) -> dict:
@@ -433,6 +435,8 @@ def untranslated_sentence(src: str, ko: str) -> bool:
     (회사명·주소·코드·제품명처럼 원래 그대로 두는 문구는 소문자 낱말이 거의 없어 해당하지 않는다)"""
     if not ko or re.search(r"[가-힣]", ko):
         return False
+    if _is_foreign(TOKEN_RE.sub(" ", src or "")):
+        return False  # 영어가 아닌 글(병기 매뉴얼의 독일어 단 등)은 원문 그대로 돌려받는 게 맞다
     return len(re.findall(r"\b[a-z]{3,}\b", re.sub(r"\[\[K\d+\]\]", " ", src))) >= 3
 
 
@@ -443,7 +447,8 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
     missing = []
     for t in texts:
         hit = cache.get(cache_key(cfg, gloss, t))
-        if hit is not None and not untranslated_sentence(t, hit):  # 영어 그대로 저장된 예전 결과는 다시 번역
+        # 영어 그대로 저장된 예전 결과, 병기 문구의 외국어 부분까지 번역된 예전 결과는 다시 번역
+        if hit is not None and not untranslated_sentence(t, hit) and not foreign_dropped(t, hit):
             results[t] = hit
         else:
             missing.append(t)
@@ -473,7 +478,7 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
         for i, t in items:
             ko = got.get(i)
             if (ko and tokens_ok(t, ko) and numbers_ok(t, ko) and not untranslated_sentence(t, ko)
-                    and not has_stray_hanja(t, ko)):
+                    and not has_stray_hanja(t, ko) and not foreign_dropped(t, ko)):
                 out[t] = ko
             else:
                 retry.append((i, t, ko if (ko and tokens_ok(t, ko)) else None))
@@ -485,11 +490,13 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
             for _ in range(2):
                 ko = ask([("0", t)]).get("0")
                 if ko and tokens_ok(t, ko):
-                    if numbers_ok(t, ko) and not untranslated_sentence(t, ko) and not has_stray_hanja(t, ko):
+                    if (numbers_ok(t, ko) and not untranslated_sentence(t, ko) and not has_stray_hanja(t, ko)
+                            and not foreign_dropped(t, ko)):
                         best = ko
                         break
                     if (not best or (untranslated_sentence(t, best) and not untranslated_sentence(t, ko))
-                            or (has_stray_hanja(t, best) and not has_stray_hanja(t, ko))):
+                            or (has_stray_hanja(t, best) and not has_stray_hanja(t, ko))
+                            or (foreign_dropped(t, best) and not foreign_dropped(t, ko))):
                         best = ko
             # 숫자 확인만 끝내 통과 못 한 번역은 쓰되(서수 등 정상적인 풀어쓰기일 수 있음) main 에서 TAG_CHANGED 로 표시
             out[t] = best
