@@ -238,7 +238,7 @@ def write_log_xlsx(path: Path, src_name: str, units: list[Unit], classes: dict, 
     warn_fill = PatternFill("solid", fgColor="FFF2CC")
     for r in ws.iter_rows(min_row=2):
         st, note = r[3].value or "", r[8].value or ""
-        if st.startswith(("미번역", "실패")) or any(k in note for k in ("OVERFLOW", "OVERLAP", "TAG_CHANGED", "LOW_CONF")):
+        if st.startswith(("미번역", "실패")) or any(k in note for k in ("OVERFLOW", "OVERLAP", "TAG_CHANGED", "LOW_CONF", "HANJA")):
             for c in r:
                 c.fill = warn_fill
     prow = []

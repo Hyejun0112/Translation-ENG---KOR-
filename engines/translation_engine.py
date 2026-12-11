@@ -375,6 +375,14 @@ def make_chunks(texts: list[str], cfg: Config) -> list[list[str]]:
     return chunks
 
 
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def has_stray_hanja(src: str, ko: str) -> bool:
+    """번역문에 원문에 없던 한자('상부 및 通電 시')가 섞였는가 → 재요청 대상"""
+    return bool(ko and _HAN_RE.search(ko) and not _HAN_RE.search(src or ""))
+
+
 def untranslated_sentence(src: str, ko: str) -> bool:
     """번역문에 한글이 하나도 없고 원문이 영어 '문장'(소문자 낱말 3개 이상)인가 = 번역되지 않고 돌아온 것.
     (회사명·주소·코드·제품명처럼 원래 그대로 두는 문구는 소문자 낱말이 거의 없어 해당하지 않는다)"""
@@ -419,7 +427,8 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
         retry = []
         for i, t in items:
             ko = got.get(i)
-            if ko and tokens_ok(t, ko) and numbers_ok(t, ko) and not untranslated_sentence(t, ko):
+            if (ko and tokens_ok(t, ko) and numbers_ok(t, ko) and not untranslated_sentence(t, ko)
+                    and not has_stray_hanja(t, ko)):
                 out[t] = ko
             else:
                 retry.append((i, t, ko if (ko and tokens_ok(t, ko)) else None))
@@ -431,10 +440,11 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
             for _ in range(2):
                 ko = ask([("0", t)]).get("0")
                 if ko and tokens_ok(t, ko):
-                    if numbers_ok(t, ko) and not untranslated_sentence(t, ko):
+                    if numbers_ok(t, ko) and not untranslated_sentence(t, ko) and not has_stray_hanja(t, ko):
                         best = ko
                         break
-                    if not best or (untranslated_sentence(t, best) and not untranslated_sentence(t, ko)):
+                    if (not best or (untranslated_sentence(t, best) and not untranslated_sentence(t, ko))
+                            or (has_stray_hanja(t, best) and not has_stray_hanja(t, ko))):
                         best = ko
             # 숫자 확인만 끝내 통과 못 한 번역은 쓰되(서수 등 정상적인 풀어쓰기일 수 있음) main 에서 TAG_CHANGED 로 표시
             out[t] = best

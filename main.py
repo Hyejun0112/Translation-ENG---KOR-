@@ -319,7 +319,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-10b"
+LAYOUT_VERSION = "2026-12-11a"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -496,6 +496,9 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
             for en, kor, _ in gloss.find(u.text):
                 if kor not in u.ko:
                     u.notes.append(f"GLOSSARY_MISS: {en}→{kor}")
+            if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", u.ko) and not re.search(
+                    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", u.text):
+                u.notes.append("HANJA(번역문에 한자 섞임 - '수정 번역(입력)' 열에 한글로 입력)")
             miss = missing_protected(protector, u.text, u.ko)
             if miss:
                 u.notes.append("TAG_CHANGED(원문 Tag/숫자/단위 확인: " + ", ".join(miss[:5]) + ")")

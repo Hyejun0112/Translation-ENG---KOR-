@@ -272,10 +272,24 @@ class Protector:
         self.patterns = patterns
         self.glossary = glossary
 
-    def protect(self, text: str, tokenize_numbers: bool) -> tuple[str, list[str]]:
+    def protect(self, text: str, tokenize_numbers: bool, split_underscore: bool = False) -> tuple[str, list[str]]:
         spans: list[tuple[int, int]] = []
         for rx in self.patterns:
             spans += [(m.start(), m.end()) for m in rx.finditer(text) if m.end() > m.start()]
+        if split_underscore:
+            # 목차 항목처럼 밑줄로 이은 문서 제목('Air Torque Actuator_AT201US10_IOM', 'Ball valve_235SGSG/-G_Datasheet'):
+            # 밑줄 조각 중 낱말('Actuator', 'Datasheet')은 번역하고 코드 조각(AT201US10, IOM, 235SGSG)만 보호한다
+            # (사용자 요청: 목차는 모두 번역 - 일부 항목만 번역되던 불일치 방지)
+            out_sp = []
+            for s0, e0 in spans:
+                seg = text[s0:e0]
+                if "_" not in seg or re.search(r"\.(?:pdf|docx?|xlsx?|dwg|zip|txt)$", seg, re.I):
+                    out_sp.append((s0, e0))
+                    continue
+                for m in re.finditer(r"[^_]+", seg):
+                    if not re.fullmatch(r"[A-Z]?[a-z]{2,}(?:[ -][A-Za-z][a-z]+)*", m.group(0)):
+                        out_sp.append((s0 + m.start(), s0 + m.end()))
+            spans = out_sp
         spans += self.glossary.keep_spans(text)
         if tokenize_numbers:
             spans += [(m.start(), m.end()) for m in NUM_RE.finditer(text)]
