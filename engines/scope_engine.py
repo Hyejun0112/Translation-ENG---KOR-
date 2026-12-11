@@ -106,7 +106,16 @@ TOC_LINE_RE = re.compile(r"(?:[.·…]\s*){4,}\s*\d*\s*$")
 def is_toc_page(units: list[Unit]) -> bool:
     """점선(......) 줄이 여러 개 = 목차 페이지 (목차 안의 'DATA', 'DRAWING' 같은 제목으로 제외하지 않도록)."""
     n = sum(1 for u in units if TOC_LINE_RE.search(u.text))
-    return n >= 4 or (units and n >= 0.3 * len(units) and n >= 2)
+    if n >= 4 or (units and n >= 0.3 * len(units) and n >= 2):
+        return True
+    # 점선 없이 'Page 37' 로 쪽 번호를 적은 목차 (FHS 0057 p.2633 기어 감속기 매뉴얼: '2.2. TECHNICAL DATA … Page 25'
+    # 의 'TECHNICAL DATA' 때문에 데이터시트로 오판해 목차 한 쪽이 통째로 번역되지 않았다)
+    pg = sum(1 for u in units if TOC_PAGE_REF_RE.search(u.text))
+    num = sum(1 for u in units if re.match(r"^\s*\d{1,2}(?:\.\d{1,2})*\.?\s+[A-Za-z]", u.text))
+    return bool(units) and pg >= 6 and num >= 4 and pg + num >= 0.5 * len(units)
+
+
+TOC_PAGE_REF_RE = re.compile(r"(?i)(?:^|\s)(?:page|pag\.|p\.)\s*\d{1,3}\s*$")
 
 
 # 표지 / 문서 송부 양식 / 문서 목록에 나오는 항목 이름 (데이터시트 양식에는 잘 나오지 않는 것들)
