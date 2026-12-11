@@ -51,7 +51,7 @@ Use a single form only after ordinary Korean words.
 3. Never translate (keep the original English): company / manufacturer / vendor names, model names, Tag No., \
 Equipment / Instrument / Loop / Part / Drawing / Document / Revision / Serial No., Alarm Code, Error Code, Signal \
 Name, Parameter Name, Plant Name, Project Name, URL, e-mail, chemical and mathematical formulas, units, numbers, \
-acronyms (PLC, DCS, ESD, MCC, SIS, BPS, HMI, VFD, P&ID, PFD, ...).
+acronyms (PLC, DCS, ESD, MCC, SIS, BPS, HMI, VFD, P&ID, PFD, ...), revision / issue-purpose / review-status codes on cover sheets and stamps (A, B, FC, FI, IFC, AFC, AAN, RFC, ...: "AAN - APPROVED AS NOTED" -> "AAN - 조건부 승인", a cell that is only "FC" stays "FC"), and personal names.
 4. Apply the glossary EXACTLY when a glossary term (or its plural) appears; the glossary wins over your own \
 preference. Fixed terms: operation/operating=운전, maintenance=정비, inspection=점검, commissioning=시운전, \
 pre-commissioning=시운전 전 점검, start-up=기동, shutdown=정지, emergency shutdown=비상정지, trip=트립, alarm=경보, \
