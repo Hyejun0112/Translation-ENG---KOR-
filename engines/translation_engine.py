@@ -131,6 +131,48 @@ def make_client(api_key: str, max_retries: int = 3):
     return anthropic.Anthropic(api_key=api_key, max_retries=max_retries, timeout=300.0)
 
 
+def _api_error_text(e: Exception) -> str:
+    """Anthropic 이 보낸 오류 문장 (본문 error.message 우선)."""
+    try:
+        body = getattr(e, "body", None)
+        if isinstance(body, dict):
+            msg = (body.get("error") or {}).get("message") or body.get("message")
+            if msg:
+                return str(msg)
+    except Exception:  # noqa: BLE001
+        pass
+    return str(e)
+
+
+def billing_error_message(e: Exception) -> Optional[str]:
+    """잔액 부족 / 월 사용 한도 도달을 구분한 안내 문구. 둘 다 아니면 None.
+    (예전엔 두 경우를 한 문구로 보여 줘서, 기다리면 풀리는지 충전해야 하는지 알 수 없었다)"""
+    raw = _api_error_text(e)
+    low = raw.lower()
+    orig = f"\n   [Anthropic 원문] {raw[:300]}"
+    if re.search(r"credit balance|balance is too low|purchase (?:more )?credits|insufficient (?:credit|fund)", low):
+        return ("API 크레딧 잔액이 부족합니다 (잔액 0). 기다려도 저절로 풀리지 않습니다.\n"
+                "   → console.anthropic.com → Settings → Billing 에서 크레딧을 충전한 뒤 다시 시작하세요."
+                " (Claude 구독 결제와는 별개입니다)" + orig)
+    if re.search(r"usage limit|spend(?:ing)? limit|regain access|rate limit.*month|monthly", low):
+        when = ""
+        m = re.search(r"regain access on\s+(\d{4}-\d{2}-\d{2})(?:\s+at\s+(\d{1,2}:\d{2}))?\s*(UTC)?", raw, re.I)
+        if m:
+            try:
+                from datetime import datetime, timedelta
+                dt = datetime.strptime(f"{m.group(1)} {m.group(2) or '00:00'}", "%Y-%m-%d %H:%M")
+                when = f" 다시 쓸 수 있는 때: {(dt + timedelta(hours=9)):%Y-%m-%d %H:%M} (한국 시간)."
+            except ValueError:
+                when = f" 다시 쓸 수 있는 때: {m.group(0)[len('regain access on'):].strip()}."
+        return ("API 월 사용 한도(Limits)에 도달했습니다. 잔액이 남아 있어도 한도가 풀릴 때까지 쓸 수 없습니다." + when + "\n"
+                "   → 바로 쓰려면 console.anthropic.com → Settings → Limits 에서 월 한도를 올리세요."
+                " (Claude 구독 결제와는 별개입니다)" + orig)
+    if any(k in low for k in ("billing", "quota", "credit")):
+        return ("API 결제·사용 한도 문제로 요청이 거절되었습니다. console.anthropic.com → Settings 의 Billing(잔액)과 "
+                "Limits(월 한도)를 확인하세요." + orig)
+    return None
+
+
 def _friendly_connection_error(e: Exception) -> str:
     msg = str(e)
     low = msg.lower()
@@ -237,10 +279,10 @@ class AnthropicBackend:
             except anthropic.NotFoundError as e:
                 raise FatalAPIError(f"모델 '{self.model}' 을(를) 찾을 수 없습니다 (404). 프로그램 창에서 다른 모델을 고르세요.") from e
             except anthropic.BadRequestError as e:
+                why = billing_error_message(e)
+                if why:
+                    raise FatalAPIError(why) from e
                 low = str(e).lower()
-                if any(k in low for k in ("credit", "balance", "billing", "spend limit", "quota")):
-                    raise FatalAPIError("API 크레딧(잔액)이 부족하거나 사용 한도에 도달했습니다. "
-                                        "console.anthropic.com → Billing 에서 확인하세요.") from e
                 if self._disable_unsupported(e):
                     continue
                 with self.lock:
@@ -260,6 +302,9 @@ class AnthropicBackend:
                 continue
             except anthropic.APIStatusError as e:  # 429/5xx/529(과부하): SDK 재시도 후에도 실패
                 last = e
+                why = billing_error_message(e)
+                if why:  # 사용 한도·잔액 문제는 기다려도 풀리지 않는다 → 바로 멈춤
+                    raise FatalAPIError(why) from e
                 if getattr(e, "status_code", 500) in (413,):
                     raise ChunkError("요청이 너무 큽니다 (413)") from e
                 time.sleep(min(90, 10 * 2 ** attempt))

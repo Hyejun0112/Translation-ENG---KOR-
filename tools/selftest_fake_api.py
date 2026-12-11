@@ -6,10 +6,11 @@ selftest_fake_api.py - API 비용 없이 '실제 번역 경로 전체'를 시험
 Claude API 대신 가짜 서버(실제 SDK 예외/응답 모양을 흉내)를 끼워 넣고 main.py 의 일괄 번역을 그대로 실행합니다.
 번역문은 길이가 비슷한 가짜 한글이라 레이아웃·안정성만 확인됩니다 (번역 품질은 실제 API 로 확인).
 
-사용:  python tools/selftest_fake_api.py 결과폴더 원본.pdf [원본2.pdf …] [--mode normal|chaos|credit|oldsdk|nostruct|auth|ssl] [--ocr] [--pages 1-20]
+사용:  python tools/selftest_fake_api.py 결과폴더 원본.pdf [원본2.pdf …] [--mode normal|chaos|credit|limit|oldsdk|nostruct|auth|ssl] [--ocr] [--pages 1-20]
   normal   : 정상 응답 (모든 토큰 뒤 조사 병기 '을(를)' 포함 → 조사 보정 확인)
   chaos    : 응답 잘림(max_tokens) / 과부하(529) / 거절(refusal) / 문구 누락 / 보호 토큰 누락 / ```json 감싸기 섞기
-  credit   : 7번째 호출부터 잔액 부족 → 즉시 중지되는지
+  credit   : 7번째 호출부터 잔액 부족 → 즉시 중지되는지 (잔액 안내 문구)
+  limit    : 7번째 호출부터 월 사용 한도 도달 → 즉시 중지되는지 (한도·다시 쓸 수 있는 때 안내 문구)
   oldsdk   : 구버전 SDK(TypeError) → 지원 안 되는 기능을 끄고 계속하는지
   nostruct : 구조화 출력 미지원(400) → 끄고 계속하는지
   auth/ssl : 키 오류 / 회사망 인증서 오류 → 알기 쉬운 문구로 즉시 중지되는지
@@ -57,7 +58,8 @@ class Msgs:
         if mode == "ssl": raise anthropic.APIConnectionError(message="[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate in certificate chain", request=REQ)
         with Stats.lock:
             Stats.calls += 1; n = Stats.calls
-        if mode == "credit" and n > 6: raise err(anthropic.BadRequestError, 400, "Your credit balance is too low to access the Anthropic API.")
+        if mode == "credit" and n > 6: raise err(anthropic.BadRequestError, 400, "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.")
+        if mode == "limit" and n > 6: raise err(anthropic.BadRequestError, 400, "You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.")
         user = kw["messages"][0]["content"]
         items = json.loads(user.split("<items>\n", 1)[1].split("\n</items>", 1)[0])
         with Stats.lock: Stats.items += len(items)
