@@ -257,14 +257,17 @@ class AnthropicBackend:
                 return True
         return False
 
-    def translate(self, items, glossary_entries, tone, context=""):
+    def translate(self, items, glossary_entries, tone, context="", note=""):
         import anthropic
         gl = "\n".join(
             f"{en} => {ko}" + (f"   ({note})" if note else "") for en, ko, note in glossary_entries
         ) or "(none)"
         payload = json.dumps([{"id": i, "text": t} for i, t in items], ensure_ascii=False)
         doc = f"<document>{context}</document>\n" if context else ""
-        user = f"{doc}<glossary>\n{gl}\n</glossary>\n<items>\n{payload}\n</items>\nReturn the JSON only."
+        user = f"{doc}<glossary>\n{gl}\n</glossary>\n<items>\n{payload}\n</items>\n"
+        if note:  # 다시 요청하는 이유 (예: 한자가 섞여 왔음)
+            user += f"<note>{note}</note>\n"
+        user += "Return the JSON only."
         system = SYSTEM_PROMPT.format(tone=TONES[tone])
         last: Optional[Exception] = None
         for attempt in range(5):
@@ -459,10 +462,17 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
     chunks = make_chunks(missing, cfg)
     done = [0]
 
-    def ask(items: list) -> dict:
+    def ask(items: list, note: str = "") -> dict:
         """묶음 번역. 응답 잘림/거절/형식 오류면 반으로 나눠 다시 (한 문구까지). FatalAPIError 는 그대로 올린다."""
         try:
-            return backend.translate(items, gloss.find("\n".join(t for _, t in items)), cfg.tone, context=context)
+            terms = gloss.find("\n".join(t for _, t in items))
+            if note:
+                try:
+                    return backend.translate(items, terms, cfg.tone, context=context, note=note)
+                except TypeError as e:  # note 를 모르는 번역기(시험용 등)
+                    if "note" not in str(e):
+                        raise
+            return backend.translate(items, terms, cfg.tone, context=context)
         except ChunkError as e:
             if len(items) == 1:
                 print(f"  ! 번역 실패(원문 유지): {e} | {items[0][1][:40]}", file=sys.stderr)
@@ -490,7 +500,11 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
             # (쪽마다 반복되는 머리글 같은 문구는 한 번 실패하면 수십 곳이 영어로 남는다)
             best = fallback
             for _ in range(2):
-                ko = ask([("0", t)]).get("0")
+                # 한자가 섞여 왔던 문구는 이유를 알려 다시 요청 ('안전계装기능', '냉态' - STG 0008-0009)
+                hn = has_stray_hanja(t, best or got.get(i) or "")
+                ko = ask([("0", t)], note=("The previous answer contained Chinese characters (Hanja/Hanzi). Write the "
+                                           "Korean translation in Hangul only - no Chinese characters at all.")
+                         if hn else "").get("0")
                 if ko and tokens_ok(t, ko):
                     if (numbers_ok(t, ko) and not untranslated_sentence(t, ko) and not has_stray_hanja(t, ko)
                             and not foreign_dropped(t, ko)):

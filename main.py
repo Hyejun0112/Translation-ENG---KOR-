@@ -320,7 +320,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-14b"
+LAYOUT_VERSION = "2026-12-14c"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -628,7 +628,10 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
         if u.scope_keep or u.kind != "text":
             continue
         # 원문에 이미 한글이 있는 줄(한·영 병기 목차 '1. 개요 (Overview) --- 3')은 번역이 원문과 같아도 누락이 아니다
-        sentence = len(re.findall(r"\b[a-z]{3,}\b", u.text)) >= 3 and not re.search(r"[가-힣]", u.text)
+        # 이메일·웹 주소('mailto: recepce.brno.cz@siemens-energy.com')의 낱말은 문장 낱말로 세지 않는다 (STG 0008-0009 p.4 오탐)
+        bare = re.sub(r"(?i)\b(?:mailto:|https?://|www\.)\S*|\S+@\S+|\b[\w-]+(?:\.[\w-]+)+\.(?:com|net|org|cz|de|fi|kr|eu)\b\S*",
+                      " ", u.text)
+        sentence = len(re.findall(r"\b[a-z]{3,}\b", bare)) >= 3 and not re.search(r"[가-힣]", u.text)
         render_failed = any(n.startswith("RENDER_FAILED") for n in u.notes)
         if ((u.status in ("FAILED", "PENDING", "FROM_TM") and not u.ko) or (u.status == "UNCHANGED" and sentence)
                 or render_failed):

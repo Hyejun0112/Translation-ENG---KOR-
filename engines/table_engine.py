@@ -135,6 +135,14 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     conn_cont = (bool(WORD_CONNECTOR_END_RE.search(a["_text"])) and not TERMINAL_RE.search(a["_text"])
                  and bool(re.match(r"\d+(?:[.,]\d+)?\s*(?:mm|cm|m|in|ft|°|bar|psi|kg|g|%|nm|kw|w|v|a|hz|rpm|l|ml|s|min|h)\b"
                                    r"|[A-Z]{1,3}/[A-Z]{1,3}\b", b["_text"].strip(), re.I)))
+    # 'See section' / '5.1.2 and 5.3.1.3 too.': 참조어(section, chapter, Fig. …)로 끝난 줄 다음의 번호는 목록 번호가 아니라
+    # 참조 번호 (STG 0008-0009 고장 조치표)
+    ref_cont = (
+        bool(re.search(r"(?i)\b(?:see|refer\s+to|acc(?:ording)?\.?\s+to|in|of)?\s*(?:sections?|chapters?|clauses?|paragraphs?|"
+                       r"items?|pages?|figures?|figs?\.|tables?|tab\.|pos\.|points?)\s*$", a["_text"]))
+        and not TERMINAL_RE.search(a["_text"]) and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) >= 3  # ('Section' 머리글 한 낱말은 제외)
+        and bool(re.match(r"\d+(?:\.\d+)*\.?\s", b["_text"].strip() + " ")))
+    conn_cont = conn_cont or ref_cont
     if (b.get("_marker") or BULLET_RE.match(b["_text"])) and not part_ref and not conn_cont:
         return False
     if (re.search(r"(?<![A-Za-z])(?:[a-z]\.){2,}\s*$|\b(?:acc\.\s*to|approx\.|incl\.|cf\.|ca\.)\s*$", a["_text"])
@@ -213,7 +221,7 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     filled = width >= 0.6 * max(limit - left, 1.0)
     # 윗줄이 연결어(according to / of / and …)로 끝나면 아랫줄이 대문자·규격 번호로 시작해도 이어지는 문장
     # ('Installation with sealing between flanges according to' / 'DIN EN 1092-1 Form B1, …')
-    soft = strong_continuation(a, b) or bool(WORD_CONNECTOR_END_RE.search(a["_text"]))
+    soft = strong_continuation(a, b) or bool(WORD_CONNECTOR_END_RE.search(a["_text"])) or ref_cont
     if not soft and not TERMINAL_RE.search(a["_text"]):
         # 대문자로만 쓴 문단('… AFTER VALVE INLET PRESSURE' / 'LOSSES.'): 대문자 낱말로 시작해도 이어지는 문장
         aw_, bw_ = re.findall(r"[A-Za-z]{2,}", a["_text"]), re.findall(r"[A-Za-z]{2,}", b["_text"])
@@ -286,6 +294,14 @@ def strong_continuation(a: dict, b: dict) -> bool:
         # 글머리표 항목 안에서 문장 중간에 줄이 바뀌고 다음 줄이 대문자 이름으로 시작
         # ('➤ Have the overall technical condition checked by an authorised' / 'KAESER SERVICE technician.')
         return True
+    m = re.match(r"\s*\(([A-Z]{2,6})\)", b["_text"])
+    if m:
+        # 윗줄 끝 낱말들의 머리글자가 아랫줄 첫 괄호 약어와 같음: 이름 뒤 약어로 이어지는 문장
+        # ('Emergency stop valve' / '(ESV) does not operate properly, …' - STG 0008-0009 고장 조치표)
+        ab = m.group(1)
+        ws = re.findall(r"[A-Za-z]+", a["_text"])
+        if len(ws) >= len(ab) and "".join(w[0] for w in ws[-len(ab):]).upper() == ab:
+            return True
     return _starts_like_continuation(b["_text"])
 
 
@@ -605,7 +621,11 @@ def merge_unruled_cells(cells: list[tuple], hedges: list) -> list[tuple]:
         if merged:
             p = merged[-1]
             pr, r = p[0], c[0]
-            if (p[1] == c[1] and abs(pr.x0 - r.x0) < 1.5 and abs(pr.x1 - r.x1) < 1.5 and abs(pr.y1 - r.y0) < 1.5):
+            # 같은 열: 오른쪽 끝이 같거나, 표 인식이 칸을 글 길이에 맞춰 잡아 오른쪽 끝이 줄마다 다른 경우(같은 열 번호)
+            # (STG 0008-0009 고장 조치표: 'Otherwise contact the' / 'manufacturer.' 가 다른 칸이 되어 줄마다 따로
+            #  번역 → '그렇지 않으면 문의하십시오.' / '사용하십시오.'). 합친 칸 안의 줄은 cell_merge 가 문장 이어짐으로 나눈다
+            same_col = abs(pr.x1 - r.x1) < 1.5 or (p[3] == c[3] and c[3] >= 0)
+            if (p[1] == c[1] and abs(pr.x0 - r.x0) < 1.5 and same_col and abs(pr.y1 - r.y0) < 1.5):
                 # 가로선이 열마다 조각으로 그려진 표(196–286, 287–394, 395–573)도 있으므로 조각들의 합으로 본다
                 # 표 인식의 행 경계가 실제 가로선과 몇 pt 어긋나기도 한다(경계 300pt, 선 305.5pt) → 두 칸 높이에 맞춰
                 # 경계 근처(최대 6pt)의 가로선도 찾는다. 못 찾으면 두 행이 한 칸으로 합쳐져 칸 이름이 둘로 갈라진다
@@ -617,6 +637,15 @@ def merge_unruled_cells(cells: list[tuple], hedges: list) -> list[tuple]:
                     p[4] += 1  # 합쳐진 칸 수 (2 이상 = 가로선 없이 여러 행이 들어 있는 칸)
                     continue
         merged.append(c)
+    # 합친 칸 안에 통째로 들어간 다른 칸(괘선 없는 표에서 표 인식이 줄 끝 위치마다 만든 가짜 열의 조각)은 없앤다.
+    # 남겨 두면 같은 칸의 줄이 이 조각들로 흩어져 'Loosen gland packing slightly' / 'if too tight' 처럼
+    # 한 문장이 따로 번역된다 (STG 0008-0009 고장 조치표)
+    big = [c for c in merged if c[4] >= 2]
+    if big:
+        merged = [c for c in merged
+                  if not any(o is not c and o[1] == c[1] and abs(o[0]) > abs(c[0])
+                             and fitz.Rect(o[0].x0 - 1, o[0].y0 - 1, o[0].x1 + 1, o[0].y1 + 1).contains(c[0])
+                             for o in big)]
     return [tuple(c) for c in merged]
 
 
@@ -744,8 +773,48 @@ def precompute_layouts(doc, pages, label: str = "") -> list:
     return crashed
 
 
+def _is_white(c) -> bool:
+    return c is not None and len(c) >= 3 and min(c[:3]) >= 0.95
+
+
+def invisible_white_fills(drawings: list) -> set:
+    """흰 바탕 위의 흰 채움 사각형(테두리 없음) = 눈에 안 보이는 배경 상자의 번호.
+    그 테두리는 괘선이 아니다. 한 줄씩 깔린 흰 상자의 위·아래·오른쪽 끝을 표 인식이 행·열 경계로 잡아
+    괘선 없는 고장 조치표(STG 0008-0009 5.6 절)의 칸이 줄마다·글 길이마다 쪼개지고 줄마다 따로 번역되던 문제.
+    색 있는 바탕(회색 칸, 검은 테두리 상자 등) 안의 흰 칸은 보이는 경계이므로 그대로 둔다."""
+    whites = [i for i, d in enumerate(drawings)
+              if d.get("type") == "f" and _is_white(d.get("fill")) and d.get("rect") is not None]
+    if not whites:
+        return set()
+    tinted = [fitz.Rect(d["rect"]) for d in drawings
+              if d.get("fill") is not None and not _is_white(d.get("fill"))
+              and d["rect"].width >= 20 and d["rect"].height >= 8]
+    if len(whites) * max(len(tinted), 1) > 2_000_000:
+        return set()  # 도형이 매우 많은 쪽(도면 등): 예전처럼 둔다
+    out = set()
+    for i in whites:
+        r = fitz.Rect(drawings[i]["rect"])
+        if not any(t.contains(r) for t in tinted):
+            out.add(i)
+    return out
+
+
+def _table_paths(page):
+    """표 찾기에 넘길 도형 목록 (보이지 않는 흰 상자 제외). 뺄 것이 없으면 None (find_tables 기본 동작)."""
+    try:
+        drawings = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return None
+    drop = invisible_white_fills(drawings)
+    if not drop:
+        return None
+    return [d for i, d in enumerate(drawings) if i not in drop]
+
+
 def _find_tables(page):
     """find_tables (미리 계산한 배치 분석이 있으면 그것으로). 반환: (TableFinder, 배치 분석 사용 여부)"""
+    paths = _table_paths(page)
+    kw = {"paths": paths} if paths is not None else {}
     key = (getattr(page.parent, "name", "") or "", page.number)
     if key in _LAYOUT_PRE:
         info = _LAYOUT_PRE[key]
@@ -754,13 +823,13 @@ def _find_tables(page):
         page.layout_information = info
         page.get_layout = lambda *a, **k: None
         try:
-            return page.find_tables(), info is not None
+            return page.find_tables(**kw), info is not None
         finally:
             try:
                 del page.get_layout
             except Exception:  # noqa: BLE001
                 pass
-    return page.find_tables(), layout_available()
+    return page.find_tables(**kw), layout_available()
 
 
 def find_table_cells(page) -> list[tuple]:

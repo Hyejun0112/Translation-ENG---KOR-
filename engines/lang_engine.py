@@ -472,7 +472,7 @@ def foreign_words(src: str) -> list[str]:
         return _old_foreign_words(src)
     src = src or ""
     seg_fo: set[str] = set()
-    l_en, l_fo, _, _, _ = line_lang(src)
+    l_en, l_fo, l_nen, _, _ = line_lang(src)
     en_line = l_en >= 2.0 and l_en >= 2.5 * l_fo  # 영어 근거가 훨씬 많은 줄: 약한 외국어 판정은 믿지 않는다
     segs = [x for x in _SEG_SPLIT_RE.split(src) if x.strip()]
     if len(segs) >= 2:
@@ -498,6 +498,12 @@ def foreign_words(src: str) -> list[str]:
             continue
         sc, _, _ = word_lang(w)
         if sc <= (-2.0 if en_line and _en_known(w) else -1.0):
+            d = _load()
+            if (l_en >= l_fo or l_nen >= 1) and d and d["words"]["en"].get(w.lower(), 0) >= 15:
+                continue  # 영어 줄 속의 영어 낱말이 프랑스어 낱말과 철자만 같음 ('NEXT DISPOSITION', 'PRESSURE LIMITER',
+                #           'GENERATOR EXCITER', 'oil absorber' - STG 0008-0009 병기 확인 58건 오탐)
             out.append(w)
+    if en_line and not seg_fo and len(out) == 1 and not _DIACRITIC_RE.search(out[0]):
+        return []  # 영어 문장 속 낱말 하나만 외국어처럼 보임('See accordant protocol.'): 영어 문장의 드문 낱말
     return out
 

@@ -44,7 +44,7 @@ from engines.scope_engine import A4_AREA, graph_regions, load_scope_keywords, pa
 from engines.table_engine import (
     TERMINAL_RE, WORD_CONNECTOR_END_RE, mark_free_parts_lists, cell_merge, column_merge, continues, find_table_cells, is_tabular, layout_available, line_merge, mark_keep_columns,
     mark_keep_tables, precompute_layouts,
-    merge_unruled_cells, strong_continuation, x_ok, extend_last_column, _centered, _ink_x0, _ink_x1,
+    merge_unruled_cells, invisible_white_fills, strong_continuation, x_ok, extend_last_column, _centered, _ink_x0, _ink_x1,
 )
 from engines.translation_engine import Cache
 
@@ -158,7 +158,7 @@ def classify_page(page) -> str:
 
 
 # 글머리표/번호 기호만 있는 조각: "–", "•", "1.", "a)", "1.2.3"
-MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—►▶➢➤✓□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|[a-z]-"
+MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—−►▶➢➤✓□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|[a-z]-"
                        r"|\d{1,2}(?:\.\d{1,2}){0,3}\.?"
                        r"|\(?(?:I{1,3}|IV|VI{0,3}|IX|XI{0,3}|XIV|XVI{0,3}|i{1,3}|iv|vi{0,3}|ix|xi{0,3})[.)]?)$")  # 로마 숫자 I, II, IV.
 
@@ -395,7 +395,7 @@ def _fix_span(s: dict) -> dict:
     return dict(s, text=t) if t is not s["text"] else s
 
 
-BULLET_CH_RE = re.compile(r"^[•●▪■◦○‣·►▶➢➤✓□❑–—\-\uf0b7\uf0a7\u2460-\u24ff\u2776-\u2793]$")
+BULLET_CH_RE = re.compile(r"^[•●▪■◦○‣·►▶➢➤✓□❑–—\-\u2212\uf0b7\uf0a7\u2460-\u24ff\u2776-\u2793]$")  # \u2212: SymbolMT 빼기 기호 글머리표(STG 0008-0009)
 
 
 # 그림 기호 전용 글꼴 ('Warnzeichen' 의 'L' = 경고 삼각형, Webdings/Zapf Dingbats 등): 글자처럼 보이지만 아이콘
@@ -1629,6 +1629,15 @@ def annotate_segments(blocks: list, cells: list, vedges: list, thin: list) -> se
                 # 셀 안에 세로선 없이 열이 더 있으면(여러 줄이 같은 위치에서 시작하는 오른쪽 글) 그 열 앞까지만
                 gap = max(6.0, 0.8 * size)
                 mates = cell_segs.get(sg["_cell"], [])
+                if len(cells[sg["_cell"]]) > 4 and cells[sg["_cell"]][4] >= 2 and mates:
+                    # 가로선 없이 여러 행을 합친 칸(괘선 없는 표): 표 인식이 칸 오른쪽 끝을 표 끝까지 넓게 잡기도 한다
+                    # (STG 0008-0009 고장 조치표 REMEDY 칸 351–599pt, 글은 ~530pt 까지) → 덜 찬 줄로 보여
+                    # 'Otherwise contact the' / 'manufacturer.' 가 다른 문구로 나뉘어 따로 번역됐다.
+                    # 오른쪽에 세로 괘선이 없으면 그 칸 글이 실제로 닿는 오른쪽 끝을 칸 폭으로 본다
+                    cy_ = (bb[1] + bb[3]) / 2
+                    ruled_r = any(abs(x - c.x1) <= 4.0 and y0 < cy_ < y1 for x, y0, y1 in vedges)
+                    if not ruled_r:
+                        sg["_limit"] = min(sg["_limit"], max(max(o["bbox"][2] for o in mates), bb[2]))
                 starts = [o["bbox"][0] for o in mates if o is not sg and o["bbox"][0] > bb[2] + gap]
                 nxt = [x for x in starts if sum(1 for y in starts if abs(x - y) < 2.0) >= 2
                        or any(o["bbox"][0] == x and abs(o["_oy"] - sg["_oy"]) < 0.35 * size for o in mates)]
@@ -2125,7 +2134,7 @@ def join_bullet_lines(d: dict) -> None:
         t = "".join(s["text"] for s in ln.get("spans", [])).strip()
         if not (t and BULLET_CH_RE.match(t)) or abs(ln.get("dir", (1, 0))[0] - 1.0) > 0.01:
             continue
-        if t in "-–—" or "\u2460" <= t <= "\u24ff" or "\u2776" <= t <= "\u2793":
+        if t in "-–—\u2212" or "\u2460" <= t <= "\u24ff" or "\u2776" <= t <= "\u2793":
             continue  # 줄표('-' = 표의 '해당 없음')·동그라미 번호(범례 번호)는 옆 칸 글과 붙이지 않는다
         x0, y0, x1, y1 = ln["bbox"]
         size = max(max(s["size"] for s in ln["spans"]), 1.0)
@@ -2423,6 +2432,34 @@ def fix_remapped_symbol_glyphs(page, d: dict) -> int:
     return n_fix
 
 
+def _drop_text_underlines(d: dict, hedges: list) -> list:
+    """가로선 중 글 밑줄(글 기준선 바로 아래, 그 줄 글자 폭 안의 짧은 선)을 뺀 목록.
+    괘선 없는 표에서 행마다 밑줄 친 칸 이름('Emergency trip due to' / 'overspeed', 줄마다 밑줄)의 밑줄을
+    행 경계선으로 보아 칸이 줄마다 나뉘고, 한 항목이 줄마다 따로 번역되던 문제 (STG 0008-0009 고장 조치표)"""
+    if not hedges:
+        return hedges
+    lines = []
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            sp = [s for s in ln.get("spans", []) if s.get("text", "").strip()]
+            if not sp:
+                continue
+            bb = ln["bbox"]
+            sz = max(max(s.get("size", 1.0) for s in sp), 1.0)
+            oy = max(s["origin"][1] for s in sp)
+            lines.append((bb[0], bb[2], oy, sz))
+    if not lines:
+        return hedges
+    out = []
+    for h in hedges:
+        y, xa, xb = h
+        if any(x0 - 2.0 <= xa and xb <= x1 + 2.0 and oy - 0.05 * sz <= y <= oy + 0.32 * sz and xb - xa >= 0.3 * (x1 - x0)
+               for x0, x1, oy, sz in lines):
+            continue
+        out.append(h)
+    return out
+
+
 def extract_units(page, table_cells: Optional[list] = None, garbled: bool = False) -> list[Unit]:
     """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출. garbled: 글자깨짐 쪽(줄 조각 잇기)"""
     d = page.get_text("dict", flags=TEXT_FLAGS)
@@ -2440,7 +2477,8 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
     convert_inline_callouts(page, d)
     join_bullet_lines(d)
     vedges, hedges, thin = page_geometry(page)
-    cells = merge_unruled_cells(find_table_cells(page) if table_cells is None else table_cells, hedges)
+    cells = merge_unruled_cells(find_table_cells(page) if table_cells is None else table_cells,
+                                _drop_text_underlines(d, hedges))
     cells = extend_last_column(cells, hedges, page.rect.x1)
     units: list[Unit] = []
     seen = set()
@@ -4731,11 +4769,15 @@ def page_geometry(page) -> tuple[list, list, list]:
         if len(drawings) > 20000:
             return vedges, hedges, thin
     W, H = page.rect.width, page.rect.height
-    for d in drawings:
+    invisible = invisible_white_fills(drawings)
+    for di, d in enumerate(drawings):
         items = d["items"]
         dr = d.get("rect")
         if dr is not None and (dr.x0 < -20 or dr.y0 < -20 or dr.x1 > W + 20 or dr.y1 > H + 20):
             continue  # 쪽 밖으로 크게 나간 도형 = 그림 틀로 잘린 그림 속 선 (표 괘선이 아니다)
+        if di in invisible:
+            # 흰 바탕에 흰 채움 사각형(글 뒤의 보이지 않는 배경)은 괘선이 아니다 (STG 0008-0009 5.6 절 고장 조치표)
+            continue
         for it in items:
             if it[0] == "l":
                 p1, p2 = it[1], it[2]
@@ -6410,7 +6452,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 94  # 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 95  # 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
