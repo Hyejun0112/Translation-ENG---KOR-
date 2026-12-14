@@ -93,6 +93,9 @@ OM_Translator.pyw 더블클릭 → API 키 저장(처음 한 번) → [PDF 추�
   (카탈로그 뒤에 이어진 다른 제조사의 데이터시트·BOM 은 원문 유지)
   표의 수치·코드·부품 번호·Tag·재질 기호(CF8M, G 1/4, 2623079 …)는 원문 그대로, 낱말이 있는 머리글·행 이름·부품 이름만 번역.
   도면으로 판단한 쪽은 그 쪽 자체에 카탈로그 문구가 있을 때만 번역(다른 제조사의 표제란 도면 양식은 원문 유지).
+  카탈로그 문구가 있는 쪽과 머리말(쪽 위 10% 띠, 숫자 제외)이 같은 연속 쪽은 같은 제조사 데이터시트로 보고 함께 번역
+  (0045 rev.1 Bürkert 'Type TKU001' 9쪽 중 6/9·8/9쪽, FPZ 'SERIES MD – RANGE MOR' 진공 성능표 쪽이 영어로 남던 문제).
+  치수표 머리말의 'Sizes in [mm] - NOT BINDING', 'Dimensions in mm - FOR REFERENCE ONLY' 도 카탈로그 문구로 본다 (FPZ 송풍기 부속품).
   인증서·적합성 선언서·프로젝트 양식 데이터시트(INSTRUMENT SPECIFICATION 등)·P&ID·배선도·A3 도면은 지금처럼 원문 유지.
 - **용어집(Glossary) 쪽은 번역**: 용어 'Certificate of decontamination' 이 첫 항목이어도 제목이 Glossary/Definitions/Abbreviations 이면
   인증서로 보지 않습니다 (KSB 0045 9쪽).
@@ -148,6 +151,8 @@ OM_Translator.pyw 더블클릭 → API 키 저장(처음 한 번) → [PDF 추�
 - **'−'(빼기 기호) 글머리표**도 '•', '–' 와 같은 글머리표로 봅니다 (항목 첫 줄만 따로 떨어져 글자가 4pt 로 줄던 문제).
 - **표지·문서 송부 양식·문서 목록은 항상 번역**: 문서 제목에 "Data sheets", "Catalogue" 같은 말이 들어 있어도
   표지(JOB TITLE / DOC NO. / VENDOR …, Subject / Document code / Checked by …)와 Table of Contents, Document List 페이지는 번역합니다.
+  문서마다 Tag 번호가 줄줄이 달린 큰 문서 목록('Document List' / 'Page | Description of Document', 0045 rev.1 5~6쪽)도
+  제목이 쪽 위쪽에 있고 긴 문장이 없으면 문서 목록 쪽으로 보고 번역 (문서 설명만 한글, Tag·쪽 번호·모델명은 원문).
 - **병기(여러 나라 말) 문서는 영어만 번역**: 영어와 독일어·이탈리아어·프랑스어·스페인어·네덜란드어·스웨덴어·핀란드어·폴란드어·
   러시아어(키릴 문자) 등이 나란히 적힌 경우 영어만 번역하고 다른 나라 말은 원문 그대로 둡니다.
   - 영어 단 | 외국어 단, 영어 쪽 / 외국어 쪽이 번갈아 나오는 문서: 외국어 글은 원문 유지 (영어 본문이 2쪽 이상인 문서는 외국어만 있는 쪽도 원문 유지)

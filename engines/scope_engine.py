@@ -156,6 +156,17 @@ def cover_page_reason(page, units: list[Unit]) -> str:
         return "표지/문서 송부 양식 페이지"
     if len(units) <= 40 and any(len(u.text) <= 60 and INDEX_PAGE_RE.search(u.text) for u in units):
         return "문서 목록 페이지"
+    # 문서 목록 제목('Document List')이 쪽 위쪽에 있고 아래에 'Page | Description of Document' 목록이 이어지는 쪽:
+    # 문서마다 Tag 번호가 줄줄이 달려 글 조각이 많아도 문서 목록이다 (0045 rev.1 5~6쪽 - 문서 제목의 'data sheets'
+    # 때문에 데이터시트로 보아 목록 전체가 영어로 남던 문제)
+    H = page.rect.height
+    heads = [u for u in units if len(u.text) <= 60 and INDEX_PAGE_RE.search(u.text) and u.rect.y0 <= page.rect.y0 + 0.3 * H]
+    if heads and len(units) <= 200:
+        sizes = sorted(u.size for u in units if u.size)
+        med = sizes[len(sizes) // 2] if sizes else 10.0
+        if any(u.size >= med - 0.3 for u in heads) and not any(
+                len(re.findall(r"\b[a-z]{3,}\b", u.text)) >= 8 for u in units):
+            return "문서 목록 페이지"
     return ""
 
 
