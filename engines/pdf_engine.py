@@ -6357,11 +6357,25 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             u.notes.append("OVERFLOW(박스 초과, 글자 축소 한계)")
         placed, area, lines = _place_lines(u, font, size, lines)
         # 겹침 방지: 번역문이 다른 문구 자리(아래 줄 등)를 침범하면 원래 칸 안으로 다시 맞춘다
-        others = [o for o in units if o is not u and o.text]
+        # (공백만 있는 조각 - 문단 끝 빈칸 등 - 은 장애물이 아니다: 0041 p.13 문단이 그것을 피하느라 4pt 로 줄던 문제)
+        others = [o for o in units if o is not u and o.text and o.text.strip()]
         if _conflicts(u, placed, size, font, others):
-            # 크기를 0.25pt씩 줄이며(최소 4pt) 다른 문구를 침범하지 않는 첫 크기를 찾는다
             fixed = False
             sz = size
+            if (box_w > u.rect.width + 2 and not u.obstacles and u.cell is None and not u.rotated
+                    and u.align == "left" and fill_w):
+                # 옆 단 빈자리까지 넓혀 쓰다 옆 단 글과 부딪힌 경우: 먼저 원래 문단 폭으로 다시 맞춰 본다
+                # (0041 p.13 'Therefore, for the operation …' 이 오른쪽 단 끝줄을 피하느라 4pt 한 줄로 줄던 문제)
+                s2, ls2, ok2, _w2 = fit_text(u.ko, font, u.rect.width, u.rect.height, u.rect.width + 1.0,
+                                             bottom - u.rect.y0, base, cfg, hang, u.first_w, None, 0.0)
+                pl2, ar2, ls2 = _place_lines(u, font, s2, ls2)
+                if not _conflicts(u, pl2, s2, font, others) and s2 >= min(size, 0.8 * base):
+                    size, lines, placed, area, fixed = s2, ls2, pl2, ar2, True
+                    box_w = u.rect.width + 1.0
+                    sz = 4.0  # 아래 축소 반복은 건너뛴다
+                    if not ok2:
+                        u.notes.append("OVERFLOW(박스 초과, 글자 축소 한계)")
+            # 크기를 0.25pt씩 줄이며(최소 4pt) 다른 문구를 침범하지 않는 첫 크기를 찾는다
             while sz > 4.0 + 1e-6:
                 sz = max(4.0, sz - 0.25)
                 ls = wrap_text(u.ko, font, sz, box_w, hang, u.first_w, lim_fn)
@@ -6373,7 +6387,8 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
                     break
             u.used_size = size
             if fixed:
-                u.notes.append(f"FIT_SMALLER(겹침 방지로 {size:.1f}pt 축소)")
+                if size < base - 0.6:
+                    u.notes.append(f"FIT_SMALLER(겹침 방지로 {size:.1f}pt 축소)")
             else:
                 u.notes.append("TEXT_OVERLAP(공간 부족 - 확인 필요)")
         if u.ocr:
