@@ -26,6 +26,7 @@ from typing import Optional
 from config import Config
 from engines.glossary_engine import STOP, TOKEN_RE, Glossary, clean_text, numbers_ok, tokens_ok
 from engines.lang_engine import _is_foreign, foreign_dropped
+from engines.lang_engine import _load as _lang_dict
 
 TONES = {
     "formal": "문체: 공손한 설명체. 설명문은 '~합니다', 지시문은 '~하십시오'를 사용합니다.",
@@ -75,7 +76,15 @@ translate or output it.
 "l"<->"1", broken hyphenation). Silently infer the intended English and translate that. Never "fix" tokens.
 10. {tone}
 11. Engineering usage (mistakes seen in past output): "3 off" / "2 Off" = quantity (3개, 2개), never "오프"; "Typ." on a dimension = typical value (대표값); "Rigid" (foundation / support) = 강성(강체); "Seismic sensor/probe" = 속도형 진동 센서; "Medium" as a grade, hardness or viscosity class = 중간 (not 매체); a lance or tube "fouling" another part = 간섭(접촉), not contamination; "Removed" vs "Installed" must keep the original sense. Write Korean only in Hangul (never Chinese characters such as 通電) and never mix Hangul and Latin letters inside one word (Teflon = 테프론).
-12. Bilingual / multilingual text: translate ONLY the English. When an item mixes English with another language (German, Italian, French, Spanish, Dutch, Swedish, Finnish, Polish, Russian, ...), e.g. "Ventil / Valve" or "Benennung / Description", copy the non-English part EXACTLY as written (same spelling, same position, same separators "/", "|", "-", parentheses) and translate only the English part: "Ventil / Valve" -> "Ventil / 밸브". If an item contains no English at all, return it unchanged.
+12. Bilingual / multilingual text: translate ONLY the English. When an item mixes English with another language (German, Italian, French, Spanish, Dutch, Swedish, Finnish, Polish, Russian, ...), e.g. "Ventil / Valve" or "Benennung / Description", copy the non-English part EXACTLY as written (same spelling, same position, same separators "/", "|", "-", parentheses) and translate only the English part: "Ventil / Valve" -> "Ventil / 밸브". If an item contains no English at all, return it unchanged. \
+Exception - Korean already written by the manufacturer: when an item is a Korean sentence with English words mixed \
+in (e.g. "Burner 를 설치하기 전, Boiler steel layout 도면과 ZEECO burner general arrangement 도면을 주의하여 살펴보아야 \
+합니다."), rewrite it as clean, formal written Korean for the plant owner: replace every ordinary English word with \
+the standard Korean term (Burner -> 버너, Boiler -> 보일러, furnace -> 노, purge -> 퍼지, scanner -> 스캐너, \
+steel layout drawing -> 철골 배치 도면, general arrangement drawing -> 일반 배치도) and fix awkward or colloquial \
+phrasing and spacing ("하였는가에 따라" -> "에 따라"), but keep the meaning, the order of information and every sentence. \
+Keep tokens, company / model names, acronyms (ZEECO, KOSHA, BMS) and units as written. Never return such an item \
+unchanged and never leave ordinary English words in it.
 13. Output ONLY valid JSON: {{"translations":[{{"id":"<same id>","ko":"<Korean text>"}}]}}"""
 
 
@@ -397,7 +406,10 @@ def tm_key(text: str) -> str:
 
 
 def tm_get(cache: "Cache", text: str) -> Optional[str]:
-    return cache.get(tm_key(text))
+    hit = cache.get(tm_key(text))
+    if hit and korean_unpolished(text, hit):
+        return None  # 예전에 원문 그대로 저장된 제조사 한글 문장 ('Burner 를 …') → 다시 번역해 다듬는다
+    return hit
 
 
 def tm_put(cache: "Cache", text: str, ko: str):
@@ -433,9 +445,49 @@ def has_stray_hanja(src: str, ko: str) -> bool:
     return bool(ko and _HAN_RE.search(ko) and not _HAN_RE.search(src or ""))
 
 
+_HANGUL_RE = re.compile(r"[가-힣]")
+# 한글 문장 속 영어 낱말: 첫 글자 뒤가 소문자인 3글자 이상 낱말 ('Burner', 'steel', 'layout').
+# 모두 대문자인 회사명·약어('ZEECO', 'KOSHA')와 토큰·숫자가 붙은 코드는 제외
+_KO_EN_WORD_RE = re.compile(r"(?<![A-Za-z0-9\[_])[A-Za-z][a-z]{2,}(?:-[A-Za-z][a-z]+)*(?![A-Za-z0-9\]_])")
+
+
+def korean_mixed_words(src: str) -> list[str]:
+    """제조사가 쓴 한글 문장에 영어 낱말이 섞인 원문(영·한 병기 Zeeco 버너 매뉴얼 0009:
+    'Burner 를 설치하기 전, Boiler steel layout 도면과 ZEECO burner general arrangement 도면을 …')의 영어 낱말 목록.
+    보통 영어 문구, 한글 뒤에 영어를 괄호로 덧붙인 것('개요 (Overview)'), 나란히 쓴 병기 칸('구분 / Description')은 []."""
+    s = TOKEN_RE.sub(" ", src or "")
+    s = re.sub(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+", " ", s)
+    if re.search(r"\s[/|]\s", s):
+        return []  # 나란히 쓴 병기: 영어 조각만 번역 (규칙 12)
+    s = re.sub(r"\([^()가-힣]*\)", " ", s)  # 한글 뒤 괄호 속 영어 = 원어 덧붙임
+    n_ko = len(_HANGUL_RE.findall(s))
+    if n_ko < 8:
+        return []
+    ws = _KO_EN_WORD_RE.findall(s)
+    if not ws or n_ko < 0.15 * sum(len(w) for w in ws):
+        return []
+    d = _lang_dict()
+    if d:  # 보통 영어 낱말만 ('Burner', 'steel'). 사전에 없는 제품·모델 이름('Movitec')은 원래 원문으로 둔다
+        en = d["words"]["en"]
+        ws = [w for w in ws if en.get(w.lower(), 0) >= 15]
+    return ws
+
+
+def korean_unpolished(src: str, ko: str) -> bool:
+    """영어 낱말이 섞인 제조사 한글 원문이 다듬어지지 않고(영어 낱말 절반 이상이 그대로) 돌아왔는가 → 다시 요청"""
+    ws = korean_mixed_words(src)
+    if not ws or not ko:
+        return False
+    left = [w for w in ws if re.search(r"(?<![A-Za-z])" + re.escape(w) + r"(?![A-Za-z])", ko)]
+    return len(left) >= max(1, (len(ws) + 1) // 2)
+
+
 def untranslated_sentence(src: str, ko: str) -> bool:
     """번역문에 한글이 하나도 없고 원문이 영어 '문장'(소문자 낱말 3개 이상)인가 = 번역되지 않고 돌아온 것.
-    (회사명·주소·코드·제품명처럼 원래 그대로 두는 문구는 소문자 낱말이 거의 없어 해당하지 않는다)"""
+    (회사명·주소·코드·제품명처럼 원래 그대로 두는 문구는 소문자 낱말이 거의 없어 해당하지 않는다)
+    영어 낱말이 섞인 제조사 한글 문장이 그대로 돌아온 것도 해당 (korean_unpolished)"""
+    if korean_unpolished(src, ko):
+        return True
     if not ko or re.search(r"[가-힣]", ko):
         return False
     if _is_foreign(TOKEN_RE.sub(" ", src or "")):
@@ -502,9 +554,15 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
             for _ in range(2):
                 # 한자가 섞여 왔던 문구는 이유를 알려 다시 요청 ('안전계装기능', '냉态' - STG 0008-0009)
                 hn = has_stray_hanja(t, best or got.get(i) or "")
-                ko = ask([("0", t)], note=("The previous answer contained Chinese characters (Hanja/Hanzi). Write the "
-                                           "Korean translation in Hangul only - no Chinese characters at all.")
-                         if hn else "").get("0")
+                kp = korean_unpolished(t, best or got.get(i) or t)
+                note = ("The previous answer contained Chinese characters (Hanja/Hanzi). Write the "
+                        "Korean translation in Hangul only - no Chinese characters at all.") if hn else ""
+                if kp and not hn:
+                    # 제조사가 쓴 한글 문장('Burner 를 설치하기 전, Boiler steel layout 도면과 …')이 그대로 돌아옴
+                    note = ("This item is Korean text written by the manufacturer with English words mixed in. Do not "
+                            "return it unchanged: rewrite it as clean formal Korean, replacing the ordinary English words "
+                            "with standard Korean terms (keep tokens, company / model names, acronyms and units).")
+                ko = ask([("0", t)], note=note).get("0")
                 if ko and tokens_ok(t, ko):
                     if (numbers_ok(t, ko) and not untranslated_sentence(t, ko) and not has_stray_hanja(t, ko)
                             and not foreign_dropped(t, ko)):

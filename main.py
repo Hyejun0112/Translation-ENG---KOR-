@@ -140,7 +140,7 @@ from engines.lang_engine import foreign_dropped  # noqa: E402
 from engines.qa_engine import bilingual_rows, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
     MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
-    untranslated_sentence, has_stray_hanja,
+    untranslated_sentence, has_stray_hanja, korean_mixed_words,
     tm_put, translate_texts,
 )
 
@@ -320,7 +320,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-14l"
+LAYOUT_VERSION = "2026-12-14m"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -633,6 +633,8 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
         bare = re.sub(r"(?i)\b(?:mailto:|https?://|www\.)\S*|\S+@\S+|\b[\w-]+(?:\.[\w-]+)+\.(?:com|net|org|cz|de|fi|kr|eu)\b\S*",
                       " ", u.text)
         sentence = len(re.findall(r"\b[a-z]{3,}\b", bare)) >= 3 and not re.search(r"[가-힣]", u.text)
+        # 영어 낱말이 섞인 제조사 한글 문장('Burner 를 설치하기 전, …')이 다듬어지지 않고 그대로 남은 것도 누락 의심 (0009)
+        sentence = sentence or bool(korean_mixed_words(u.text))
         render_failed = any(n.startswith("RENDER_FAILED") for n in u.notes)
         if ((u.status in ("FAILED", "PENDING", "FROM_TM") and not u.ko) or (u.status == "UNCHANGED" and sentence)
                 or render_failed):
