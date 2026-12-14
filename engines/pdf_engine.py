@@ -42,7 +42,7 @@ from config import Config
 from engines.glossary_engine import BULLET_RE, Protector, clean_text, needs_translation
 from engines.scope_engine import A4_AREA, graph_regions, load_scope_keywords, page_scope, smooth_scopes
 from engines.table_engine import (
-    TERMINAL_RE, WORD_CONNECTOR_END_RE, mark_free_parts_lists, cell_merge, column_merge, continues, find_table_cells, is_tabular, layout_available, line_merge, mark_keep_columns,
+    TERMINAL_RE, WORD_CONNECTOR_END_RE, mark_free_parts_lists, mark_header_parts_lists, cell_merge, column_merge, continues, find_table_cells, is_tabular, layout_available, line_merge, mark_keep_columns,
     mark_keep_tables, precompute_layouts,
     merge_unruled_cells, invisible_white_fills, strong_continuation, x_ok, extend_last_column, _centered, _ink_x0, _ink_x1,
 )
@@ -2504,6 +2504,60 @@ NAMEPLATE_TOKEN_RE = re.compile(r"(?i)\b(?:rpm|1/min|kw|hz|bar|m³/h|m3/h|ip\s?\
                                 r"mat\.?\s*no|fabr\.?-?nr|year|jahr|typ|type|code|eff\.|cos\s*φ?|ins\.?\s*cl|°c)\b")
 
 
+KO_BILINGUAL_KEEP = "영한 병기: 원문에 이미 한글 번역이 있음 → 원문 유지"
+
+
+def _hangul_unit(u) -> bool:
+    # 영어 원문에는 한글이 없다 → 한글 글자 3개 이상이면 제조사가 쓴 한글 ('… main fuel line 과 flame scanner 를 위한 …')
+    return len(re.findall(r"[가-힣]", u.text or "")) >= 3
+
+
+def mark_korean_bilingual(units: list, page_rect=None) -> int:
+    """원문에 제조사가 만든 한글 번역이 영어 문단 바로 아래에 붙어 있는 영·한 병기 문서(Zeeco 버너 매뉴얼 0009):
+    1) 한글이 들어 있는 줄은 원문 그대로 ('Instruction 은 다음의 내용을 …' 처럼 영어 낱말이 섞인 줄을 번역기가 고쳐 쓰지 않게)
+    2) 바로 아래(같은 단, 줄 간격 3배 이내로 이어지는 영어 문구 6개 안)에 한글 번역이 있는 영어 문구는 원문 유지
+       (다시 번역하면 같은 한글 문단이 두 번 나온다). 한글 짝이 없는 영어(머리말·그림 제목 등)는 그대로 번역.
+    반환: 원문 유지로 바꾼 문구 수."""
+    txt = [u for u in units if (u.text or "").strip() and not u.rotated]
+    kor = [u for u in txt if _hangul_unit(u)]
+    n = 0
+    for u in kor:
+        if not u.scope_keep:
+            u.scope_keep = KO_BILINGUAL_KEEP
+            n += 1
+    if len(kor) < 2:
+        return n
+
+    def below(u):
+        r = fitz.Rect(u.rect)
+        sz = max(u.size or 10.0, 1.0)
+        cands = [o for o in txt if o is not u and o.rect.y0 >= r.y1 - 0.3 * sz and o.rect.y0 - r.y1 <= 3.0 * sz
+                 and min(o.rect.x1, r.x1) - max(o.rect.x0, r.x0) > 0.4 * min(r.width, o.rect.width)]
+        return min(cands, key=lambda o: o.rect.y0) if cands else None
+
+    band = None
+    if page_rect is not None:  # 머리말·바닥글 띠의 영어(쪽마다 같은 'OPERATING & MAINTENANCE MANUAL')는 다른 쪽처럼 번역
+        H = page_rect.height
+        band = (page_rect.y0 + 0.1 * H, page_rect.y1 - 0.08 * H)
+    for u in txt:
+        if u in kor or u.scope_keep or len(re.findall(r"[A-Za-z]{2,}", u.text)) < 2:
+            continue
+        if band and (u.rect.y1 <= band[0] or u.rect.y0 >= band[1]):
+            continue
+        cur, hit = u, False
+        for _ in range(6):
+            cur = below(cur)
+            if cur is None:
+                break
+            if _hangul_unit(cur):
+                hit = True
+                break
+        if hit:
+            u.scope_keep = KO_BILINGUAL_KEEP
+            n += 1
+    return n
+
+
 def nameplate_regions(page, units: list) -> list:
     """명판 예시 그림(색 바탕 상자 안에 'ID / SN / PO / rpm / kW / Hz / bar' 같은 짧은 항목이 모인 것)의 영역.
     문장(4낱말 이상 소문자 문장)이 있는 상자(경고·참고 상자, 색 칸 표)는 명판이 아니다."""
@@ -2746,6 +2800,7 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
     mark_keep_columns(units)
     mark_keep_tables(units)
     mark_free_parts_lists(units)
+    mark_header_parts_lists(units)
     try:
         mk = flattened_markup(page)
     except Exception:  # noqa: BLE001
@@ -3359,8 +3414,10 @@ CATALOG_EVIDENCE_RE = re.compile(
 # 카탈로그 묶음 안에서 '번역'으로 돌릴 원문유지 사유 (제목·선 개수·이웃 쪽으로 추정한 것만)
 CATALOG_SOFT_KEEP_RE = re.compile(
     r"^(?:제외 문서 제목 '(?:data\s*sheets?|technical\s+data|performance\s+data|design\s+data|catalogu?e|brochure|"
-    r"ordering\s+information|(?:spare\s+)?parts?\s+list|bill\s+of\s+materials?|material\s+specification|"
+    r"ordering\s+information|material\s+specification|"
     r"dimension(?:al)?\s+drawing)'|도면/다이어그램으로 판단|앞뒤 쪽이 모두 원문 유지|.*제조사 카탈로그 데이터시트)", re.I)
+# (부품 목록·BOM 쪽 'Parts list'/'Bill of materials' 는 카탈로그 안이어도 원문 유지 - 사용자 요청 2026-12-14 오후:
+#  오전 수정 뒤 BOM 일부 칸이 번역되던 문제)
 CATALOG_REASON = "제조사 카탈로그 쪽 → 번역 (사용자 요청: 밸브·부품 카탈로그 데이터시트도 번역, 수치·코드·기호는 원문)"
 
 
@@ -3397,22 +3454,41 @@ def unify_catalog_scopes(pages: list, per_page: dict, scopes: dict) -> set:
     return cat
 
 
-_CATALOG_RELEASE_RE = re.compile(r"^(?:수치 위주 표|부품목록 표)")
+# 카탈로그 쪽에서 풀어 주는 것은 '수치 위주 표'(치수·무게·토크 표의 머리글·행 이름)뿐.
+# 부품목록(BOM) 표는 카탈로그 안이어도 통째 원문 유지 (부품 이름 'Body' → '몸체' 처럼 일부만 한글이 되던 문제)
+_CATALOG_RELEASE_RE = re.compile(r"^수치 위주 표")
+_BOM_HEAD_RE = re.compile(r"(?i)^(?:pos(?:ition)?\.?|item(?:\s*no\.?)?|it\.?|q\.?\s?['’]?ty\.?|qty\.?|quantity|pcs\.?|pieces|"
+                          r"part\s*(?:n[°o]\.?|number|nr\.?|#)|p/n|materials?|mat(?:l|')?\.?|spare\s+parts?|"
+                          r"(?:part\s+)?descriptions?|designation|part\s*name|order\s*(?:no\.?|number|code))$")
+
+
+def _bom_like_tables(units: list) -> set:
+    """머리글 행에 부품 목록 머리글(Pos/Item/Qty/Part No./Material/Description …)이 2개 이상인 표 (page, table_id)."""
+    heads: dict = {}
+    for u in units:
+        if u.tkey and u.tkey[1] == 0:
+            t = re.sub(r"[:\s]+$", "", (u.text or "").strip())
+            if _BOM_HEAD_RE.match(t):
+                heads.setdefault((u.page, u.tkey[0]), set()).add(t.lower())
+    return {k for k, v in heads.items() if len(v) >= 2}
 
 
 def release_catalog_table_keeps(units: list) -> int:
-    """카탈로그 쪽의 표: 수치 위주 표·부품 목록 표라서 통째로 원문 유지한 칸 중, 낱말이 있는 칸(머리글·행 이름·
-    부품 이름·재질: 'Weight (kg)', 'Mounting plate', 'Short', 'Body', 'Stainless steel')은 번역한다.
+    """카탈로그 쪽의 표: 수치 위주 표라서 통째로 원문 유지한 칸 중, 낱말이 있는 칸(머리글·행 이름:
+    'Weight (kg)', 'Mounting plate', 'Short')은 번역한다. 부품목록(BOM) 표는 원문 그대로.
     수치·코드·기호만 있는 칸('F07', 'DN 25', 'L', 'CF8M')은 원문 그대로. 반환: 번역으로 돌린 칸 수."""
     n = 0
     # 글자 인코딩이 깨진 칸이 섞인 표(쪽): 읽히는 칸만 번역되면 '핸들'·'볼' 두 칸만 한글이 된다 → 표 전체 원문
     bad = {(u.page, u.tkey[0] if u.tkey else None) for u in units if not u.ocr and is_garbled_text(u.text)}
     bad_pages = {pg for pg, _ in bad}
+    bom = _bom_like_tables(units)
     for u in units:
         if not _CATALOG_RELEASE_RE.match(u.scope_keep or ""):
             continue
         if (u.page, u.tkey[0] if u.tkey else None) in bad or (not u.tkey and u.page in bad_pages):
             continue
+        if u.tkey and (u.page, u.tkey[0]) in bom:
+            continue  # 수치 위주로 잡혔어도 머리글이 부품 목록(Pos·Qty·Part No.·Material)이면 BOM → 원문
         words = [w for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", u.text) if len(w) >= 3]
         # 대문자 약어·재질 기호('PTFE', 'WCB', 'AISI')만 있는 칸은 번역할 말이 없다
         real = [w for w in words if not (w.isupper() and len(w) <= 5)]
@@ -6567,7 +6643,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 97  # 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 98  # 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -7101,6 +7177,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 for u in us:
                     if not u.scope_keep and plate.contains(fitz.Rect(u.rect)):
                         u.scope_keep = "명판 그림 안의 글 (원문 유지)"
+        # 영·한 병기(원문에 한글 번역이 이미 있음): 한글 줄과 그 짝 영어 문구는 원문 유지 (Zeeco 버너 매뉴얼 0009)
+        mark_korean_bilingual(us, doc[pno].rect)
         if prose and "카탈로그 데이터시트" in (why or ""):
             # 제조사 카탈로그 데이터시트: 진짜 설명 문장만 (마침표로 끝난 4낱말 이상, 또는 8낱말 이상 중 소문자 5개 이상).
             # 제목('COM-Module with two micro switches …')·값 칸('Aluminium with high vision beacon')·
@@ -7137,8 +7215,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         prose = prose | run_ids
         for i, u in enumerate(us):
             u.idx = i
-            if (u.scope_keep or "").startswith("검토 마크업"):
-                pass  # 페이지에 박힌 검토 의견은 범위 설정과 상관없이 번역하지 않는다
+            if (u.scope_keep or "").startswith(("검토 마크업", "영한 병기")):
+                pass  # 페이지에 박힌 검토 의견·원문에 이미 있는 한글은 범위 설정과 상관없이 번역하지 않는다
             elif not ok and id(u) not in prose:
                 u.scope_keep = why
             elif cfg.scope != "om":

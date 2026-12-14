@@ -983,6 +983,59 @@ def mark_free_parts_lists(units: list[Unit]):
             y = max(o.rect.y1 for o in line)
 
 
+PART_HDR_RE = re.compile(r"(?i)^(?:parts?|part\s*name|components?|descriptions?|designation|denomination|"
+                         r"(?:part\s+)?description|name|item\s+description)$")
+NUM_HDR_RE = re.compile(r"(?i)^(?:n[º°o]\.?|pos(?:ition)?\.?|item|it\.?|nr\.?|ref\.?|#)$")
+
+
+def mark_header_parts_lists(units: list[Unit]) -> int:
+    """머리글 줄이 표 밖에 따로 있는 부품·재질 목록('Nº | Part | Material' + 'BODY | Cast Iron EN-JL1040' 행)을
+    통째로 원문 유지한다 (0041 Comeval 볼 밸브 'Parts and Materials': 머리글은 표로 안 잡혀 BOM 판단이 안 되고
+    부품 이름·재질만 번역되던 문제). 머리글: 재질 열 + (번호 열 또는 수량 열) + 부품 이름 열.
+    행: 머리글 아래 같은 가로 범위에서 줄 간격이 일정하게 이어지는 줄 (설명 문장 줄에서 멈춘다). 반환: 원문 유지한 칸 수."""
+    txt = [u for u in units if u.kind == "text" and not u.rotated and (u.text or "").strip()]
+    n = 0
+    done: set = set()
+    for h in txt:
+        if id(h) in done or not MAT_HDR_RE.match(re.sub(r"[:\s]+$", "", h.text.strip())):
+            continue
+        sz = max(h.size or 10.0, 1.0)
+        cy = (h.rect.y0 + h.rect.y1) / 2
+        row = [o for o in txt if abs((o.rect.y0 + o.rect.y1) / 2 - cy) < 0.5 * sz]
+        heads = [re.sub(r"[:\s]+$", "", o.text.strip()) for o in row]
+        if not (any(NUM_HDR_RE.match(t) or QTY_HDR_RE.match(t) or PARTNO_HDR_RE.match(t) for t in heads)
+                and any(PART_HDR_RE.match(t) for t in heads)) or len(row) > 8:
+            continue
+        x0 = min(o.rect.x0 for o in row) - 3 * sz
+        x1 = max(o.rect.x1 for o in row) + 6 * sz
+        hit = list(row)
+        y = max(o.rect.y1 for o in row)
+        pitch = None
+        for _ in range(80):
+            nxt = [o for o in txt if o.rect.y0 >= y - 0.3 * sz and o.rect.y0 <= y + 2.5 * sz
+                   and o.rect.x0 >= x0 and o.rect.x1 <= x1 and o not in hit]
+            if not nxt:
+                break
+            top = min(o.rect.y0 for o in nxt)
+            line = [o for o in nxt if o.rect.y0 < top + 0.6 * sz]
+            if any(len(re.findall(r"\b[a-z]{2,}\b", o.text)) >= 5 for o in line):
+                break  # 표 아래 설명 문장
+            gap = top - y
+            if pitch is not None and gap > pitch + 1.2 * sz:
+                break
+            pitch = gap if pitch is None else max(pitch, gap)
+            hit += line
+            y = max(o.rect.y1 for o in line)
+        if len(hit) - len(row) < 4:
+            continue  # 행이 거의 없으면 목록이 아님 (본문의 '재질' 문장 등)
+        for o in hit:
+            done.add(id(o))
+            if not o.scope_keep:
+                o.scope_keep = "부품목록 표 → 원문 유지"
+                n += 1
+    return n
+
+
 def mark_keep_tables(units: list[Unit]):
     """표 전체를 원문 유지한다.
     (1) 숫자 칸이 70% 이상인 수치표(계수·용량·치수·압력-온도 표): 머리글만 번역되면 'αw max.' → '최대 w' 처럼 깨진다
