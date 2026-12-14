@@ -118,9 +118,10 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                     size_bad.append(pno + 1)
                 try:  # 화면에 놓인 그림 개수 (스캔/사진/로고/스탬프)
                     def big(pg):  # 1~2pt 짜리 점(글자처럼 쓰인 그림)은 세지 않는다
+                        m_ = pg.rotation_matrix  # 회전 쪽: 그림 좌표는 회전 전 기준 → 보이는 좌표로 (0041 p.280 오경보)
                         return sum(1 for im in pg.get_image_info()
                                    if im["bbox"][2] - im["bbox"][0] >= 4 and im["bbox"][3] - im["bbox"][1] >= 4
-                                   and not (fitz.Rect(im["bbox"]) & pg.rect).is_empty)  # 페이지 밖 그림 제외
+                                   and not ((fitz.Rect(im["bbox"]) * m_) & pg.rect).is_empty)  # 페이지 밖 그림 제외
                     if big(a) - (img_delta or {}).get(pno, 0) != big(b) and not visually_same(a, b):
                         img_bad.append(pno + 1)  # (평면화 마크업의 서명 그림을 지운 만큼은 정상)
                 except Exception:  # noqa: BLE001

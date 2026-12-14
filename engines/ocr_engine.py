@@ -39,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover
     pytesseract = None  # type: ignore
 
-OCR_VERSION = "24"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
+OCR_VERSION = "25"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
 
 DEFAULT_BULLET_RE = re.compile(
     r"^\s*(?:\*{1,3}\d{1,2}\)|[•●▪■◦○‣·*\-–—]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\d+(?:\.\d+)+\.?)\s+"
@@ -613,7 +613,10 @@ def words_to_lines(words: list[Word], gap_factor: float) -> list[Line]:
             w0 = ws[0]
             if FOOTNOTE_MARK_RE.fullmatch(w0.text) and w0.text[-1:] in "]}":
                 w0.text = re.sub(r"[)\]}]+$", ")", w0.text)  # OCR 이 ')' 를 ']' 로 읽은 각주 번호('*8]') 바로잡기
-            if is_junk_marker(w0.text, w0.conf, ws[1].text) or (marker and len(w0.text) <= 2 and w0.conf <= 60):
+            # 줄 앞의 큰 둥근 아이콘(경고 '!' 원 등)을 '0' 'Qo' 'OQ' 로 읽은 조각: 뒤 낱말보다 훨씬 큰 1~3글자
+            # (0041 SKF 윤활제 쪽: 아이콘이 글로 묶여 지워지고 그 자리에 번역문이 겹쳐 찍히던 문제)
+            big_icon = len(w0.text.strip()) <= 3 and w0.h >= 1.6 * max(ws[1].h, 1.0)
+            if big_icon or is_junk_marker(w0.text, w0.conf, ws[1].text) or (marker and len(w0.text) <= 2 and w0.conf <= 60):
                 # 로고 상자 안에 들어 있는 작은 조각들(로고의 일부를 글자로 읽은 것)도 함께 뗀다
                 ws = [w for w in ws[1:] if not (w.x0 >= w0.x0 - 1 and w.x1 <= w0.x1 + 1 and w.h < 0.8 * w0.h)]
                 marker = True
