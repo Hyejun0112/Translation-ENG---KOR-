@@ -87,6 +87,11 @@ OM_Translator.pyw 더블클릭 → API 키 저장(처음 한 번) → [PDF 추�
 - **페이지 전체 원문 유지 (Drawing / Datasheet 제외)**: 제목이 Datasheet, Technical Data, Parts List, Bill of Material,
   Certificate, P&ID, PFD, Logic/Wiring/Single Line Diagram, GA/Arrangement/Dimensional Drawing 등인 페이지, A3 이상 도면 페이지
   (본문 속 "P&ID No. 0061" 같은 참조는 무시하고, 문장 위주 페이지는 번역)
+- **A3 크기라도 카탈로그 펼침면은 번역** (2026-12-14 사용자 요청, 0009 95~100·119·559쪽): A4 두 쪽을 붙인
+  제조사 카탈로그·브로슈어(설명 문장 줄 10줄 이상)는 도면으로 보지 않고 보통 쪽처럼 판단한다. 부품목록 표는 원문 유지.
+  번역 문단은 옆 제품 사진 앞에서 줄을 바꿔 사진 위로 번지지 않는다.
+- **스캔 카탈로그 쪽마다 같은 자리의 큰 제목(제품 이름 띠)은 통일**: 한 쪽이라도 사진/무늬 배경이라 원문이면
+  이웃 쪽(3쪽 이내)의 같은 자리 제목도 원문 (0009 49~51쪽 'Igniter Exciter / Cable Lead / Spark Plug' 중 50쪽만 번역되던 문제).
 - **제조사 카탈로그(밸브·액추에이터·솔레노이드 밸브 등 부품 카탈로그) 쪽은 번역** (2026-12-14 사용자 요청):
   "reserves the right to make changes", "subject to change without notice", "Ordering information" 같은 카탈로그 문구가 있는 쪽과
   그 문구가 있는 쪽 사이에 낀 쪽의 데이터시트·주문 정보·부품표·기술 데이터 쪽은 쪽마다 번역/원문이 갈리지 않게 모두 번역합니다.

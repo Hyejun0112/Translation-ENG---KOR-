@@ -427,12 +427,30 @@ def smooth_scopes(pages: list[int], scopes: dict, units_by_page: dict) -> None:
         i = max(j, i + 1)
 
 
+def large_brochure_page(page) -> bool:
+    """A3 이상 큰 쪽이지만 도면이 아니라 A4 두 쪽을 펼쳐 붙인 제조사 카탈로그·브로슈어
+    (0009 95~100쪽 FLOWBUS EPR 액추에이터, 119·559쪽 HKC APL 리밋 스위치 박스: 설명 문단이 많다).
+    설명 문장 줄(소문자 낱말 6개 이상)이 10줄 이상이면 브로슈어. 도면·P&ID 는 이런 줄이 거의 없다."""
+    try:
+        n = 0
+        for b in page.get_text("dict")["blocks"]:
+            for ln in b.get("lines", []):
+                t = " ".join(sp["text"] for sp in ln["spans"])
+                if len(re.findall(r"\b[a-z]{2,}\b", t)) >= 6:
+                    n += 1
+                    if n >= 10:
+                        return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]:
     """(번역 여부, 사유)"""
     # 떼어 낸 글머리 기호/번호(원문 유지 문구로만 남긴 것)는 쪽 판단에 넣지 않는다 (짧은 라벨로 세면 도면으로 오판)
     units = [u for u in units if not (u.scope_keep or "").startswith("글머리 기호")]
     area = abs(page.rect)
-    if area > A4_AREA * 1.6:
+    if area > A4_AREA * 1.6 and not large_brochure_page(page):
         if not (drawings_count < 200 and len(units) <= 40
                 and any(len(u.text) <= 60 and INDEX_PAGE_RE.search(u.text) for u in units)):
             return False, "대형 페이지(A3 이상) → 도면으로 판단"
