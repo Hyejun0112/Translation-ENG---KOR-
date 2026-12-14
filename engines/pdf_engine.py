@@ -7723,8 +7723,9 @@ UNIT_ONLY_RE = re.compile(r"[\[(]?\s*%s(?:\s*[/·]\s*%s)*\s*[\])]?" % (_UNIT_WOR
 # 관용 나사 규격 ('1/4"NPT', '3/4 -14 NPT', 'Rc 1/2', 'G(PF) 1/2'): 'NPT' 가 영어 낱말로 보여 번역에 보내져
 # 치수표 칸이 '1/4" 자가…' 처럼 바뀌던 문제 (0009 Start-up burner FLOWBUS 액추에이터 치수표 p.109)
 # 바닥글의 회사 누리집 주소만 있는 문구('bmh.fi', 'www.skf.com', 'sensing.honeywell.com')는 원문
-DOMAIN_ONLY_RE = re.compile(r"(?i)(?:https?://)?(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|fi|de|it|fr|se|dk|no|nl|"
-                            r"at|ch|es|uk|eu|cn|jp|kr|co\.kr|co\.uk|com\.cn|info|biz)(?:/\S*)?")
+# (주소는 소문자로 쓴다: 'Doc.No'·'Rev.No' 같은 머리글은 해당 없음. www/http 가 없으면 소문자만)
+DOMAIN_ONLY_RE = re.compile(r"(?:(?i:https?://|www\.)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|[a-z0-9-]+(?:\.[a-z0-9-]+)*)"
+                            r"\.(?:com|net|org|fi|de|fr|se|dk|nl|ch|uk|eu|cn|jp|kr|co\.kr|co\.uk|com\.cn|info|biz)(?:/\S*)?")
 _THREAD_CODE_RE = re.compile(r"(?<![A-Za-z])(?:NPTF?|NPSM?|NPSC|BSPP|BSPT|BSP|PT|PF|PS|Rc|Rp|UNC|UNF|UNEF)(?![A-Za-z])")
 
 
