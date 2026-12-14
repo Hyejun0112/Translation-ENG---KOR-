@@ -130,8 +130,11 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                     try:
                         def sig(pg):  # 쪽 안의 선·도형 (쪽 밖의 보이지 않는 선 = 글자 외곽선 굵기 고정용은 제외)
                             c = Counter()
+                            # 회전된 쪽(/Rotate 90)은 결과에서 보이는 모습 그대로 정규화되므로 보이는 좌표로 비교
+                            # (0041 18쪽: 선이 그대로인데 '빠짐'으로 잘못 표시되던 문제)
+                            m_ = pg.rotation_matrix
                             for d_ in pg.get_cdrawings():
-                                r_ = fitz.Rect(d_["rect"])
+                                r_ = fitz.Rect(d_["rect"]) * m_
                                 if r_.intersects(pg.rect + (-50, -50, 50, 50)):
                                     c[(round(r_.x0), round(r_.y0), round(r_.x1), round(r_.y1), d_.get("type"))] += 1
                             return c
