@@ -140,7 +140,7 @@ from engines.lang_engine import foreign_dropped  # noqa: E402
 from engines.qa_engine import bilingual_rows, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
     MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
-    untranslated_sentence,
+    untranslated_sentence, has_stray_hanja,
     tm_put, translate_texts,
 )
 
@@ -320,7 +320,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-11i"
+LAYOUT_VERSION = "2026-12-14a"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -453,8 +453,10 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 if re.search(r"\b\d{1,2}[.)][A-Z]{3,}", u.text):
                     continue  # '1.FUSES:' 처럼 번호+대문자 제목: 예전 보호 규칙으로 저장된 번역은 다시 번역
                 hit = tm_get(cache, u.text)
-                if hit is not None and (untranslated_sentence(u.text, hit) or foreign_dropped(u.text, hit)):
-                    hit = None  # 예전에 영어 문장 그대로 저장된 번역, 병기 문구의 외국어까지 번역된 예전 번역 → 다시 번역
+                if hit is not None and (untranslated_sentence(u.text, hit) or foreign_dropped(u.text, hit)
+                                        or has_stray_hanja(u.text, hit)):
+                    hit = None  # 예전에 영어 문장 그대로 저장된 번역, 병기 문구의 외국어까지 번역된 예전 번역,
+                    #             한자가 섞인 예전 번역('상부 및 通電 시' - 0028 9쪽) → 다시 번역
                 if hit is not None and any(ko not in hit for en, ko, note in tgloss.find(u.text)
                                            if note in ("문서 용어(자동)", "장비 용어") and ko != "KEEP"):
                     hit = None  # 예전 번역이 문서 용어·장비 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다

@@ -449,7 +449,12 @@ def language_switch(a: str, b: str) -> bool:
     eb, fb, _, _, _ = line_lang(b)
     a_fo = fa >= 0.9 and ea <= 0.3 * fa
     b_fo = fb >= 0.9 and eb <= 0.3 * fb
-    return (a_fo and is_english(b)) or (b_fo and is_english(a))
+
+    def plain_en(t: str, f: float) -> bool:
+        # 외국어 근거가 전혀 없고 흔한 영어 낱말(4글자 이상)이 있는 짧은 줄 ('Torque lbft at Δp 232 PSI':
+        # 'torque' 는 프랑스어에도 있어 영어 점수가 0 이다 → is_english 로는 못 잡는다)
+        return f == 0 and any(len(w) >= 4 and _en_known(w) for w in WORD_RE.findall(t))
+    return ((a_fo and (is_english(b) or plain_en(b, fb))) or (b_fo and (is_english(a) or plain_en(a, fa))))
 
 
 def foreign_lang_name(text: str) -> str:

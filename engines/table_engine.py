@@ -189,11 +189,19 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         return True
     if abs(a["_size"] - b["_size"]) > 0.6:
         return False
+    sa, sb = _line_style(a), _line_style(b)
+    if sa and sb and sa[0] != sb[0] and sa[1] != sb[1]:
+        # 글자색과 기울임이 함께 바뀐 줄 = 다른 문구 (병기 표지 제목: 회색 'Sarja Ecostar 77' / 파란 기울임 'BALL VALVE')
+        return False
     if a["_size"] >= 14 and _line_bold(a) != _line_bold(b):
         return False  # 큰 제목 두 줄의 굵기가 다름 ('Technical Information' / 'iTHERM TM131'): 제목 + 제품명
     if (_line_bold(a) is True and _line_bold(b) is False and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 8
             and (a["bbox"][2] - a["bbox"][0]) < 0.8 * max(a.get("_limit", a["bbox"][2]) - a.get("_left", a["bbox"][0]), 1.0)):
         return False  # 짧은 굵은 소제목 다음의 보통 글씨 본문 ('Degree of protection' / 'max. IP68, type 4X, …')
+    if (_line_bold(a) is True and _line_bold(b) is False and len(b["_text"].strip()) <= 12
+            and not re.search(r"[a-z]{2,}", b["_text"]) and re.search(r"[A-Za-z]{2,}", a["_text"])
+            and not WORD_CONNECTOR_END_RE.search(a["_text"])):
+        return False  # 굵은 열 머리글 아래의 값·코드 칸 ('CODE' / '77', 'KOODI' / '77' - 0043 AVS 주문 정보 9쪽)
     if (a.get("_ul", 0.0) >= 0.85) != (b.get("_ul", 0.0) >= 0.85):
         return False
     pitch = b["_oy"] - a["_oy"]
@@ -251,6 +259,16 @@ def _line_bold(ln: dict):
     if not sp:
         return None
     return all(bool(s.get("flags", 0) & 16) or bool(_BOLD_NAME_RE.search(s.get("font", ""))) for s in sp)
+
+
+def _line_style(ln: dict):
+    """줄 전체가 한 가지 글자색·기울임이면 (색, 기울임), 섞였거나 정보가 없으면 None"""
+    sp = [s for s in ln.get("spans", []) if re.search(r"\w", s.get("text", ""))]
+    if not sp:
+        return None
+    st = {(s.get("color"), bool(s.get("flags", 0) & 2) or bool(re.search(r"(?i)italic|oblique", s.get("font", ""))))
+          for s in sp}
+    return st.pop() if len(st) == 1 else None
 
 
 def strong_continuation(a: dict, b: dict) -> bool:
@@ -522,6 +540,8 @@ def _col_continues(a: dict, b: dict) -> bool:
     좁은 열에서 칸을 꽉 채운 목록 항목('Leak into condensate' / 'Make-up water quality')은 새 항목으로 본다."""
     if LABEL_NUM_RE.match(b["_text"]) and LABEL_NUM_RE.match(a["_text"]):
         return False  # 'Fig. 1' / 'Fig. 2' 번호 칸은 줄마다 새 항목
+    if language_switch(a["_text"], b["_text"]):
+        return False  # 병기: 핀란드어 줄 아래 영어 줄('Vääntömomentti Nm kun Δp …' / 'Torque lbft at Δp …')은 다른 문구
     if strong_continuation(a, b) or _starts_like_continuation(b["_text"]) or CONNECTOR_END_RE.search(a["_text"]):
         return True
     left, limit = a.get("_left", a["bbox"][0]), a.get("_limit", a["bbox"][2])

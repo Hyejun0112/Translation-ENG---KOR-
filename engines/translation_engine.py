@@ -447,8 +447,10 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
     missing = []
     for t in texts:
         hit = cache.get(cache_key(cfg, gloss, t))
-        # 영어 그대로 저장된 예전 결과, 병기 문구의 외국어 부분까지 번역된 예전 결과는 다시 번역
-        if hit is not None and not untranslated_sentence(t, hit) and not foreign_dropped(t, hit):
+        # 영어 그대로 저장된 예전 결과, 병기 문구의 외국어 부분까지 번역된 예전 결과,
+        # 한자가 섞인 예전 결과('상부 및 通電 시' - 한자 재요청 기능 이전에 저장된 캐시, 0028 9쪽)는 다시 번역
+        if (hit is not None and not untranslated_sentence(t, hit) and not foreign_dropped(t, hit)
+                and not has_stray_hanja(t, hit)):
             results[t] = hit
         else:
             missing.append(t)

@@ -87,6 +87,13 @@ OM_Translator.pyw 더블클릭 → API 키 저장(처음 한 번) → [PDF 추�
 - **페이지 전체 원문 유지 (Drawing / Datasheet 제외)**: 제목이 Datasheet, Technical Data, Parts List, Bill of Material,
   Certificate, P&ID, PFD, Logic/Wiring/Single Line Diagram, GA/Arrangement/Dimensional Drawing 등인 페이지, A3 이상 도면 페이지
   (본문 속 "P&ID No. 0061" 같은 참조는 무시하고, 문장 위주 페이지는 번역)
+- **제조사 카탈로그(밸브·액추에이터·솔레노이드 밸브 등 부품 카탈로그) 쪽은 번역** (2026-12-14 사용자 요청):
+  "reserves the right to make changes", "subject to change without notice", "Ordering information" 같은 카탈로그 문구가 있는 쪽과
+  그 앞뒤 3쪽의 데이터시트·주문 정보·부품표·기술 데이터 쪽은 쪽마다 번역/원문이 갈리지 않게 모두 번역합니다.
+  표의 수치·코드·부품 번호·Tag·재질 기호(CF8M, G 1/4, 2623079 …)는 원문 그대로, 낱말이 있는 머리글·행 이름·부품 이름만 번역.
+  도면으로 판단한 쪽은 그 쪽 자체에 카탈로그 문구가 있을 때만 번역(다른 제조사의 표제란 도면 양식은 원문 유지).
+  인증서·적합성 선언서·프로젝트 양식 데이터시트(INSTRUMENT SPECIFICATION 등)·P&ID·배선도·A3 도면은 지금처럼 원문 유지.
+- **번역문에는 한자를 쓰지 않습니다**: 한자가 섞여 오면 다시 요청하고, 예전에 저장된 번역 메모리에 한자가 있으면 다시 번역합니다.
 - **표지·문서 송부 양식·문서 목록은 항상 번역**: 문서 제목에 "Data sheets", "Catalogue" 같은 말이 들어 있어도
   표지(JOB TITLE / DOC NO. / VENDOR …, Subject / Document code / Checked by …)와 Table of Contents, Document List 페이지는 번역합니다.
 - **병기(여러 나라 말) 문서는 영어만 번역**: 영어와 독일어·이탈리아어·프랑스어·스페인어·네덜란드어·스웨덴어·핀란드어·폴란드어·

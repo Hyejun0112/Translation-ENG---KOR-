@@ -466,8 +466,8 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
                 if not hard:
                     s = dict(s, _soft=True)  # 수식 경계로만 나뉨 (문장 중간 수식이면 다시 붙임)
             elif icon_gap and ic["vec"]:  # 문장 중간 도형 아이콘 → 표시 기호
-                cur.append(dict(s, text=f" ⟦I{ic['id']}⟧ ", bbox=tuple(ic["r"]), _icon_id=ic["id"],
-                                _icon_rect=tuple(ic["r"])))
+                cur.append(dict(s, text=f" ⟦I{ic['id']}⟧" + ("" if s.get("_icon_tight") else " "), bbox=tuple(ic["r"]),
+                                _icon_id=ic["id"], _icon_rect=tuple(ic["r"])))
         cur.append(s)
         last = s
     if cur:
@@ -800,6 +800,51 @@ def mark_foreign_language(page, units: list[Unit], force: bool = False) -> int:
             for u in cells:
                 if not verdict[id(u)] and line_lang(u.text)[0] < lim:
                     verdict[id(u)] = True
+    # 글씨 모양으로 언어를 나눈 병기 쪽(AVS: 핀란드어는 바로 선 글씨, 영어는 기울임 글씨): 판단이 애매한 문구
+    # ('Sarja Ecostar 77 & Ballstar 50' - 제품명뿐이라 낱말 근거가 약함)는 같은 글씨 모양의 다른 문구 언어를 따른다
+    def _ital(u) -> Optional[bool]:
+        for sg in u.segs or []:
+            for sp in sg.get("spans", []):
+                if sp.get("text", "").strip():
+                    f = (sp.get("font") or "").lower()
+                    return bool(sp.get("flags", 0) & 2) or "italic" in f or "oblique" in f
+        return None
+    sty: dict = {}
+    for u in cand:
+        it = _ital(u)
+        if it is None:
+            continue
+        en, fo, _, _, _ = line_lang(u.text)
+        c = sty.setdefault(it, [0, 0])
+        if verdict[id(u)] and fo >= 1.0:
+            c[0] += 1
+        elif not verdict[id(u)] and en >= 1.0:
+            c[1] += 1
+    for it in (True, False):
+        fo_c, en_c = sty.get(it, [0, 0])
+        o_fo, o_en = sty.get(not it, [0, 0])
+        if fo_c >= 5 and en_c <= 0.15 * fo_c and o_en >= 5 and o_fo <= 0.15 * o_en:
+            for u in cand:
+                if not verdict[id(u)] and _ital(u) is it and line_lang(u.text)[0] < 1.0:
+                    verdict[id(u)] = True
+    # 머리글 행이 모두 외국어인 표(핀란드어 부품표 'NO | NIMI | MATERIAALI | KPL'): 표 전체가 그 언어다.
+    # 영어로도 읽히는 칸('Vinyl', 'CF3M (hits. päät AISI 316 L)')도 원문 (옆의 영어 표가 따로 번역된다)
+    heads: dict = {}
+    for u in cand:
+        if u.tkey and u.tkey[1] == 0:
+            heads.setdefault(u.tkey[0], []).append(u)
+    for tk, hs in heads.items():
+        hs_w = [h for h in hs if re.search(r"[A-Za-zÀ-ÿ]{3,}", h.text)]
+        if len(hs_w) < 2 or not all(verdict[id(h)] for h in hs_w):
+            continue
+        body = [u for u in cand if u.tkey and u.tkey[0] == tk and u.tkey[1] > 0]
+        n_fo = sum(1 for u in body if verdict[id(u)] and line_lang(u.text)[1] >= 1.0)
+        if n_fo < 3:
+            continue
+        for u in body:
+            en, fo, n_en, _, _ = line_lang(u.text)
+            if not verdict[id(u)] and not (n_en >= 3 and fo == 0):
+                verdict[id(u)] = True
     # 외국어 근거가 약한 문구(한 낱말 라벨 'Spanner', 'Lever', 상표 이름)는 이 쪽에 뚜렷한 외국어 글이 여럿
     # (3개 이상) 있을 때만 외국어로 본다 → 영어 매뉴얼 쪽의 낱말 하나가 원문으로 남지 않게
     strong = sum(1 for u in cand if verdict[id(u)] and line_lang(u.text)[1] >= 2.0)
@@ -1119,6 +1164,74 @@ def _inline_icon_in_gap(r, gx0: float, gx1: float, y0: float, y1: float, size: f
         return False
     cy = (r.y0 + r.y1) / 2
     return y0 - 0.2 * size <= cy <= y1 + 0.2 * size
+
+
+def split_spans_at_icons(page, d: dict, icons: list) -> int:
+    """한 글자 조각 안의 빈칸(공백 글자) 자리에 도형으로 그린 기호가 있으면 그 자리에서 조각을 나눈다.
+    (0043 AVS 토크 표 주석 'Torque lbft at [Δ 도형]p 232 PSI': Δ 가 글자가 아니라 선으로 그려져 있다.
+    나누지 않으면 Δ 는 제자리 장애물이 되어 번역문이 그 앞에서 줄을 바꾸고 'p 232 PSI에서의 Δ / 토크 lbft' 처럼
+    엉뚱한 낱말 옆에 남았다. 나누면 split_line_segments 가 표시 기호 ⟦I⟧ 로 바꿔 번역문과 함께 옮긴다)"""
+    vec = [ic for ic in icons if ic["vec"] and not ic.get("has_text")]
+    if not vec:
+        return 0
+    blocks = [b for b in d.get("blocks", []) if b.get("type") == 0]
+    cand = []
+    for b in blocks:
+        for ln in b["lines"]:
+            for sp in ln["spans"]:
+                if " " not in sp["text"].strip():
+                    continue
+                r = fitz.Rect(sp["bbox"])
+                sz = max(sp["size"], 1.0)
+                if any(ic["r"].x0 > r.x0 and ic["r"].x1 < r.x1 and ic["r"].width <= 1.5 * sz
+                       and r.y0 - 0.2 * sz <= (ic["r"].y0 + ic["r"].y1) / 2 <= r.y1 + 0.2 * sz for ic in vec):
+                    cand.append((ln, sp))
+    if not cand:
+        return 0
+    try:
+        raw = page.get_text("rawdict", flags=TEXT_FLAGS)
+    except Exception:  # noqa: BLE001
+        return 0
+    chars: dict = {}
+    for b in raw.get("blocks", []):
+        for ln in b.get("lines", []) if b.get("type") == 0 else []:
+            for sp in ln["spans"]:
+                chars[tuple(round(v, 1) for v in sp["bbox"])] = sp.get("chars", [])
+    n = 0
+    for ln, sp in cand:
+        t = sp["text"]
+        cs = chars.get(tuple(round(v, 1) for v in sp["bbox"]))
+        if not cs or len(cs) != len(t):
+            continue
+        sz = max(sp["size"], 1.0)
+        cuts = []
+        for m in re.finditer(r" +", t):
+            a, e = m.start(), m.end()
+            if a == 0 or e >= len(t):
+                continue
+            gx0, gx1 = cs[a - 1]["bbox"][2], cs[e]["bbox"][0]
+            for ic in vec:
+                r = ic["r"]
+                if (r.x0 >= gx0 - 1.0 and r.x1 <= gx1 + 1.0 and r.width <= 1.5 * sz
+                        and sp["bbox"][1] - 0.2 * sz <= (r.y0 + r.y1) / 2 <= sp["bbox"][3] + 0.2 * sz):
+                    # 기호 바로 뒤에 글자가 붙어 있으면('Δp') 번역문에서도 띄우지 않는다
+                    cuts.append((a, e, gx1 - r.x1 < 0.25 * sz))
+                    break
+        if not cuts:
+            continue
+        pieces, pos, tight = [], 0, False
+        for a, e, tg in cuts + [(len(t), len(t), False)]:
+            if a > pos:
+                pc = dict(sp, text=t[pos:a], bbox=(cs[pos]["bbox"][0], sp["bbox"][1], cs[a - 1]["bbox"][2], sp["bbox"][3]),
+                          origin=tuple(cs[pos]["origin"]))
+                if tight:
+                    pc["_icon_tight"] = True
+                pieces.append(pc)
+            pos, tight = e, tg
+        i = ln["spans"].index(sp)
+        ln["spans"][i:i + 1] = pieces
+        n += len(cuts)
+    return n
 
 
 def join_icon_split_lines(d: dict, icons: list, vedges: Optional[list] = None, cells: Optional[list] = None) -> None:
@@ -2098,6 +2211,218 @@ def join_garbled_fragments(d: dict) -> int:
     return n
 
 
+# 글자 코드가 엉뚱하게 저장된 기호 글꼴의 글자 → 모양을 그려 비교할 후보 글자
+_GLYPH_CANDS = "°•■□▪≤≥<>±×µΩΔ∅→←·–−%[]{}|ΨΣΦ∫^~®©™√∞≈≠‰†‡§¶αβγδεθλπστφω"
+_GLYPH_REF: dict = {}
+_GLYPH_CACHE: dict = {}
+_GLYPH_N = 24
+
+
+def _ink_box(samples: bytes, w: int, h: int, n: int):
+    """회색조/색 픽셀 → 잉크(어두운 점) 상자 (x0, y0, x1, y1) 또는 None"""
+    xs0, ys0, xs1, ys1 = w, h, -1, -1
+    for y in range(h):
+        row = samples[y * w * n:(y + 1) * w * n:n]
+        idx = [i for i, v in enumerate(row) if v < 140]
+        if idx:
+            xs0, xs1 = min(xs0, idx[0]), max(xs1, idx[-1])
+            ys0, ys1 = min(ys0, y), max(ys1, y)
+    return None if xs1 < 0 else (xs0, ys0, xs1 + 1, ys1 + 1)
+
+
+def _glyph_sig(pix, base_y: float, size_px: float):
+    """잉크 모양 서명: (24x24 이진 그림, 가로세로 비, 위·아래 끝의 기준선 대비 높이(글자 크기 단위), 높이)"""
+    n = pix.n
+    s = pix.samples
+    bx = _ink_box(s, pix.width, pix.height, n)
+    if bx is None:
+        return None
+    x0, y0, x1, y1 = bx
+    bw, bh = x1 - x0, y1 - y0
+    side = max(bw, bh, 1)
+    grid = [0] * (_GLYPH_N * _GLYPH_N)
+    grid2 = [0] * (_GLYPH_N * _GLYPH_N)  # 가로·세로를 따로 늘려 맞춘 모양 (글꼴마다 다른 납작함 무시: KSB '≥')
+    ox, oy = (side - bw) / 2.0, (side - bh) / 2.0
+    for gy in range(_GLYPH_N):
+        for gx in range(_GLYPH_N):
+            px = int(x0 - ox + (gx + 0.5) * side / _GLYPH_N)
+            py = int(y0 - oy + (gy + 0.5) * side / _GLYPH_N)
+            if x0 <= px < x1 and y0 <= py < y1 and s[(py * pix.width + px) * n] < 140:
+                grid[gy * _GLYPH_N + gx] = 1
+            px = int(x0 + (gx + 0.5) * bw / _GLYPH_N)
+            py = int(y0 + (gy + 0.5) * bh / _GLYPH_N)
+            if s[(py * pix.width + px) * n] < 140:
+                grid2[gy * _GLYPH_N + gx] = 1
+    return (grid, bw / max(bh, 1), (base_y - y0) / size_px, (base_y - y1) / size_px, bh / size_px, grid2)
+
+
+def _dilate(g: list) -> list:
+    N = _GLYPH_N
+    out = list(g)
+    for y in range(N):
+        for x in range(N):
+            if g[y * N + x]:
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        yy, xx = y + dy, x + dx
+                        if 0 <= yy < N and 0 <= xx < N:
+                            out[yy * N + xx] = 1
+    return out
+
+
+def _glyph_refs() -> dict:
+    """후보 글자를 기본 글꼴로 그린 모양 서명 (한 번만 계산)"""
+    if _GLYPH_REF:
+        return _GLYPH_REF
+    fonts = []
+    for fn in ("helv", "symb", "zadb", "cjk"):
+        try:
+            fonts.append((fn, fitz.Font(fn)))
+        except Exception:  # noqa: BLE001
+            pass
+    S = 60.0
+    for ch in _GLYPH_CANDS:
+        for fn, f in fonts:
+            if not f.has_glyph(ord(ch)):
+                continue
+            try:
+                doc = fitz.open()
+                pg = doc.new_page(width=S * 2, height=S * 2)
+                tw = fitz.TextWriter(pg.rect)
+                tw.append(fitz.Point(S * 0.5, S * 1.3), ch, font=f, fontsize=S)
+                tw.write_text(pg)
+                pix = pg.get_pixmap(clip=fitz.Rect(0, 0, S * 2, S * 2), colorspace=fitz.csGRAY)
+                sig = _glyph_sig(pix, S * 1.3, S)
+                doc.close()
+            except Exception:  # noqa: BLE001
+                sig = None
+            if sig is not None:
+                _GLYPH_REF[ch] = sig
+                break
+    return _GLYPH_REF
+
+
+def _match_glyph(sig) -> tuple:
+    """모양 서명 → (가장 닮은 글자, 점수, 둘째 점수)"""
+    best = []
+    for ch, ref in _glyph_refs().items():
+        ious = []
+        for a, b in ((sig[0], ref[0]), (sig[5], ref[5])):
+            # 획 굵기가 달라도 같은 모양이면 맞게: 한 칸 번진 상대 모양 안에 드는 비율(양쪽)의 조화 평균
+            da, db = _dilate(a), _dilate(b)
+            na, nb = sum(a) or 1, sum(b) or 1
+            prec = sum(1 for p, q in zip(a, db) if p and q) / na
+            rec = sum(1 for p, q in zip(b, da) if p and q) / nb
+            inter = sum(1 for p, q in zip(a, b) if p and q)
+            union = sum(1 for p, q in zip(a, b) if p or q) or 1
+            # (번진 비교만 쓰면 '•' 와 '▪' 처럼 모서리만 다른 글자를 못 가른다 → 그대로 겹친 비율과 반반)
+            ious.append(0.5 * inter / union + 0.5 * 2 * prec * rec / max(prec + rec, 1e-6))
+        iou = max(ious[0], ious[1] - 0.05)
+        dens = abs(sum(sig[5]) - sum(ref[5])) / float(_GLYPH_N * _GLYPH_N)  # 잉크 비율 ('■' 꽉 참 ↔ '≥' 획)
+        pen = (0.35 * min(abs(sig[2] - ref[2]), 1.0) + 0.35 * min(abs(sig[3] - ref[3]), 1.0)
+               + 0.08 * min(abs(sig[1] - ref[1]) / max(ref[1], 0.2), 1.0) + 0.4 * dens)
+        best.append((iou - pen, ch))
+    best.sort(reverse=True)
+    if not best:
+        return "", 0.0, 0.0
+    # 둘째 후보가 같은 무리(글머리표 •▪·, 줄표 –−)면 차이가 작아도 첫째로 정한다
+    fam = ("•▪·●", "–−-", "≥≧", "≤≦")
+    k = 1
+    while k < len(best) and any(best[0][1] in f and best[k][1] in f for f in fam):
+        k += 1
+    return best[0][1], best[0][0], (best[k][0] if k < len(best) else 0.0)
+
+
+_ODD_SYMBOL_CH_RE = re.compile(r"[-Ͱ-Ͽ∀-⋿\[\]{}|^~]")
+
+
+def fix_remapped_symbol_glyphs(page, d: dict) -> int:
+    """글자 코드가 엉뚱하게 저장된 기호 글꼴 바로잡기 (KSB 형식 책자 0043 p.19~26: Interleaf 에서 만든 PDF).
+    기호 하나만 따로 찍힌 글꼴(TT1C2o00 등)에서 '>' 가 '[' 로, '<' 가 'Ψ' 로, '≥' 가 '∫' 로, '≤'·'°'·'•'·'■' 가
+    사용자 정의 영역 글자(U+F8E8 등)로 나온다 → 번역하면 기호가 빠지거나 엉뚱한 글자로 찍혔다 ('DN ≤ 25' → 'DN  25').
+    그 글자의 실제 모양을 그려 기본 글꼴의 후보 글자와 비교해 같은 모양의 글자로 바꾼다.
+    또 같은 글꼴의 '-' 두 개를 겹쳐 찍은 줄표('EN 558--1', '--10 °C')는 '–' 한 글자로 바꾼다. 반환: 바꾼 글자 수"""
+    blocks = [b for b in d.get("blocks", []) if b.get("type") == 0]
+    spans = [(ln, sp) for b in blocks for ln in b["lines"] for sp in ln["spans"]]
+    odd = []
+    for ln, sp in spans:
+        t = sp["text"].strip()
+        if not t:
+            continue
+        if "--" in sp["text"]:
+            odd.append(sp)
+            continue
+        if not (len(t) <= 2 and _ODD_SYMBOL_CH_RE.search(t)):
+            continue
+        fl = (sp.get("font") or "").lower()
+        if any(k in fl for k in ("wingding", "dingbat", "webding", "zapf")):
+            continue  # 알려진 기호 글꼴은 따로 처리 (_fix_span)
+        if fl.split("+")[-1] in ("symbol", "symbolmt", "symbol-regular") and all(
+                0xF000 <= ord(c) <= 0xF0FF or c.isascii() for c in t):
+            continue
+        others = [o for o in ln["spans"] if o is not sp and o["text"].strip()]
+        if not others or all(o.get("font") == sp.get("font") for o in others):
+            if not any(0xE000 <= ord(c) <= 0xF8FF for c in t):
+                continue  # 같은 글꼴 글 사이의 진짜 '[' · '|' (기호만 다른 글꼴로 찍힌 경우만 본다)
+        odd.append(sp)
+    if not odd:
+        return 0
+    try:
+        raw = page.get_text("rawdict", flags=TEXT_FLAGS)
+    except Exception:  # noqa: BLE001
+        return 0
+    chars: dict = {}
+    for b in raw.get("blocks", []):
+        for ln in b.get("lines", []) if b.get("type") == 0 else []:
+            for sp in ln["spans"]:
+                chars[tuple(round(v, 1) for v in sp["bbox"])] = sp.get("chars", [])
+    n_fix = 0
+    for sp in odd:
+        cs = chars.get(tuple(round(v, 1) for v in sp["bbox"]))
+        t = sp["text"]
+        if not cs or len(cs) != len(t):
+            continue
+        out = list(t)
+        if "--" in t:
+            for i in range(len(t) - 1):
+                if t[i] == "-" and t[i + 1] == "-" and out[i] == "-":
+                    a, b2 = cs[i]["bbox"], cs[i + 1]["bbox"]
+                    wa = max(a[2] - a[0], 0.1)
+                    if b2[0] < a[2] - 0.3 * wa:  # 둘째 '-' 가 첫째와 겹침 = 한 줄표
+                        out[i], out[i + 1] = "–", ""
+                        n_fix += 1
+            sp["text"] = "".join(out)
+            continue
+        fkey = (sp.get("font") or "").split("+")[-1]
+        for i, c in enumerate(t):
+            if c.isspace():
+                continue
+            key = (id(page.parent), fkey, c)
+            if key not in _GLYPH_CACHE:
+                ch = ""
+                try:
+                    cb = fitz.Rect(cs[i]["bbox"])
+                    oy = cs[i]["origin"][1]
+                    size = max(sp["size"], 1.0)
+                    zoom = 60.0 / size
+                    clip = fitz.Rect(cb.x0, oy - 1.05 * size, max(cb.x1, cb.x0 + 0.3), oy + 0.35 * size)
+                    pix = page.get_pixmap(clip=clip, matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY)
+                    sig = _glyph_sig(pix, (oy - clip.y0) * zoom, 60.0)
+                    if sig is not None:
+                        m, sc, sc2 = _match_glyph(sig)
+                        if sc >= 0.5 and sc - sc2 >= 0.05:
+                            ch = m
+                except Exception:  # noqa: BLE001
+                    ch = ""
+                _GLYPH_CACHE[key] = ch
+            ch = _GLYPH_CACHE[key]
+            if ch and ch != c:
+                out[i] = ch
+                n_fix += 1
+        sp["text"] = "".join(out)
+    return n_fix
+
+
 def extract_units(page, table_cells: Optional[list] = None, garbled: bool = False) -> list[Unit]:
     """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출. garbled: 글자깨짐 쪽(줄 조각 잇기)"""
     d = page.get_text("dict", flags=TEXT_FLAGS)
@@ -2105,6 +2430,7 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
         join_garbled_fragments(d)
     join_char_lines(page, d)
     drop_hidden_spans(page, d)
+    fix_remapped_symbol_glyphs(page, d)
     split_space_runs(page, d)
     fold_stacked_scripts(page, d)
     split_icon_spans(page, d)
@@ -2133,6 +2459,7 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
 
     icons = inline_icons(page)
     if icons:
+        split_spans_at_icons(page, d, icons)
         join_icon_split_lines(d, icons, vedges, cells)
     # 1차: 블록별 줄 조각
     blocks = []
@@ -2869,6 +3196,69 @@ def unify_running_header_scopes(pages: list, per_page: dict, scopes: dict, doc) 
                     continue  # 부품 목록·도면·배선도는 장의 다른 쪽이 번역이어도 원문 (FHS 0057 p.182 'Spare parts list')
                 scopes[p] = (True, f"같은 장(머리말이 같은 쪽 {len(g)}개)의 다른 쪽과 같게 번역")
                 n += 1
+    return n
+
+
+# 제조사 제품 카탈로그(형식 책자·브로슈어)의 표시: 바닥글의 '예고 없이 변경' 문구, 형식 책자 이름, 주문 안내
+CATALOG_EVIDENCE_RE = re.compile(
+    r"(?i)reserves?\s+the\s+right\s+to\s+(?:make\s+)?(?:technical\s+)?(?:changes|alterations|modifications|amend)"
+    r"|subject\s+to\s+(?:technical\s+)?(?:changes?|alterations?|modifications?)\s+without"
+    r"|(?:may|can)\s+be\s+(?:amended|changed|modified|altered)\s+without\s+(?:prior\s+)?notice"
+    r"|type\s+series\s+booklet|on\s+all\s+enquiries|how\s+to\s+order|ordering\s+(?:information|code|data|example|key)"
+    r"|product\s+catalogu?e|technical\s+changes\s+reserved")
+# 카탈로그 묶음 안에서 '번역'으로 돌릴 원문유지 사유 (제목·선 개수·이웃 쪽으로 추정한 것만)
+CATALOG_SOFT_KEEP_RE = re.compile(
+    r"^(?:제외 문서 제목 '(?:data\s*sheets?|technical\s+data|performance\s+data|design\s+data|catalogu?e|brochure|"
+    r"ordering\s+information|(?:spare\s+)?parts?\s+list|bill\s+of\s+materials?|material\s+specification|"
+    r"dimension(?:al)?\s+drawing)'|도면/다이어그램으로 판단|앞뒤 쪽이 모두 원문 유지|.*제조사 카탈로그 데이터시트)", re.I)
+CATALOG_REASON = "제조사 카탈로그 쪽 → 번역 (사용자 요청: 밸브·부품 카탈로그 데이터시트도 번역, 수치·코드·기호는 원문)"
+
+
+def catalog_pages(pages: list, per_page: dict) -> set:
+    """제조사 카탈로그(형식 책자) 묶음의 쪽: 카탈로그 표시 문구가 있는 쪽과 그 앞뒤 3쪽 이내.
+    (0043 'Component catalogues and manuals': AVS 볼 밸브·액추에이터 카탈로그, KSB 형식 책자)"""
+    ev = [p for p in pages if any(CATALOG_EVIDENCE_RE.search(u.text or "") for u in per_page.get(p, []))]
+    return {p for p in pages if any(abs(p - e) <= 3 for e in ev)}
+
+
+def unify_catalog_scopes(pages: list, per_page: dict, scopes: dict) -> set:
+    """밸브·부품 카탈로그의 데이터시트 쪽(주문 정보·부품표·치수도·기술 데이터)을 번역으로 돌린다.
+    사용자 요청(2026-12-14, 0043): 'Valve 구성요소 Datasheet 의 경우, 어떤 건 번역되고 어떤 건 그대로 있는데
+    다 번역해도 괜찮을 것 같네' → 같은 카탈로그 안에서 쪽마다 번역/원문이 갈리지 않게 모두 번역한다.
+    표의 수치·코드·부품 번호·Tag 는 지금처럼 원문 그대로 (번역할 낱말이 없음 / 열 규칙).
+    인증서·적합성 선언서·양식형 데이터시트(프로젝트 계기 사양서 등)·P&ID·배선도·A3 도면은 그대로 원문 유지.
+    반환: 카탈로그 묶음의 쪽 집합 (표 규칙 완화에 쓴다)"""
+    cat = catalog_pages(pages, per_page)
+    for p in cat:
+        ok, why = scopes.get(p, (True, ""))
+        if not ok and CATALOG_SOFT_KEEP_RE.search(why or ""):
+            if (why or "").startswith("도면/다이어그램으로 판단") and not any(
+                    CATALOG_EVIDENCE_RE.search(u.text or "") for u in per_page.get(p, [])):
+                # 도면으로 판단한 쪽은 그 쪽 자체에 카탈로그 문구가 있을 때만 (Norgren 치수도 쪽 - 번역,
+                # 카탈로그 사이에 낀 다른 제조사 도면 양식 'Magnet System 8' 표제란 도면 - 원문 유지, 0028 26쪽)
+                continue
+            scopes[p] = (True, CATALOG_REASON)
+    return cat
+
+
+_CATALOG_RELEASE_RE = re.compile(r"^(?:수치 위주 표|부품목록 표)")
+
+
+def release_catalog_table_keeps(units: list) -> int:
+    """카탈로그 쪽의 표: 수치 위주 표·부품 목록 표라서 통째로 원문 유지한 칸 중, 낱말이 있는 칸(머리글·행 이름·
+    부품 이름·재질: 'Weight (kg)', 'Mounting plate', 'Short', 'Body', 'Stainless steel')은 번역한다.
+    수치·코드·기호만 있는 칸('F07', 'DN 25', 'L', 'CF8M')은 원문 그대로. 반환: 번역으로 돌린 칸 수."""
+    n = 0
+    for u in units:
+        if not _CATALOG_RELEASE_RE.match(u.scope_keep or ""):
+            continue
+        words = [w for w in re.findall(r"[A-Za-z][A-Za-z'’-]*", u.text) if len(w) >= 3]
+        # 대문자 약어·재질 기호('PTFE', 'WCB', 'AISI')만 있는 칸은 번역할 말이 없다
+        real = [w for w in words if not (w.isupper() and len(w) <= 5)]
+        if not real:
+            continue
+        u.scope_keep = ""
+        n += 1
     return n
 
 
@@ -4183,6 +4573,9 @@ def insert_font(page, name: str, spec: dict):
 LINE_H = 1.22
 
 
+_PAREN_BREAK_RE = re.compile(r"(?<=[가-힣])(?=\([^)]*$)")  # 낱말 안에서 닫히지 않는 괄호 = 여러 낱말짜리 괄호 글
+
+
 def wrap_text(text: str, font, size: float, width: float, hang: float = 0.0, first_w: float = 0.0,
               line_lim=None) -> list[str]:
     """hang > 0: 둘째 줄부터 줄 폭을 그만큼 줄인다 (내어쓰기 문단), hang < 0: 첫 줄만 줄인다 (첫 줄 들여쓰기)"""
@@ -4190,7 +4583,14 @@ def wrap_text(text: str, font, size: float, width: float, hang: float = 0.0, fir
     full = width
     for para in text.split("\n"):
         cur = ""
-        for w in para.split(" "):
+        toks: list[tuple[str, str]] = []
+        for wi, w in enumerate(para.split(" ")):
+            # 한글 바로 뒤에 붙은 여는 괄호('가산하십시오(밸브 형식과 …)') 앞에서도 줄을 바꿀 수 있게 한다
+            # (괄호 안 첫 낱말만 윗줄 끝에 매달려 '…하십시오(밸브' / '형식과 …' 로 어색하게 끊기던 문제 - 0043)
+            parts = _PAREN_BREAK_RE.split(w) if "(" in w else [w]
+            for pi, pc in enumerate(parts):
+                toks.append((pc, "" if pi else " "))
+        for ti, (w, sep) in enumerate(toks):
             width = (full - hang if lines else full) if hang >= 0 else (full if lines else full + hang)
             if not lines and first_w > 0:
                 width = min(width, first_w)
@@ -4203,8 +4603,15 @@ def wrap_text(text: str, font, size: float, width: float, hang: float = 0.0, fir
                 lim = line_lim(len(lines), size, full)
                 if lim is not None:
                     width = min(width, max(lim[1], 1.5 * size))
-            cand = w if not cur else cur + " " + w
+            cand = w if not cur else cur + sep + w
             if font.text_length(cand, fontsize=size) <= width:
+                if (line_lim is None and sep == "" and cur and w.startswith("(") and len(w) <= 6 and ti + 1 < len(toks)
+                        and font.text_length(cand + " " + toks[ti + 1][0], fontsize=size) > width
+                        and font.text_length(cur, fontsize=size) >= 0.6 * width):
+                    # 괄호 안 첫 낱말만 줄 끝에 남는 경우('…가산하십시오(밸브' / '형식과 …'): 괄호 앞에서 줄을 바꾼다
+                    lines.append(cur)
+                    cur = w
+                    continue
                 cur = cand
                 continue
             if cur:
@@ -4285,8 +4692,13 @@ def page_geometry(page) -> tuple[list, list, list]:
         drawings = page.get_drawings()
     except Exception:  # noqa: BLE001
         return vedges, hedges, thin
-    if len(drawings) > 8000:  # 매우 복잡한 도면: 속도를 위해 생략
-        return vedges, hedges, thin
+    if len(drawings) > 8000:
+        # 매우 복잡한 그림(도형 수천 개)이 든 쪽: 예전에는 괘선 찾기를 통째로 건너뛰어 그림 틀(테두리 선)을 몰라
+        # 번역문이 오른쪽 그림 위로 넓혀 쓰였다 (0028 9쪽 '그림 06' 옆 글머리 항목). 도형 1~4개짜리 단순 선·사각형만 본다
+        drawings = [d for d in drawings if len(d["items"]) <= 4
+                    and (d["rect"].width >= 5 or d["rect"].height >= 5)]
+        if len(drawings) > 20000:
+            return vedges, hedges, thin
     W, H = page.rect.width, page.rect.height
     for d in drawings:
         items = d["items"]
@@ -4492,8 +4904,115 @@ def free_bottom(u: Unit, units: list[Unit], hedges, page_rect, left: float, righ
     return max(bottom, u.rect.y1)
 
 
+def _tj_arrays(st: bytes) -> list:
+    """내용 스트림의 TJ 배열들: [(배열 시작, 끝, 글자 부분들(bytes) 튜플, 숫자 목록)]"""
+    out = []
+    i, n = 0, len(st)
+    while True:
+        i = st.find(b"[", i)
+        if i < 0:
+            break
+        j, strs, nums, cur, ok = i + 1, [], [], b"", True
+        while j < n:
+            c = st[j:j + 1]
+            if c == b"(":
+                depth, k = 1, j + 1
+                while k < n and depth:
+                    ch = st[k:k + 1]
+                    if ch == b"\\":
+                        k += 2
+                        continue
+                    depth += 1 if ch == b"(" else (-1 if ch == b")" else 0)
+                    k += 1
+                strs.append(st[j:k])
+                j = k
+            elif c == b"<":
+                k = st.find(b">", j)
+                if k < 0:
+                    ok = False
+                    break
+                strs.append(st[j:k + 1])
+                j = k + 1
+            elif c == b"]":
+                break
+            elif c in b"+-.0123456789":
+                m = re.match(rb"[+-]?(?:\d+\.?\d*|\.\d+)", st[j:])
+                if not m:
+                    ok = False
+                    break
+                nums.append((len(strs), float(m.group(0)), j, j + m.end()))
+                j += m.end()
+            elif c in b" \t\r\n":
+                j += 1
+            else:
+                ok = False
+                break
+        if ok and j < n and re.match(rb"\]\s*TJ", st[j:j + 8]):
+            out.append((i, j + 1, tuple(strs), nums))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def redact_keep_tj(page, **kw):
+    """page.apply_redactions + 가로 배율(Tz) 글자 줄의 간격 보정값 되돌리기.
+    MuPDF 의 지우기 처리는 '98.1659 Tz' 처럼 가로 배율이 걸린 글자 줄의 TJ 간격 값('[(32)-3738.7(52)…]TJ')을
+    배율의 제곱만큼(0.964배) 줄여 다시 쓴다 → 지우지 않은 원문 숫자(표 머리글 '32 52 63 … 270')가 칸마다
+    조금씩 왼쪽으로 밀려 마지막 열은 4~8pt 어긋났다 (0043 AVS 'TECHNICAL DATA' 표).
+    지우기 전 TJ 배열을 기억해 두고, 글자는 그대로인데 간격 값만 모두 같은 비율로 바뀐 배열은 원래 값으로 되돌린다.
+    (MuPDF 판에 따라 이 문제가 없으면 바뀐 배열이 없어 아무것도 하지 않는다)"""
+    doc = page.parent
+    before = []
+    try:
+        for x in page.get_contents():
+            st = doc.xref_stream(x) or b""
+            if re.search(rb"\bTz\b", st):
+                before.append(st)
+    except Exception:  # noqa: BLE001
+        before = []
+    page.apply_redactions(**kw)
+    if not before:
+        return
+    try:
+        orig: dict = {}
+        for st in before:
+            for _a, _b, strs, nums in _tj_arrays(st):
+                orig.setdefault(strs, []).append([v for _k, v, _s, _e in nums])
+        for x in page.get_contents():
+            st = doc.xref_stream(x) or b""
+            arrs = _tj_arrays(st)
+            if not arrs:
+                continue
+            edits = []
+            for _a, _b, strs, nums in arrs:
+                cand = orig.get(strs)
+                if not cand or not nums:
+                    continue
+                cur = [v for _k, v, _s, _e in nums]
+                for ov in cand:
+                    if len(ov) != len(cur) or all(abs(a - b) < 1e-3 for a, b in zip(ov, cur)):
+                        continue
+                    rs = [c / o for c, o in zip(cur, ov) if abs(o) > 1.0]
+                    if rs and max(rs) - min(rs) < 2e-3 and 0.5 < rs[0] < 2.0 and abs(rs[0] - 1.0) > 1e-3 and all(
+                            abs(o) > 1.0 or abs(c - o) < 0.5 for c, o in zip(cur, ov)):
+                        edits += [(s0, e0, ov[i]) for i, (_k, _v, s0, e0) in enumerate(nums)]
+                        break
+            if not edits:
+                continue
+            parts, last = [], 0
+            for s0, e0, v in sorted(edits):
+                parts.append(st[last:s0])
+                parts.append(_fmt_num(v))
+                last = e0
+            parts.append(st[last:])
+            doc.update_stream(x, b"".join(parts))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def apply_redactions(page, whiteout: bool):
-    page.apply_redactions(**_redact_kw(page, whiteout))
+    redact_keep_tj(page, **_redact_kw(page, whiteout))
 
 
 def detach_annotations(doc) -> dict:
@@ -4736,14 +5255,14 @@ def remove_flattened_markup(page, mk: dict) -> int:
             cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
             for px, py in ((cx, r.y0 + 0.4), (cx, r.y1 - 0.4), (r.x0 + 0.4, cy), (r.x1 - 0.4, cy)):
                 page.add_redact_annot(fitz.Rect(px - 0.15, py - 0.15, px + 0.15, py + 0.15), fill=False)
-        page.apply_redactions(**kw)
+        redact_keep_tj(page, **kw)
         n += len(mk["fill"]) + len(mk["stroke"])
     if mk["image"]:
         kw = dict(base, text=fitz.PDF_REDACT_TEXT_NONE, images=getattr(fitz, "PDF_REDACT_IMAGE_REMOVE", 1))
         for r in mk["image"]:
             c = (r.tl + r.br) / 2
             page.add_redact_annot(fitz.Rect(c.x - 0.5, c.y - 0.5, c.x + 0.5, c.y + 0.5), fill=False)
-        page.apply_redactions(**kw)
+        redact_keep_tj(page, **kw)
         n += len(mk["image"])
     return n
 
@@ -5263,7 +5782,7 @@ def remove_underlines(page, units: list[Unit]) -> set:
     for u in cand:
         for ul in u.uls:
             page.add_redact_annot(ul["rect"] + (-0.4, -0.4, 0.4, 0.4), fill=False)
-    page.apply_redactions(**kw)
+    redact_keep_tj(page, **kw)
     left = page_geometry(page)[2]
     done = set()
     for u in cand:
@@ -5302,8 +5821,12 @@ def _prepare_icon_units(page, units: list[Unit], fonts) -> list:
                 return " "
             seq.append(tok)
             paths[tok] = [d for d in drawings if (r + (-0.8, -0.8, 0.8, 0.8)).contains(d["rect"])]
-            n = max(2, math.ceil((r.width + 0.35 * (u.size or 8.0)) / (w1 * smin)))
+            # 기호 바로 뒤에 글자가 붙은 경우('Δp 232 PSI'): 여백을 거의 두지 않는다
+            tight = m.end() < len(ko_) and not ko_[m.end()].isspace()
+            pad = 0.08 if tight else 0.35
+            n = max(1 if tight else 2, math.ceil((r.width + pad * (u.size or 8.0)) / (w1 * smin)))
             return NBSP * n
+        ko_ = u.ko
         saved.append((u, u.ko))
         u.ko = ICON_TOKEN_RE.sub(sub, u.ko)
         u._icon_seq, u._icon_paths = seq, paths
@@ -5664,7 +6187,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         for u in ol_units:
             for r in u.outline_lines:
                 page.add_redact_annot(fitz.Rect(r) + (-0.8, -0.8, 0.8, 0.8), fill=False)
-        page.apply_redactions(**kw)
+        redact_keep_tj(page, **kw)
         if n0 is not None:
             try:
                 stats["ul_removed"] += max(0, n0 - len(page.get_cdrawings()))
@@ -5680,7 +6203,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             for tok in u._icon_seq:
                 page.add_redact_annot(u.icon_map[tok] + (-0.6, -0.6, 0.6, 0.6), fill=False)
                 stats["ul_removed"] += len(u._icon_paths.get(tok, []))
-        page.apply_redactions(**kw)
+        redact_keep_tj(page, **kw)
     elif icon_units:  # 구버전 PyMuPDF: 도형만 지울 수 없음 → 아이콘은 제자리 장애물로
         for u in icon_units:
             u.obstacles += [u.icon_map[t] for t in u._icon_seq]
@@ -5703,7 +6226,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
                 cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
                 for px, py in ((cx, y0 + 0.8), (cx, y1 - 0.8), (x0 + 0.8, cy), (x1 - 0.8, cy)):
                     page.add_redact_annot(fitz.Rect(px - 0.15, py - 0.15, px + 0.15, py + 0.15), fill=False)
-        page.apply_redactions(**kw)
+        redact_keep_tj(page, **kw)
         if n0 is not None:
             try:
                 stats["ul_removed"] += max(0, n0 - len(page.get_cdrawings()))
@@ -5856,7 +6379,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 92  # 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 93  # 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -6300,6 +6823,11 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
     # (영어 쪽·독일어 쪽이 번갈아 나오는 매뉴얼에서 독일어 쪽까지 번역되던 문제). 영어가 거의 없는 외국어 전용 문서는 그대로 번역
     en_pages = sum(1 for pno in pages if english_prose_units(per_page[pno]) >= 3)
     bilingual_doc = en_pages >= 2
+    # 제조사 카탈로그 묶음: 표의 낱말 칸(머리글·부품 이름)은 번역 대상으로 먼저 풀어 둔다
+    # (병기 판단보다 먼저 풀어야 핀란드어 칸 'TYYPPI' 는 병기 규칙으로 원문 유지된다)
+    catalog_early = catalog_pages(pages, per_page) if cfg.scope == "om" else set()
+    for pno in catalog_early:
+        release_catalog_table_keeps(per_page[pno])
     for pno in pages:
         us = per_page[pno]
         mark_foreign_language(doc[pno], us, force=bilingual_doc)
@@ -6339,6 +6867,9 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         unify_subdoc_scopes(pages, per_page, scopes, doc)
         unify_manual_figure_pages(pages, per_page, scopes, doc)
         unify_running_header_scopes(pages, per_page, scopes, doc)
+        catalog = unify_catalog_scopes(pages, per_page, scopes)
+    else:
+        catalog = set()
     running = running_band_ids(pages, per_page, scopes, doc) if cfg.scope == "om" else set()
     for pno in pages:
         us = per_page[pno]
@@ -6423,6 +6954,12 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 u.scope_keep = "글자 인코딩 깨짐(원본 글꼴) → 원문 유지"
             all_units.append(u)
     unify_keep_tables(all_units)
+    if catalog:
+        # 같은 양식 통일(unify_keep_tables)로 다시 묶인 낱말 칸도 풀되, 외국어 칸은 병기 규칙대로 원문
+        for u in all_units:
+            if u.page in catalog and _CATALOG_RELEASE_RE.match(u.scope_keep or "") and _is_foreign(u.text):
+                u.scope_keep = f"병기: 영어 외 언어({foreign_lang_name(u.text)}) → 원문 유지"
+        release_catalog_table_keeps([u for u in all_units if u.page in catalog])
     # 보호 토큰화 직전 상태(파일·설정만으로 결정됨)를 캐시에 저장 → 다음 실행에서 분석을 건너뛴다.
     # (classify_unit/fix_ocr_tokens 는 _finalize_units 에서 매번 새로 실행 → 용어집·수정번역 즉시 반영)
     if units_cache_key is not None:
