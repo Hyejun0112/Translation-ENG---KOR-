@@ -453,6 +453,23 @@ def fix_punct_artifacts(src: str, ko: str) -> str:
     return ko
 
 
+_XREF_KO_RE = re.compile(r"(⇨|→|->)\s*(?:섹션\s*|절\s*|장\s*)?(\d+(?:\.\d+)*)\s*(?:장|절|항|섹션)?\s*[,，]\s*"
+                         r"(?:페이지\s*|쪽\s*)?(\d+)\s*(?:쪽|페이지|면|p\.?)?(?=\s*\))")
+
+
+def fix_xrefs(src: str, ko: str) -> str:
+    """상호 참조 '(⇨ Section 7.4.3, Page 46)' 의 번역 형식 통일: 묶음마다 '(⇨ 7.4.3장, 46쪽)' /
+    '(⇨ 7.4.3절, 46페이지)' 로 달라지던 것을 '(⇨ 7.4.3절, 46페이지)' 로 맞춘다 (소절 번호는 '절', 장 번호만 있으면 '장').
+    KSB Movitec 매뉴얼(0045) 41쪽 이후 '7.1장, 41쪽' 처럼 소절을 '장'으로 옮긴 오역도 함께 바로잡힌다."""
+    if not ko or not src or not re.search(r"(?:⇨|→|->)\s*(?:Section|Chapter|Abschnitt|Kapitel)\s*\d", src, re.I):
+        return ko
+
+    def _sub(m):
+        sec = m.group(2)
+        return f"{m.group(1)} {sec}{'절' if '.' in sec else '장'}, {m.group(3)}페이지"
+    return _XREF_KO_RE.sub(_sub, ko)
+
+
 def fix_particles(ko: str) -> str:
     """'PUB002-041을(를)' → 'PUB002-041을', '5A을(를)' → '5A를', '-PS1은(는)' → '-PS1은' (한글/숫자/영문 대문자 기준)"""
     if not ko or "(" not in ko and "로" not in ko:

@@ -201,6 +201,9 @@ CERT_BODY_RES = [re.compile(r, re.I) for r in (
 #  인증 번호 표는 다른 표 규칙대로 원문 유지)
 DOC_CONF_RE = re.compile(r"\b(?:declaration\s+of\s+conformity|konformit[äa]tserkl[äa]rung|declaration\s+of\s+incorporation|"
                          r"einbauerkl[äa]rung)\b", re.I)
+# 용어집·약어표 쪽 제목 (용어 이름 'Certificate of …' 이 제목 근처에 있어도 인증서로 보지 않는다)
+GLOSSARY_TITLE_RE = re.compile(r"\b(?:glossary|terms\s+and\s+definitions|definitions|(?:list\s+of\s+)?abbreviations|"
+                               r"begriffe|glossar)\b", re.I)
 CERT_SECTION_RE = re.compile(r"certificates?\s+(?:and|&)\s+approvals|approvals\s+and\s+certificates", re.I)
 
 KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면", "인증서/성적서", "적합성 선언서", "그래프")
@@ -437,7 +440,8 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
         # 적합성 선언서: 인증서·성적서처럼 통째 원문이 아니라, 제목·설명 문장만 번역하고 인증 번호 표는 원문 (사용자 요청)
         return False, f"적합성 선언서 '{dm.group(0)}' → 제목·설명 문장만 번역"
     cm = CERT_DOC_RE.search(head_title)
-    if cm and not CERT_SECTION_RE.search(head_title):
+    if cm and not CERT_SECTION_RE.search(head_title) and not GLOSSARY_TITLE_RE.search(head_title):
+        # (용어집 쪽: 제목 'Glossary' 아래 첫 용어가 'Certificate of decontamination' 이어도 인증서가 아니다 - KSB 0045 9쪽)
         # 인증서·성적서·적합성 선언서: 문장이 많아도 번역하지 않는다 (사용자 요청: 성적서는 통째로 원문 유지)
         return False, f"인증서/성적서 '{cm.group(0)}' → 번역 제외(원문 유지)"
     body_hits = [m.group(0) for m in (rx.search(text_all) for rx in CERT_BODY_RES) if m]

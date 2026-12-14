@@ -187,6 +187,10 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     if (re.search(r":\s*$", a["_text"]) and re.search(r":\s*$", b["_text"])
             and len(re.findall(r"[A-Za-z]{2,}", b["_text"])) <= 5 and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 6):
         return False  # 양식 항목 이름이 줄마다 ('SMF manufacturing number:' / 'Equipment:'): 각각 다른 항목
+    if (re.search(r"[A-Za-z)]\s+\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\s*$", a["_text"]) and 1 <= len(aw) <= 5
+            and not WORD_CONNECTOR_END_RE.search(re.sub(r"[\d,\s–-]+$", "", a["_text"]))
+            and re.match(r"[A-Z][a-z]{2,}", b["_text"].strip()) and len(bw) <= 6 and not TERMINAL_RE.search(b["_text"])):
+        return False  # 색인(Index) 항목: 쪽 번호로 끝난 줄 다음의 대문자 낱말은 다음 항목 ('Grease quality 44' / 'Intervals 43' - KSB 0045)
     if TOC_LINE_RE.search(a["_text"]) or TOC_LINE_RE.search(b["_text"]):
         # 목차 줄('Title . . . . 11')은 한 줄이 한 항목. 단 두 줄로 나뉜 목차 항목
         # ('iTHERM ModuLine - thermometer for general' / 'applications . . . . 3')은 한 항목

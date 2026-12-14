@@ -2039,6 +2039,74 @@ def mark_medium_bold(d: dict) -> int:
     return n
 
 
+def reorder_block_lines(d: dict) -> int:
+    """블록 안에서 그리는 순서가 읽는 순서와 다른 줄을 제자리로 옮긴다.
+    아랫줄이 윗줄보다 먼저 그려진 경우 ('150 kW)' 다음에 '– Ecodesign Directive … maximum rated power of'),
+    줄 잇기가 거꾸로 되어 둘째 줄이 따로 남는다 (KSB 0045 적합성 선언서 '150 kW)' 만 영어로 남은 문제).
+    가로 줄이고, 뒤에 그려진 줄이 확실히 위에 있으며 가로 범위가 겹칠 때만 옮긴다 (다른 단은 건드리지 않음).
+    반환: 옮긴 줄 수."""
+    n = 0
+    for b in d.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        lines = b.get("lines", [])
+        if len(lines) < 2 or any(abs(ln.get("dir", (1, 0))[1]) > 0.05 for ln in lines):
+            continue
+        for _ in range(len(lines)):
+            moved = False
+            for i, ln in enumerate(lines):
+                r = fitz.Rect(ln["bbox"])
+                h = max(r.height, 1.0)
+                j = None
+                for k in range(i + 1, len(lines)):
+                    o = fitz.Rect(lines[k]["bbox"])
+                    if o.y1 <= r.y0 + 0.25 * h and min(o.x1, r.x1) - max(o.x0, r.x0) > 0.5 * min(r.width, o.width) \
+                            and r.y0 - o.y1 < 1.5 * h:
+                        j = k
+                if j is not None:
+                    # 뒤에 그려진 윗줄(들) 가운데 마지막 줄 바로 뒤로 옮긴다
+                    lines.insert(j, lines.pop(i))
+                    n += 1
+                    moved = True
+                    break
+            if not moved:
+                break
+        b["lines"] = lines
+    return n
+
+
+def drop_overdrawn_spans(d: dict) -> int:
+    """같은 글을 같은 자리에 두 번 그린 조각(겹쳐 그린 중복)을 뺀다.
+    한 줄로 묶이면 'M8 aluminium M8 aluminium' 처럼 글이 두 번 들어가 번역도 두 번 나온다 (KSB 0045 조임 토크 표).
+    반환: 뺀 조각 수."""
+    n = 0
+    for b in d.get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        kept: list = []
+        for ln in b.get("lines", []):
+            new_spans = []
+            for sp in ln.get("spans", []):
+                t = sp.get("text", "").strip()
+                if len(t) >= 2:
+                    r = fitz.Rect(sp["bbox"])
+                    dup = False
+                    for t2, r2 in kept:
+                        if t2 == t:
+                            inter = abs(r & r2)
+                            if inter >= 0.7 * max(min(abs(r), abs(r2)), 1e-6):
+                                dup = True
+                                break
+                    if dup:
+                        n += 1
+                        continue
+                    kept.append((t, r))
+                new_spans.append(sp)
+            ln["spans"] = new_spans
+        b["lines"] = [ln for ln in b.get("lines", []) if ln.get("spans")]
+    return n
+
+
 def drop_hidden_spans(page, d: dict) -> int:
     """다른 불투명 도형(흰 상자 등)에 완전히 덮여 화면에 안 보이는 글자를 추출에서 뺀다.
     문서를 고칠 때 예전 글('14.9 HLE5 …')을 흰 상자로 가리고 새 글('14.9.2 HLE6 …')을 위에 쓴 쪽:
@@ -2432,6 +2500,37 @@ def fix_remapped_symbol_glyphs(page, d: dict) -> int:
     return n_fix
 
 
+NAMEPLATE_TOKEN_RE = re.compile(r"(?i)\b(?:rpm|1/min|kw|hz|bar|m³/h|m3/h|ip\s?\d\d|s/?n|sn|id|po|serial|"
+                                r"mat\.?\s*no|fabr\.?-?nr|year|jahr|typ|type|code|eff\.|cos\s*φ?|ins\.?\s*cl|°c)\b")
+
+
+def nameplate_regions(page, units: list) -> list:
+    """명판 예시 그림(색 바탕 상자 안에 'ID / SN / PO / rpm / kW / Hz / bar' 같은 짧은 항목이 모인 것)의 영역.
+    문장(4낱말 이상 소문자 문장)이 있는 상자(경고·참고 상자, 색 칸 표)는 명판이 아니다."""
+    try:
+        drawings = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for d in drawings:
+        f = d.get("fill")
+        r = d.get("rect")
+        if f is None or r is None or len(f) < 3 or min(f[:3]) >= 0.95 or max(f[:3]) < 0.3:
+            continue  # 흰 바탕·검은 채움은 제외 (명판 예시는 회색·은색 등 옅은 색 바탕)
+        if not (100 <= r.width <= 0.75 * page.rect.width and 40 <= r.height <= 0.4 * page.rect.height):
+            continue
+        inside = [u for u in units if fitz.Rect(r.x0 - 1, r.y0 - 1, r.x1 + 1, r.y1 + 1).contains(fitz.Rect(u.rect))]
+        if len(inside) < 6:
+            continue
+        if any(len(re.findall(r"\b[a-z]{3,}\b", re.sub(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+", " ", u.text))) >= 5
+               for u in inside):
+            continue
+        toks = sum(len(NAMEPLATE_TOKEN_RE.findall(u.text)) for u in inside)
+        if toks >= 4 and sum(len(u.text) for u in inside) / len(inside) <= 30:
+            out.append(fitz.Rect(r))
+    return out
+
+
 def _drop_text_underlines(d: dict, hedges: list) -> list:
     """가로선 중 글 밑줄(글 기준선 바로 아래, 그 줄 글자 폭 안의 짧은 선)을 뺀 목록.
     괘선 없는 표에서 행마다 밑줄 친 칸 이름('Emergency trip due to' / 'overspeed', 줄마다 밑줄)의 밑줄을
@@ -2466,6 +2565,8 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
     if garbled:
         join_garbled_fragments(d)
     join_char_lines(page, d)
+    reorder_block_lines(d)
+    drop_overdrawn_spans(d)
     drop_hidden_spans(page, d)
     fix_remapped_symbol_glyphs(page, d)
     split_space_runs(page, d)
@@ -3098,7 +3199,9 @@ GRAPH_PROSE_REASON_RE = re.compile(r"^그래프|scheme'", re.I)
 # ('데이터시트/양식 페이지 (표제 'X')' 는 X 가 위 키워드일 때만 해당 — 표제가 'Certificates'·'P&ID' 면 제외)
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’-]+")
 FORM_FIELD_RE = re.compile(r"^[^:]{1,45}:\s*[^:]{0,45}$")  # '칸 이름: 값' (값이 없어도 됨)
-SUBDOC_PAGE_RE = re.compile(r"\bPage\s*:?\s*(\d{1,3})\s*(?:/|of)\s*(\d{1,3})\b", re.I)
+# 구분자: '/', 'of', 그리고 '/' 가 'I'·'|'·'l' 로 찍힌 경우 (KSB 0045 데이터시트 'Page: 4 I 6' - 이 쪽만 묶음에서 빠져
+# 1~3/6쪽은 원문, 4~6/6쪽은 번역으로 갈렸다)
+SUBDOC_PAGE_RE = re.compile(r"\bPage\s*:?\s*(\d{1,3})\s*(?:/|of|[I|l])\s*(\d{1,3})\b", re.I)
 # 같은 문서 안에서 '다수결'로 바꿔도 되는 약한 원문유지 판정 (제목·선 개수·이웃 쪽 추정). A3·도면 표제란·그림 조각 등은 제외
 SOFT_KEEP_RE = re.compile(r"^(?:제외 문서 제목|데이터시트/양식|도면/다이어그램으로 판단|앞뒤 쪽이 모두 원문 유지)")
 
@@ -3440,7 +3543,10 @@ def unify_subdoc_scopes(pages: list, per_page: dict, scopes: dict, doc) -> None:
     for g in groups:
         n_keep = sum(1 for p in g if not scopes[p][0])
         n_ok = sum(1 for p in g if scopes[p][0])
-        if n_keep and n_ok > n_keep:
+        title_keep = all((scopes[p][1] or "").startswith("제외 문서 제목") for p in g if not scopes[p][0])
+        if n_keep and (n_ok > n_keep or (n_ok == n_keep and len(g) >= 4 and title_keep)):
+            # (반반으로 갈린 4쪽 이상 문서도: 제목 'Data sheet' 만으로 원문유지된 쪽이면 번역 쪽에 맞춘다 - KSB 0045
+            #  펌프 데이터시트 6쪽 중 1~3쪽은 라벨 몇 개만 한글, 4~6쪽은 번역. 사용자 요청: 제조사 데이터시트도 번역)
             # 대부분이 보통 번역 쪽인 문서: 몇 쪽만 '약한' 판정(제목 'Technical data', 선이 많은 그림 →
             # '도면으로 판단')으로 원문 유지되면 같은 양식의 소제목·표·사양이 쪽마다 다르게 된다 → 다른 쪽처럼 번역
             # (예: 운전 지침 5쪽 중 1쪽, WIKA 데이터시트 19쪽 중 치수 그림이 정밀한 4쪽)
@@ -6452,7 +6558,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 95  # 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 96  # 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -6979,6 +7085,13 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 r = fitz.Rect(u.rect)
                 if not u.scope_keep and any(abs(r & g) >= 0.6 * max(abs(r), 1e-6) for g in graphs) and not _graph_sentence(u):
                     u.scope_keep = "그래프 (원문 유지)"
+        if ok and cfg.scope == "om":
+            # 명판(Name plate) 예시 그림: 실물 명판에 새겨진 글자 그대로 원문 유지
+            # (KSB 0045 20쪽: 'Frame 200 (28.55kW) 50Hz', 'Seal' 만 번역되고 ID·SN·PO·rpm 등은 원문으로 섞이던 문제)
+            for plate in nameplate_regions(doc[pno], us):
+                for u in us:
+                    if not u.scope_keep and plate.contains(fitz.Rect(u.rect)):
+                        u.scope_keep = "명판 그림 안의 글 (원문 유지)"
         if prose and "카탈로그 데이터시트" in (why or ""):
             # 제조사 카탈로그 데이터시트: 진짜 설명 문장만 (마침표로 끝난 4낱말 이상, 또는 8낱말 이상 중 소문자 5개 이상).
             # 제목('COM-Module with two micro switches …')·값 칸('Aluminium with high vision beacon')·

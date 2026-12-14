@@ -129,7 +129,7 @@ from config import Config  # noqa: E402
 from engines.glossary_engine import (  # noqa: E402
     fix_punct_artifacts,
     fix_wire_terms,
-    Glossary, Protector, fix_particles, load_keep_patterns, missing_protected, restore_tokens,
+    Glossary, Protector, fix_particles, fix_xrefs, load_keep_patterns, missing_protected, restore_tokens,
 )
 from engines.pdf_engine import (  # noqa: E402
     Unit, build_fonts, build_ocr_engine, classify_unit, clean_text, describe_classes, detach_annotations, fitz,
@@ -320,7 +320,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-14c"
+LAYOUT_VERSION = "2026-12-14d"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -491,6 +491,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
             if u.status != "OVERRIDE":
                 u.ko = fix_wire_terms(u.text, u.ko)  # '3-wire' → '3선' 처럼 짧게 옮긴 것을 '3선식'으로 통일
                 u.ko = fix_punct_artifacts(u.text, u.ko)  # '10216-5.에' → '10216-5에', '((m))' → '(m)'
+                u.ko = fix_xrefs(u.text, u.ko)  # '(⇨ 7.4.3장, 46쪽)' → '(⇨ 7.4.3절, 46페이지)'
             if clean_text(u.ko) == u.text:
                 u.ko, u.status = None, "UNCHANGED"
                 continue
