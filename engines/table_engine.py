@@ -988,6 +988,9 @@ PART_HDR_RE = re.compile(r"(?i)^(?:parts?|part\s*name|components?|descriptions?|
 NUM_HDR_RE = re.compile(r"(?i)^(?:n[º°o]\.?|pos(?:ition)?\.?|item|it\.?|nr\.?|ref\.?|#)$")
 
 
+PARTS_NO_HDR_RE = re.compile(r"(?i)^(?:parts?\s*(?:n[°o]\.?|number|nr\.?|#)|p/n)$")
+
+
 def mark_header_parts_lists(units: list[Unit]) -> int:
     """머리글 줄이 표 밖에 따로 있는 부품·재질 목록('Nº | Part | Material' + 'BODY | Cast Iron EN-JL1040' 행)을
     통째로 원문 유지한다 (0041 Comeval 볼 밸브 'Parts and Materials': 머리글은 표로 안 잡혀 BOM 판단이 안 되고
@@ -997,15 +1000,24 @@ def mark_header_parts_lists(units: list[Unit]) -> int:
     n = 0
     done: set = set()
     for h in txt:
-        if id(h) in done or not MAT_HDR_RE.match(re.sub(r"[:\s]+$", "", h.text.strip())):
+        ht = re.sub(r"[:\s]+$", "", h.text.strip())
+        if id(h) in done or not (MAT_HDR_RE.match(ht) or PART_HDR_RE.match(ht)):
             continue
         sz = max(h.size or 10.0, 1.0)
         cy = (h.rect.y0 + h.rect.y1) / 2
         row = [o for o in txt if abs((o.rect.y0 + o.rect.y1) / 2 - cy) < 0.5 * sz]
+        # 2단 머리글('Material' 아래 'Type 1-T | Type 1-G', 'Parts no.' 아래 'AS2000 | AS3000'):
+        # 두 줄에 걸쳐 가운데 놓인 'No.'·'Description' 과 윗줄 머리글은 기준선이 어긋난다 → 세로로 겹치면 같은 머리글 줄
+        # (0009 SMC AS 시리즈 p.131 첫 부품표, 스캔 밸브 카탈로그 p.430 패킹 부품표)
+        row += [o for o in txt if o not in row and o.rect.y0 < h.rect.y1 + 0.3 * sz and o.rect.y1 > h.rect.y0 - 0.3 * sz
+                and abs(o.rect.height - h.rect.height) < 0.8 * sz]
         heads = [re.sub(r"[:\s]+$", "", o.text.strip()) for o in row]
         if not (any(NUM_HDR_RE.match(t) or QTY_HDR_RE.match(t) or PARTNO_HDR_RE.match(t) for t in heads)
-                and any(PART_HDR_RE.match(t) for t in heads)) or len(row) > 8:
+                and any(PART_HDR_RE.match(t) for t in heads)
+                and any(MAT_HDR_RE.match(t) or PARTS_NO_HDR_RE.match(t) for t in heads)) or len(row) > 8:
             continue
+        if h.ocr:  # 스캔 글자 크기는 칸마다 들쭉날쭉(6~10pt) → 머리글 줄에서 가장 큰 크기 기준으로 행을 찾는다
+            sz = max([sz] + [o.size or 0.0 for o in row])
         x0 = min(o.rect.x0 for o in row) - 3 * sz
         x1 = max(o.rect.x1 for o in row) + 6 * sz
         hit = list(row)
@@ -1020,12 +1032,18 @@ def mark_header_parts_lists(units: list[Unit]) -> int:
             line = [o for o in nxt if o.rect.y0 < top + 0.6 * sz]
             if any(len(re.findall(r"\b[a-z]{2,}\b", o.text)) >= 5 for o in line):
                 break  # 표 아래 설명 문장
+            if any(not o.ocr and (o.size or 0) > 1.15 * sz for o in line):
+                break  # 다음 표의 제목('Replacement Parts', 표 글자보다 큼) → 제목은 번역, 다음 표는 따로 판단
+            if any(PART_HDR_RE.match(re.sub(r"[:\s]+$", "", o.text.strip())) for o in line) and \
+                    any(NUM_HDR_RE.match(re.sub(r"[:\s]+$", "", o.text.strip())) for o in line):
+                break  # 다음 표의 머리글 줄 → 그 머리글 기준으로 따로 (머리글 칸이 가로 범위 밖으로 빠지지 않게)
             gap = top - y
             if pitch is not None and gap > pitch + 1.2 * sz:
                 break
             pitch = gap if pitch is None else max(pitch, gap)
             hit += line
-            y = max(o.rect.y1 for o in line)
+            # (스캔 쪽: 두 행의 번호 '2 3' 이 한 조각으로 읽혀 세로로 긴 조각은 행 끝 계산에서 뺀다 - 사이 행을 건너뛰던 문제)
+            y = max((o.rect.y1 for o in line if o.rect.height <= 1.8 * sz), default=max(o.rect.y1 for o in line))
         if len(hit) - len(row) < 4:
             continue  # 행이 거의 없으면 목록이 아님 (본문의 '재질' 문장 등)
         for o in hit:
