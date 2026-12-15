@@ -8843,6 +8843,10 @@ _SYM_WORDS = {"max", "min", "nom", "typ", "abs", "eff", "tot", "zul", "perm", "r
 def _symbol_cell(text: str) -> bool:
     """표 칸의 변수·기호 머리글('αw max.', 'p max', 'Tmax [°C]', 'Kv [m3/h]', 'DN', 'PN', 'n x d'): 번역할 낱말이 없다.
     전부 번역 모드에서 수치표를 번역할 때 'αw max.' → '최대 w' 처럼 기호가 망가지지 않게 원문 (Siemens·Pekos 수치표)"""
+    chk = re.sub(r"\[[^\]]*\]|\((?![^)]*[a-z]{4,})[^)]*\)", " ", text)  # 단위 괄호 '[bar]', '(°C)', '(bar)'
+    chk = re.sub(r"(?i)\b[a-z]?(?:max|min|nom|typ|abs|eff|tot|zul|perm|ref)\b\.?", " ", chk)  # 'Tmax', 'p max'
+    if re.search(r"[a-z]{3,}", chk):
+        return False  # 괄호 안이라도 영어 낱말('PHF-14 (low viscosity)', 'p (service pressure) [bar]')이 있으면 번역
     t = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text.strip())
     if len(t) > 24 or not re.search(r"[A-Za-zα-ωΑ-Ω]", t):
         return False
