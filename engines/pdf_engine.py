@@ -91,6 +91,7 @@ class Unit:
     lines: list = field(default_factory=list)  # 원문 줄별 (x0, y0, x1, y1, 기준선 y, 크기) → 줄 단위로만 지운다
     dirn: tuple = (1.0, 0.0)  # 글자 진행 방향 (0,-1)=위로 읽는 회전 글자, (0,1)=아래로
     icon_map: dict = field(default_factory=dict)  # 문장 속 아이콘 표시 기호 '⟦I3⟧' → 원래 아이콘 자리(Rect)
+    icon_img: dict = field(default_factory=dict)  # 그림 아이콘의 표시 기호 → 그림 번호(xref) (새 자리에 같은 그림을 넣는다)
     obstacles: list = field(default_factory=list)  # 문단 안의 작은 아이콘(도형/그림): 번역문이 피해 가야 할 자리
     first_w: float = 0.0     # >0: 번역문 첫 줄의 최대 폭 (원문 첫 줄이 아이콘/옆 글에 막혀 짧게 끝난 문단)
     ocr_lines: list = field(default_factory=list)  # OCR: 글자 줄 상자 [(x0, y0, x1, y1)] → 줄마다 덮는다
@@ -161,7 +162,7 @@ def classify_page(page) -> str:
 
 
 # 글머리표/번호 기호만 있는 조각: "–", "•", "1.", "a)", "1.2.3"
-MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—−►▶➢➤✓□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|[a-z]-"
+MARKER_RE = re.compile(r"^(?:[•●▪■◦○‣·*\-–—−►▶➢➤✓✧□❑o!]|[\u2460-\u24ff\u2776-\u2793]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|[a-z]-"
                        r"|\d{1,2}(?:\.\d{1,2}){0,3}\.?"
                        r"|\(?(?:I{1,3}|IV|VI{0,3}|IX|XI{0,3}|XIV|XVI{0,3}|i{1,3}|iv|vi{0,3}|ix|xi{0,3})[.)]?)$")  # 로마 숫자 I, II, IV.
 
@@ -226,7 +227,8 @@ SYMBOL_ASCII = {**dict(zip("abgdezhqiklmnxprstufcywjJDFGLPQSWXY",
                             "αβγδεζηθικλμνξπρστυφχψωϕϑΔΦΓΛΠΘΣΩΞΨ")), "o": "ο", "A": "Α", "B": "Β", "E": "Ε"}
 WINGDINGS_PUA = {0xF0A7: "▪", 0xF06E: "■", 0xF0FC: "✓", 0xF0D8: "➢", 0xF09F: "•", 0xF0B7: "•", 0xF06C: "●",
                  0xF071: "❑", 0xF0A8: "◻", 0xF0E0: "→", 0xF076: "❖",
-                 0xF0F0: "⇨", 0xF0FB: "✗", 0xF0FD: "☒", 0xF0FE: "☑", 0xF0E8: "➔", 0xF06F: "□"}
+                 0xF0F0: "⇨", 0xF0FB: "✗", 0xF0FD: "☒", 0xF0FE: "☑", 0xF0E8: "➔", 0xF06F: "□",
+                 0xF0B2: "✧"}  # ✧: SIPROTEC 매뉴얼 조건 목록 글머리표 ('²' 로 읽혀 위첨자 2 로 찍히던 문제, STG 0008-0010)
 # Wingdings 2 가 ASCII 코드로 찍힌 경우 ('R' = ☑ 체크된 상자, 'P' = ✓, 'O' = ✗)
 WINGDINGS2_ASCII = {"R": "☑", "P": "✓", "O": "✗"}
 
@@ -398,7 +400,7 @@ def _fix_span(s: dict) -> dict:
     return dict(s, text=t) if t is not s["text"] else s
 
 
-BULLET_CH_RE = re.compile(r"^[•●▪■◦○‣·►▶➢➤✓□❑–—\-\u2212\uf0b7\uf0a7\u2460-\u24ff\u2776-\u2793]$")  # \u2212: SymbolMT 빼기 기호 글머리표(STG 0008-0009)
+BULLET_CH_RE = re.compile(r"^[•●▪■◦○‣·►▶➢➤✓✧□❑–—\-\u2212\uf0b7\uf0a7\u2460-\u24ff\u2776-\u2793]$")  # \u2212: SymbolMT 빼기 기호 글머리표(STG 0008-0009)
 
 
 # 그림 기호 전용 글꼴 ('Warnzeichen' 의 'L' = 경고 삼각형, Webdings/Zapf Dingbats 등): 글자처럼 보이지만 아이콘
@@ -457,8 +459,11 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
             # (번역문은 mark_inline_icons 로 등록된 아이콘 자리를 피해 줄을 바꾼다)
             ic = None
             line_words = len(re.findall(r"[A-Za-z]{2,}", "".join(x["text"] for x in spans_in)))
-            if icons and line_words >= 3 and re.search(r"[A-Za-z]{2,}", last["text"]) and \
-                    re.search(r"[A-Za-z]{2,}", s["text"]):
+            rest = "".join(x["text"] for x in spans_in[spans_in.index(s):]) if s in spans_in else s["text"]
+            if icons and line_words >= 3 and re.search(r"[A-Za-z]{2,}", last["text"]) and (
+                    re.search(r"[A-Za-z]{2,}", s["text"])
+                    # 아이콘 바로 뒤가 문장부호(',' '.')이고 그 뒤에 낱말이 이어짐: 'The SPEED SPH [아이콘], SPEED SPL'
+                    or (re.fullmatch(r"\s*[,.;:)]\s*", s["text"]) and re.search(r"[A-Za-z]{2,}", rest))):
                 ic = _icon_in_gap(icons, px, nx, y0, y1, size)
             icon_gap = ic is not None
             # 좁은 칸의 양쪽 정렬 줄('between      shaft'): 두 낱말 사이가 넓어도 한 문구 (다음 낱말이 소문자)
@@ -475,9 +480,9 @@ def split_line_segments(ln: dict, vedges: Optional[list] = None, cols: Optional[
                 cur = []
                 if not hard:
                     s = dict(s, _soft=True)  # 수식 경계로만 나뉨 (문장 중간 수식이면 다시 붙임)
-            elif icon_gap and ic["vec"]:  # 문장 중간 도형 아이콘 → 표시 기호
+            elif icon_gap and (ic["vec"] or ic.get("xref")):  # 문장 중간 아이콘 → 표시 기호 (번역문과 함께 옮김)
                 cur.append(dict(s, text=f" ⟦I{ic['id']}⟧" + ("" if s.get("_icon_tight") else " "), bbox=tuple(ic["r"]),
-                                _icon_id=ic["id"], _icon_rect=tuple(ic["r"])))
+                                _icon_id=ic["id"], _icon_rect=tuple(ic["r"]), _icon_xref=ic.get("xref") or 0))
         cur.append(s)
         last = s
     if cur:
@@ -663,6 +668,8 @@ def _group_to_unit(page, g: list[dict], cell=None) -> Optional[Unit]:
                 hang=_hang_of(g, text, cell),
                 icon_map={f"⟦I{sp['_icon_id']}⟧": fitz.Rect(sp["_icon_rect"]) for ln in g for sp in ln["spans"]
                           if sp.get("_icon_id") and f"⟦I{sp['_icon_id']}⟧" in text},
+                icon_img={f"⟦I{sp['_icon_id']}⟧": sp["_icon_xref"] for ln in g for sp in ln["spans"]
+                          if sp.get("_icon_id") and sp.get("_icon_xref") and f"⟦I{sp['_icon_id']}⟧" in text},
                 callouts=[tuple(sp["_callout"]) for ln in g for sp in ln["spans"] if sp.get("_callout")])
 
 
@@ -917,7 +924,19 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
                         and abs(a.rect.x0 - b.rect.x0) > 2.0
                         and (re.match(r"[a-z]", b.text.lstrip()) or _WORD_CONN_END_RE.search(a.segs[-1]["_text"]))):
                     inside = True
-                if (not x_ok(a.segs, b.segs[0]) and not inside) or not continues(a.segs[-1], b.segs[0], hedges):
+                # 문장 속 아이콘(버튼 그림)이 글자보다 커서 그 줄만 줄 간격이 벌어진 문단 ('To start the test,' /
+                # 'press HP CV TEST - ON and [버튼] . Press SPEED SPH [아이콘] …' - STG 0008-0010 WinCC 설명서):
+                # 아랫줄 아이콘의 윗변이 윗줄 바로 아래까지 올라와 있으면 같은 문단의 줄 간격으로 본다
+                icon_cont = False
+                if (b.icon_map or a.icon_map) and abs(a.rect.x0 - b.rect.x0) < 2.0 and abs(a.size - b.size) <= 0.6 \
+                        and not re.search(r"[.!?:]\s*$", a.segs[-1]["_text"]):
+                    b_top = [r.y0 for r in b.icon_map.values() if r.y0 < b.rect.y0 + 0.5 * b.size]
+                    a_bot = [r.y1 for r in a.icon_map.values() if r.y1 > a.rect.y1 - 0.5 * a.size]
+                    g_txt = b.rect.y0 - a.rect.y1
+                    g_ic = min([min(b_top) - a.rect.y1] if b_top else [g_txt] + ([b.rect.y0 - max(a_bot)] if a_bot else []))
+                    icon_cont = -0.5 * a.size <= g_txt <= 1.3 * a.size and g_ic <= 0.5 * a.size
+                if not icon_cont and ((not x_ok(a.segs, b.segs[0]) and not inside)
+                                      or not continues(a.segs[-1], b.segs[0], hedges)):
                     continue
                 # 줄마다 왼쪽에 항목 이름('FM detector:' / 'Ambient light detection:')이 있는 값 칸:
                 # 값('switched off (green checkmark not visible)')이 칸을 꽉 채워도 행마다 따로
@@ -982,6 +1001,7 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
         target.uls += b.uls
         target.segs += b.segs
         target.icon_map.update(b.icon_map)
+        target.icon_img.update(b.icon_img)
         target.obstacles += b.obstacles
         if not centered:  # 합친 뒤 들여쓰기 다시 계산 (첫 줄만 안쪽: 글머리표 뒤 첫 줄, 탭 들여쓰기)
             target.hang = _hang_of(target.segs, target.text, None)
@@ -1309,8 +1329,9 @@ def join_icon_split_lines(d: dict, icons: list, vedges: Optional[list] = None, c
         ba, la, ic = hit
         ref = lb["spans"][0]
         gap = dict(ref, text=" ", bbox=(la["bbox"][2], ref["bbox"][1], lb["bbox"][0], ref["bbox"][3]))
-        if ic["vec"]:  # 도형 아이콘: 문장 안의 표시 기호로 → 번역문과 함께 옮겨 다시 그린다
-            gap = dict(gap, text=f" ⟦I{ic['id']}⟧ ", _icon_id=ic["id"], _icon_rect=tuple(ic["r"]))
+        if ic["vec"] or ic.get("xref"):  # 도형·그림 아이콘: 문장 안의 표시 기호로 → 번역문과 함께 옮겨 다시 그린다
+            gap = dict(gap, text=f" ⟦I{ic['id']}⟧ ", _icon_id=ic["id"], _icon_rect=tuple(ic["r"]),
+                       _icon_xref=ic.get("xref") or 0)
         la["spans"] = la["spans"] + [gap] + lb["spans"]
         la["bbox"] = (la["bbox"][0], min(la["bbox"][1], lb["bbox"][1]), lb["bbox"][2], max(la["bbox"][3], lb["bbox"][3]))
         ba["bbox"] = tuple(fitz.Rect(ba["bbox"]) | fitz.Rect(la["bbox"]))
@@ -1337,8 +1358,16 @@ def inline_icons(page) -> list[dict]:
             r = d["rect"]
             if 0.5 <= r.width <= 30 and 0.5 <= r.height <= 30:
                 vec.append(fitz.Rect(r))
-        img = [fitz.Rect(i["bbox"]) for i in page.get_image_info()
-               if 2.0 <= i["bbox"][2] - i["bbox"][0] <= 30 and 2.0 <= i["bbox"][3] - i["bbox"][1] <= 30]
+        infos = page.get_image_info(xrefs=True)
+        # 작은 그림 아이콘(30pt 이하)과 문장 속 버튼 그림('HP CV TEST - ON and [✔ 버튼] .', 폭 80pt·높이 30pt 이하,
+        # 가로세로 비 4 이하 - STG 0008-0010 WinCC 운전 설명서)
+        img_info = [i for i in infos
+                    if 2.0 <= i["bbox"][3] - i["bbox"][1] <= 30 and 2.0 <= i["bbox"][2] - i["bbox"][0]
+                    and (i["bbox"][2] - i["bbox"][0] <= 30
+                         or (i["bbox"][2] - i["bbox"][0] <= 80
+                             and i["bbox"][2] - i["bbox"][0] <= 4 * (i["bbox"][3] - i["bbox"][1])))]
+        img = [fitz.Rect(i["bbox"]) for i in img_info]
+        big_imgs = [fitz.Rect(i["bbox"]) for i in infos if i not in img_info]
         if not vec and not img:
             return []
         words = [fitz.Rect(w[:4]) for w in page.get_text("words")]
@@ -1349,9 +1378,12 @@ def inline_icons(page) -> list[dict]:
     wb = [tuple(w) for w in words]
     wgrid = _box_grid(wb)
     out = []
+    xref_of = {}
+    for i in (img_info if vec or img else []):
+        xref_of.setdefault(tuple(round(v, 2) for v in fitz.Rect(i["bbox"])), i.get("xref") or 0)
     for kind, rects in ((True, clusters), (False, img)):
         for r in rects:
-            if not (2.0 <= r.width <= 30 and 2.0 <= r.height <= 30):
+            if not (2.0 <= r.width <= (30 if kind else 80) and 2.0 <= r.height <= 30):
                 continue
             ra = max(r.get_area(), 1e-6)
             hit = False
@@ -1364,7 +1396,15 @@ def inline_icons(page) -> list[dict]:
                     break
             if hit:
                 continue
-            out.append({"r": r, "vec": kind, "id": len(out) + 1})
+            ic = {"r": r, "vec": kind, "id": len(out) + 1}
+            if not kind:
+                # 그림 아이콘도 번역문과 함께 옮길 수 있게 그림 번호를 기억한다 (다른 그림과 겹치지 않을 때만:
+                # 원래 자리를 지울 때 겹친 큰 그림까지 지워지면 안 된다)
+                xr = xref_of.get(tuple(round(v, 2) for v in r), 0)
+                if xr and not any((r & b).get_area() > 0.5 for b in big_imgs) and \
+                        sum(1 for o in img if (r & o).get_area() > 0.5) == 1:
+                    ic["xref"] = xr
+            out.append(ic)
     return out
 
 
@@ -1442,7 +1482,7 @@ def mark_inline_icons(page, units: list[Unit]) -> None:
         R = u.rect
         moving = list(u.icon_map.values())
         # 문단 상자와 세로로 절반 이상 겹치고 가로로는 상자 안에 있는 아이콘 (줄보다 조금 튀어나와도 포함)
-        obs = [r for r in rects if r.width <= 2.5 * u.size and r.height <= 2.5 * u.size and r.height >= 0.4 * u.size
+        obs = [r for r in rects if r.width <= 6 * u.size and r.height <= 2.5 * u.size and r.height >= 0.4 * u.size
                and r.x0 >= R.x0 + 0.5 and r.x1 <= R.x1 - 0.5
                and min(r.y1, R.y1) - max(r.y0, R.y0) >= 0.5 * r.height
                and not any(abs(r.x0 - m.x0) < 0.6 and abs(r.y0 - m.y0) < 0.6 for m in moving)]
@@ -2132,6 +2172,108 @@ def drop_overdrawn_spans(d: dict) -> int:
     return n
 
 
+def drop_image_hidden_spans(page, d: dict) -> int:
+    """나중에 그려진 불투명 그림에 덮여 화면에 (거의) 안 보이는 글자를 추출에서 뺀다.
+    STG 0008-0010 WinCC 매뉴얼 66쪽: 그림 설명 상자('ESV closed', 'Primary color', 'TRIP SOB – border')를
+    다른 화면 그림이 덮어 원본에서는 'T' 한 글자만 보이는데, 번역문은 맨 위에 그려져 그림 위에 드러났다.
+    - 그리기 순서(bboxlog)로 글자보다 나중에 그려진 그림만 본다 (글자 아래 깔린 바탕 그림은 해당 없음)
+    - 투명 부분이 있는 그림(마스크)·쪽 절반 넘는 큰 그림(스캔 쪽 숨은 글자층)은 제외
+    - 글 조각 면적의 60% 이상이 나중 그림 상자 안에 있고, 그 글을 지운 사본과 화면 픽셀이 거의 같아야 뺀다
+      (같은 글이 두 번 그려져 하나는 보이거나, 그림이 잘려 글이 보이면 남는다)"""
+    try:
+        log = page.get_bboxlog()
+        infos = page.get_image_info()
+    except Exception:  # noqa: BLE001
+        return 0
+    pa = abs(page.rect)
+    masked = [fitz.Rect(i["bbox"]) for i in infos if i.get("has-mask")]
+    imgs = []
+    for k, (t, r) in enumerate(log):
+        if t != "fill-image":
+            continue
+        r = fitz.Rect(r)
+        if r.is_empty or abs(r) > 0.5 * pa:
+            continue
+        if any(abs(m & r) >= 0.9 * abs(r) and abs(m & r) >= 0.9 * abs(m) for m in masked):
+            continue
+        imgs.append((k, r))
+    if not imgs:
+        return 0
+    texts = []  # (글자 상자, 가려진 면적)
+    for k, (t, r) in enumerate(log):
+        if "text" not in t:
+            continue
+        r = fitz.Rect(r)
+        if r.is_empty or abs(r) <= 0:
+            continue
+        cov = max((abs(ir & r) for j, ir in imgs if j > k and ir.intersects(r)), default=0.0)
+        texts.append((r, cov))
+    if not any(c > 0 for _, c in texts):
+        return 0
+    cands = []
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            for sp in ln.get("spans", []):
+                sr = fitz.Rect(sp["bbox"])
+                if sp["text"].strip() and abs(sr) > 0:
+                    inside = [(r, c) for r, c in texts if r.intersects(sr) and abs(r & sr) >= 0.5 * abs(r)]
+                    tot = sum(abs(r) for r, _ in inside)
+                    if tot > 0 and sum(c for _, c in inside) >= 0.6 * tot:
+                        cands.append(sp)
+    if not cands:
+        return 0
+    # 그림 상자(bboxlog)는 잘라내기(clip)를 모른다: 그림이 실제로는 잘려 글자가 보이는 경우가 있다
+    # (5470쪽 'Product description' - 사진 그림 상자 안이지만 화면에 보임) → 글자를 지운 사본과 픽셀로 견줘
+    # 지워도 화면이 거의 그대로(바뀐 점 4% 미만)일 때만 가려진 글자로 본다
+    try:
+        import numpy as np
+        tmp = fitz.open()
+        tmp.insert_pdf(page.parent, from_page=page.number, to_page=page.number)
+        tp = tmp[0]
+        for sp in cands:
+            tp.add_redact_annot(fitz.Rect(sp["bbox"]))
+        tp.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0),
+                            text=getattr(fitz, "PDF_REDACT_TEXT_REMOVE", 0))
+        mat = fitz.Matrix(2, 2)
+        hidden_ids = set()
+        for sp in cands:
+            r = fitz.Rect(sp["bbox"]) & page.rect
+            if r.is_empty:
+                continue
+            a = page.get_pixmap(matrix=mat, clip=r, alpha=False, colorspace=fitz.csRGB)
+            b2 = tp.get_pixmap(matrix=mat, clip=r, alpha=False, colorspace=fitz.csRGB)
+            if (a.width, a.height) != (b2.width, b2.height):
+                continue
+            x = np.frombuffer(a.samples, np.uint8).astype(np.int16)
+            y = np.frombuffer(b2.samples, np.uint8).astype(np.int16)
+            ch = (np.abs(x - y).reshape(-1, 3).max(1) > 40).mean()
+            if ch < 0.04:
+                hidden_ids.add(id(sp))
+        tmp.close()
+    except Exception:  # noqa: BLE001
+        return 0
+    if not hidden_ids:
+        return 0
+    n = 0
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            keep = []
+            for sp in ln.get("spans", []):
+                if id(sp) in hidden_ids:
+                    n += 1
+                    continue
+                keep.append(sp)
+            ln["spans"] = keep
+        if "lines" in b:
+            b["lines"] = [ln for ln in b["lines"] if any(sp["text"].strip() for sp in ln.get("spans", []))]
+            for ln in b["lines"]:
+                r = fitz.Rect(ln["spans"][0]["bbox"])
+                for sp in ln["spans"][1:]:
+                    r |= fitz.Rect(sp["bbox"])
+                ln["bbox"] = tuple(r)
+    return n
+
+
 def drop_hidden_spans(page, d: dict) -> int:
     """다른 불투명 도형(흰 상자 등)에 완전히 덮여 화면에 안 보이는 글자를 추출에서 뺀다.
     문서를 고칠 때 예전 글('14.9 HLE5 …')을 흰 상자로 가리고 새 글('14.9.2 HLE6 …')을 위에 쓴 쪽:
@@ -2286,7 +2428,8 @@ def join_bullet_lines(d: dict) -> None:
     lines = [(b, ln) for b in d.get("blocks", []) for ln in b.get("lines", [])]
     _fix_wing_arrow_bullets(lines)
     for b, ln in lines:
-        t = "".join(s["text"] for s in ln.get("spans", [])).strip()
+        # 기호 글꼴 글자는 표준 글자로 바꿔 본다 (Wingdings '²' = ✧ 글머리표, STG 0008-0010 SIPROTEC)
+        t = "".join(_fix_span(s)["text"] for s in ln.get("spans", [])).strip()
         if not (t and BULLET_CH_RE.match(t)) or abs(ln.get("dir", (1, 0))[0] - 1.0) > 0.01:
             continue
         if t in "-–—\u2212" or "\u2460" <= t <= "\u24ff" or "\u2776" <= t <= "\u2793":
@@ -2671,6 +2814,7 @@ def merge_korean_lines(units: list) -> list:
         target.uls += b.uls
         target.segs += b.segs
         target.icon_map.update(b.icon_map)
+        target.icon_img.update(b.icon_img)
         target.obstacles += b.obstacles
         target.hang = _hang_of(target.segs, target.text, None)
     return out
@@ -2782,6 +2926,7 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
     reorder_block_lines(d)
     drop_overdrawn_spans(d)
     drop_hidden_spans(page, d)
+    drop_image_hidden_spans(page, d)  # 나중에 그려진 그림에 덮인 글 (STG 0008-0010 WinCC 66쪽)
     fix_remapped_symbol_glyphs(page, d)
     split_space_runs(page, d)
     fold_stacked_scripts(page, d)
@@ -4193,6 +4338,7 @@ def merge_outline_paragraphs(units: list) -> list:
         a.segs = list(a.segs) + list(b.segs)
         a.uls = list(a.uls) + list(b.uls)
         a.icon_map.update(b.icon_map)
+        a.icon_img.update(b.icon_img)
         a.obstacles = list(a.obstacles) + list(b.obstacles)
         a.notes = list(a.notes) + [n for n in b.notes if n not in a.notes]
         a.last_x1 = b.rect.x1
@@ -5052,6 +5198,84 @@ def split_outline_toc(units: list[Unit]) -> list[Unit]:
             v.text = t
             out.append(v)
     return out
+
+
+# 논리 게이트 블록 글자 (기능 로직도 그림 판단)
+LOGIC_GATE_RE = re.compile(r"(?:AND|OR|NOT|XOR|NAND|NOR|Max|Min|&|[≥>] ?1|=1)")
+# 프로그램 창 메뉴 줄 낱말 (화면 캡처 그림 판단)
+SCREEN_MENU_WORDS = {"File", "Edit", "View", "Insert", "Tools", "Window", "Help", "Action", "Options", "Format"}
+
+
+def _screen_low_prose(units) -> bool:
+    """글이 버튼·메뉴·Tag 같은 짧은 라벨뿐인지 (소문자 낱말 5개 이상인 문장이 20% 이하)."""
+    us = [u for u in units if u.text and u.text.strip()]
+    sent = sum(1 for u in us if len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 5)
+    return sent <= 0.2 * len(us)
+
+
+def _screen_image_sig(page):
+    """쪽을 덮는 그림 배치(위치) 서명 — 같은 화면 캡처 묶음은 그림 자리가 똑같다. 그림이 쪽의 60% 미만이면 None."""
+    try:
+        if len(page.get_text().strip()) > 30:  # 글자층에 본문이 있는 쪽은 화면 캡처 쪽이 아니다 ('EXAMPLE' 도장 정도만 허용)
+            return None
+        infos = [i for i in page.get_image_info() if abs(fitz.Rect(i["bbox"]) & page.rect) > 0]
+    except Exception:  # noqa: BLE001
+        return None
+    cov = sum(abs(fitz.Rect(i["bbox"]) & page.rect) for i in infos)
+    if not infos or cov < 0.6 * abs(page.rect):
+        return None
+    return tuple(sorted(tuple(round(v / 4) for v in i["bbox"]) for i in infos))
+
+
+def scanned_screen_page(page, units) -> bool:
+    """스캔(그림) 쪽 전체가 운전 화면(DCS/HMI·WinCC 화면 캡처)인지.
+
+    STG 0008-0010 원본 115~133쪽: 증기터빈 운전 화면을 통째로 캡처한 쪽. OCR 로 읽은 버튼·메뉴·Tag 이름
+    ('MEASURING', 'PROTECTION', 'ACK ALARM on ALL OS')을 번역해 얹으면 화면이 지저분해져 원문 그대로 둔다.
+    - 쪽의 60% 이상이 그림이고 글자층 글은 거의 없다 (화면 위 'EXAMPLE' 도장 정도)
+    - 화면 캡처는 창 바탕이 회색이다: 회색(무채색, 밝기 120~225) 45% 이상, 흰 바탕 40% 이하
+      (일반 스캔 문서·데이터시트는 흰 바탕 70% 이상)
+    - 회색 표지(무늬 없는 회색 바탕)와 달리 창·표·글자 경계가 많다 (밝기가 크게 바뀌는 점 1.5% 이상)
+    - 글은 짧은 라벨뿐이다 (문장 20% 이하)
+    """
+    if _screen_image_sig(page) is None or not _screen_low_prose(units):
+        return False
+    try:
+        import numpy as np
+        pix = page.get_pixmap(dpi=30, colorspace=fitz.csRGB, alpha=False)
+        arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, 3).astype(np.int16)
+    except Exception:  # noqa: BLE001
+        return False
+    lo, hi = arr.min(2), arr.max(2)
+    white = float((lo > 225).mean())
+    grey = float(((lo > 120) & (hi <= 225) & (hi - lo < 25)).mean())
+    lum = arr.mean(2)
+    edge = (float((np.abs(np.diff(lum, axis=1)) > 40).mean()) + float((np.abs(np.diff(lum, axis=0)) > 40).mean())) / 2
+    return grey >= 0.45 and white <= 0.40 and edge >= 0.015
+
+
+def mark_screen_pages(pages, per_page, scopes, doc, exclude=()) -> set:
+    """운전 화면 캡처 쪽을 통째 원문 유지로. 같은 묶음(앞뒤 3쪽 안, 그림 자리가 똑같은 쪽)의
+    흰 바탕 알람 목록·추세 화면도 같이 (STG 0008-0010 127쪽 Alarm list)."""
+    why = "운전 화면(DCS/HMI 캡처) → 원문 유지"
+    found = {}
+    for pno in pages:
+        if pno not in exclude and scanned_screen_page(doc[pno], per_page.get(pno, [])):
+            found[pno] = _screen_image_sig(doc[pno])
+    for pno in pages:
+        if pno in found or pno in exclude:
+            continue
+        sig = None
+        if any(abs(pno - q) <= 3 for q in found):
+            sig = _screen_image_sig(doc[pno])
+        # (묶음 앞 제목 쪽 'STEAM TURBINE OPERATION STATION' 은 그림 자리가 같아도 글이 몇 줄뿐이라 번역 → 라벨 10개 이상)
+        if sig is not None and any(abs(pno - q) <= 3 and found[q] == sig for q in found) \
+                and sum(1 for u in per_page.get(pno, []) if u.text and u.text.strip()) >= 10 \
+                and _screen_low_prose(per_page.get(pno, [])):
+            found[pno] = sig
+    for pno in found:
+        scopes[pno] = (False, why)
+    return set(found)
 
 
 def mark_ocr_logos(units: list[Unit], page_rect) -> None:
@@ -6587,11 +6811,17 @@ def _prepare_icon_units(page, units: list[Unit], fonts) -> list:
             if r is None:
                 return " "
             seq.append(tok)
-            paths[tok] = [d for d in drawings if (r + (-0.8, -0.8, 0.8, 0.8)).contains(d["rect"])]
+            if tok in u.icon_img:  # 그림 아이콘: 도형 대신 그림을 옮긴다
+                paths[tok] = []
+            else:
+                paths[tok] = [d for d in drawings if (r + (-0.8, -0.8, 0.8, 0.8)).contains(d["rect"])]
             # 기호 바로 뒤에 글자가 붙은 경우('Δp 232 PSI'): 여백을 거의 두지 않는다
             tight = m.end() < len(ko_) and not ko_[m.end()].isspace()
             pad = 0.08 if tight else 0.35
-            n = max(1 if tight else 2, math.ceil((r.width + pad * (u.size or 8.0)) / (w1 * smin)))
+            rw = r.width
+            if tok in u.icon_img:  # 그림 아이콘은 글줄 높이에 맞춰 줄여 넣는다 (자리도 줄인 폭만큼)
+                rw = r.width * min(1.0, _icon_fit_h(u.size or 8.0) / max(r.height, 1e-6))
+            n = max(1 if tight else 2, math.ceil((rw + pad * (u.size or 8.0)) / (w1 * smin)))
             return NBSP * n
         ko_ = u.ko
         saved.append((u, u.ko))
@@ -6601,6 +6831,11 @@ def _prepare_icon_units(page, units: list[Unit], fonts) -> list:
             if tok not in seq:
                 u.obstacles.append(r)
     return saved
+
+
+def _icon_fit_h(size: float) -> float:
+    """번역문 줄 안에 넣는 그림 아이콘의 높이 한도 (글줄 높이)"""
+    return max(size, 1.0) * LINE_H * 0.98
 
 
 def _redraw_icon(page, paths: list, dx: float, dy: float) -> int:
@@ -6990,9 +7225,26 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         kw["text"] = fitz.PDF_REDACT_TEXT_NONE
         for u in icon_units:
             for tok in u._icon_seq:
+                if tok in u.icon_img:
+                    continue
                 page.add_redact_annot(u.icon_map[tok] + (-0.6, -0.6, 0.6, 0.6), fill=False)
                 stats["ul_removed"] += len(u._icon_paths.get(tok, []))
         redact_keep_tj(page, **kw)
+        # 그림 아이콘: 그 그림만 지운다 (안쪽으로 조금 줄인 상자: 붙어 있는 다른 그림은 건드리지 않는다)
+        img_toks = [(u, t) for u in icon_units for t in u._icon_seq if t in u.icon_img]
+        if img_toks and hasattr(fitz, "PDF_REDACT_IMAGE_REMOVE"):
+            kw = _redact_kw(page)
+            kw["images"] = fitz.PDF_REDACT_IMAGE_REMOVE
+            kw["text"] = fitz.PDF_REDACT_TEXT_NONE
+            for u, t in img_toks:
+                r = u.icon_map[t]
+                page.add_redact_annot(fitz.Rect(r.x0 + 1, r.y0 + 1, r.x1 - 1, r.y1 - 1), fill=False)
+            redact_keep_tj(page, **kw)
+        elif img_toks:
+            for u in icon_units:
+                keep = [t for t in u._icon_seq if t in u.icon_img]
+                u.obstacles += [u.icon_map[t] for t in keep]
+                u._icon_seq = [t for t in u._icon_seq if t not in keep]
     elif icon_units:  # 구버전 PyMuPDF: 도형만 지울 수 없음 → 아이콘은 제자리 장애물로
         for u in icon_units:
             u.obstacles += [u.icon_map[t] for t in u._icon_seq]
@@ -7064,7 +7316,19 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
                 oy = next((l[4] for l in u.lines if l[1] - 1 <= cy <= l[3] + 1), u.origin_y)
                 dx = xr + (wr - r.width) / 2 - r.x0
                 dy = (y + (cy - oy)) - cy
-                stats["drawn"] += _redraw_icon(page, u._icon_paths.get(tok, []), dx, dy)
+                if tok in u.icon_img:  # 그림 아이콘: 같은 그림을 새 자리에, 글줄 높이에 맞춰 줄여서
+                    # (원본은 아이콘 줄만 줄 간격이 넓다. 번역문은 줄 간격이 고르므로 원래 크기면 위아래 줄을 덮는다)
+                    k = min(1.0, _icon_fit_h(size) / max(r.height, 1e-6))
+                    iw, ih = r.width * k, r.height * k
+                    ix = xr + (wr - iw) / 2
+                    icy = y - 0.36 * size  # 글줄 가운데
+                    try:
+                        page.insert_image(fitz.Rect(ix, icy - ih / 2, ix + iw, icy + ih / 2), xref=u.icon_img[tok],
+                                          keep_proportion=False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    stats["drawn"] += _redraw_icon(page, u._icon_paths.get(tok, []), dx, dy)
             # 아이콘 자리의 공백(NBSP)은 그리지 않고 자리만 건너뛴다 (줄인 한글 글꼴에 없는 글자라 □로 찍힘)
             for k, part in [(kk, pp) for kk, pp0 in mix.runs(ln) for pp in re.split("(" + NBSP + "+)", pp0) if pp]:
                 if part[0] == NBSP:
@@ -7168,7 +7432,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 111  # 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 113  # 113: 운전 화면(DCS/HMI) 캡처 쪽 원문 유지, 그림 아이콘을 문장 속으로 옮김, 프로그램 화면·기능 로직도 그림 원본, 그림에 가려진 글자 제외, Wingdings ✧ 글머리표 (STG 0008-0010) / 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -7513,6 +7777,22 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 print(f"\n  · p.{jobs[i][0] + 1} 표 그림 글자 인식 불량({nbad}곳, {ratio:.0%}) → 그림 원본 유지", flush=True)
                 res[i] = []
                 continue
+            # 프로그램 창 화면 캡처: 메뉴 줄('Project Edit View Insert Online Options Tools Window Help',
+            # 'File Action View Help') 또는 대화상자 단추('OK'·'Apply' + 'Cancel')가 보이는 그림 → 그림 원본 그대로
+            # (STG 0008-0010 DIGSI 5 화면 'Hardware and protocols', 'Measuring-points routing' 이 그림 위에 번역돼 지저분하던 문제)
+            ui_ws = {w for b in res.get(i, []) for w in re.findall(r"[A-Z][a-z]+|OK", b.text)}
+            if len(ui_ws & SCREEN_MENU_WORDS) >= 3 or ("Cancel" in ui_ws and ui_ws & {"OK", "Apply", "Help"}):
+                print(f"\n  · p.{jobs[i][0] + 1} 프로그램 화면 캡처 그림(메뉴·단추) → 그림 원본 유지", flush=True)
+                res[i] = []
+                continue
+            # 기능 로직도·신호 흐름도(SIPROTEC '기능 로직': 파라미터 번호 '_:13531:151', 논리 게이트 'AND'·'Max'):
+            # 작은 라벨 일부만 번역돼 그림 위에 한글·영어가 섞이고 겹쳐 지저분하다 → 그림 원본 그대로 (사용자 요청)
+            n_addr = sum(len(re.findall(r"_:\d{2,}", b.text)) for b in res.get(i, []))
+            n_gate = sum(1 for b in res.get(i, []) if LOGIC_GATE_RE.fullmatch(b.text.strip()))
+            if n_addr >= 3 or n_gate >= 2:
+                print(f"\n  · p.{jobs[i][0] + 1} 기능 로직도 그림(신호·파라미터 번호 {n_addr}, 게이트 {n_gate}) → 그림 원본 유지", flush=True)
+                res[i] = []
+                continue
             # 프로그램 화면 캡처(버튼·창 이름만 있는 그림: 'Detector Service Program', 'Read Sensitivity', 'Poti Position'):
             # 문장이 없어 소문자로 시작하는 낱말이 거의 없다. 몇 개 라벨만 번역돼 화면 위에 엉뚱하게 덮이고
             # (빨간 동그라미 '7' → '@'), 본문이 가리키는 버튼 이름과도 달라지므로 그림 전체를 원본 그대로 둔다
@@ -7666,6 +7946,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         unify_running_header_scopes(pages, per_page, scopes, doc)
         catalog = unify_catalog_scopes(pages, per_page, scopes, doc)
         unify_ocr_banner_titles(pages, per_page)  # 스캔 카탈로그 쪽마다 같은 자리 큰 제목 통일 (0009 49~51쪽)
+        # 운전 화면(DCS/HMI) 캡처 스캔 쪽은 통째 원문 유지 (STG 0008-0010 115~133쪽, 사용자 요청)
+        mark_screen_pages(pages, per_page, scopes, doc, exclude=catalog)
     else:
         catalog = set()
     running = running_band_ids(pages, per_page, scopes, doc) if cfg.scope == "om" else set()

@@ -320,7 +320,23 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-15b"
+LAYOUT_VERSION = "2026-12-15c"
+
+def _glossary_in_compound(text: str, en: str) -> bool:
+    """용어가 모두 복합어 안에만 쓰였으면 용어집 번역이 안 들어간 게 맞다 → GLOSSARY_MISS 경고하지 않는다.
+    'Ground-Fault Protection' → '지락 보호', 'earth fault' → '지락', 'Circuit-breaker failure' → '차단기 부동작'
+    (STG 0008-0010 SIPROTEC 매뉴얼: fault→고장 경고 800건 가까이가 이런 오경보였다)"""
+    hits = list(re.finditer(r"(?<![A-Za-z])" + re.escape(en) + r"(?![A-Za-z])", text, re.I))
+    if not hits:
+        return False
+    for m in hits:
+        before, after = text[:m.start()], text[m.end():]
+        if before.endswith("-") or after.startswith("-"):
+            continue
+        if re.search(r"(?:ground|earth|gnd)[\s-]*$", before, re.I):
+            continue
+        return False
+    return True
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -499,7 +515,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
             if u.status != "OVERRIDE":
                 u.status = "TRANSLATED"
             for en, kor, _ in gloss.find(u.text):
-                if kor not in u.ko:
+                if kor not in u.ko and not _glossary_in_compound(u.text, en):
                     u.notes.append(f"GLOSSARY_MISS: {en}→{kor}")
             if re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", u.ko) and not re.search(
                     r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", u.text):
