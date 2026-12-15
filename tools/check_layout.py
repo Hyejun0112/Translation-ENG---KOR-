@@ -148,6 +148,8 @@ def compare(src: str, dst: str, png_dir: str = "") -> int:
             tmp = fitz.open()
             tmp.insert_pdf(a, from_page=i, to_page=i, annots=False, links=False)
             pa_n = tmp[0]
+            if pa_n.cropbox != pa_n.mediabox:  # 번역기와 같게 잘라내기 상자를 지켜 회전을 푼다
+                pa_n.set_mediabox(pa_n.cropbox)
             pa_n.remove_rotation()
         oa, ob = _overlaps(_lines(pa_n)), _overlaps(_lines(pb))
         if ob > oa:

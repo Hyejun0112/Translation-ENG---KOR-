@@ -132,11 +132,12 @@ from engines.glossary_engine import (  # noqa: E402
     Glossary, Protector, fix_particles, fix_xrefs, load_keep_patterns, missing_protected, restore_tokens,
 )
 from engines.pdf_engine import (  # noqa: E402
+    normalize_rotation,
     Unit, build_fonts, build_ocr_engine, classify_unit, clean_text, describe_classes, detach_annotations, fitz,
     draw_layout_debug, parse_pages, prepare_units, remap_toc, render_page, restore_annotations, select_pages_safe,
     save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup, UNITS_CACHE_SCHEMA,
 )
-from engines.lang_engine import foreign_dropped  # noqa: E402
+from engines.lang_engine import foreign_dropped, line_lang  # noqa: E402
 from engines.qa_engine import bilingual_rows, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
     MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
@@ -320,7 +321,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-15c"
+LAYOUT_VERSION = "2026-12-15e"
 
 def _glossary_in_compound(text: str, en: str) -> bool:
     """용어가 모두 복합어 안에만 쓰였으면 용어집 번역이 안 들어간 게 맞다 → GLOSSARY_MISS 경고하지 않는다.
@@ -411,8 +412,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     pages = cfg.pages if cfg.pages is not None else list(range(n_pages))
     for pno in pages:  # 회전 페이지: 보이는 모습 그대로 회전값 정규화 (한글이 똑바로 들어가도록)
         pg = doc[pno]
-        if pg.rotation and hasattr(pg, "remove_rotation"):
-            pg.remove_rotation()
+        normalize_rotation(pg)  # 잘라내기 상자(CropBox)도 지킨다 (SIRIUS 카탈로그 재단 표시가 드러나던 문제)
         del pg
     # 주석(Bluebeam Markup·스탬프·서명·링크)은 떼어 두었다가 저장 직전에 원본 그대로 다시 붙인다
     # → 번역 과정에서 지워지거나 스탬프 글자가 번역되지 않는다
@@ -650,6 +650,11 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
         bare = re.sub(r"(?i)\b(?:mailto:|https?://|www\.)\S*|\S+@\S+|\b[\w-]+(?:\.[\w-]+)+\.(?:com|net|org|cz|de|fi|kr|eu)\b\S*",
                       " ", u.text)
         sentence = len(re.findall(r"\b[a-z]{3,}\b", bare)) >= 3 and not re.search(r"[가-힣]", u.text)
+        if sentence and u.status == "UNCHANGED":
+            # 영어보다 다른 나라 말 근거가 많은 문장(다국어 설명서의 프랑스어·루마니아어·몰타어 문단)은
+            # 번역기가 원문 그대로 돌려준 것이 맞다 → 누락 아님 (STG 0008-0010 Rittal 조명 설명서 363건 오경보)
+            _en, _fo = line_lang(u.text)[:2]
+            sentence = _fo <= _en
         # 영어 낱말이 섞인 제조사 한글 문장('Burner 를 설치하기 전, …')이 다듬어지지 않고 그대로 남은 것도 누락 의심 (0009)
         sentence = sentence or bool(korean_mixed_words(u.text))
         render_failed = any(n.startswith("RENDER_FAILED") for n in u.notes)
@@ -914,8 +919,7 @@ class Runner:
         for src in files or list_input_pdfs():
             doc = fitz.open(src)
             for pg in doc:
-                if pg.rotation and hasattr(pg, "remove_rotation"):
-                    pg.remove_rotation()
+                normalize_rotation(pg)
             self.cfg.pages = parse_pages(self.args.pages, len(doc)) if self.args.pages else None
             detach_annotations(doc)  # 주석 속 글자는 번역 대상이 아님 (저장하지 않으므로 복원 불필요)
             units, classes, _, scopes = prepare_units(doc, self.cfg, self.protector, {}, ocr, self.cache,

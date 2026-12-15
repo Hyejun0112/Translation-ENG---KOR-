@@ -64,6 +64,20 @@ def load_scope_keywords(path: Optional[str] = None):
         EXCLUDE_TITLE_RE = re.compile("|".join(f"(?:{k})" for k in EXCLUDE_TITLE_KW + extra), re.I)
 
 
+def _small_cell(u, page) -> bool:
+    """표 칸 안의 글인가. 쪽 전체를 두른 큰 틀(쪽의 25% 이상)은 표 칸으로 보지 않는다
+    (스캔 부품 목록 'Parts List: Lever Hoist K-V Type' 제목이 쪽 테두리 칸 안에 있다고 제목에서 빠져
+    부품 목록이 번역되던 문제 - STG 0008-0010)"""
+    c = getattr(u, "cell", None)
+    if c is None:
+        return False
+    try:
+        import pymupdf as fitz
+        return abs(fitz.Rect(c)) < 0.25 * abs(page.rect)
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def page_title_text(page, units: list[Unit]) -> str:
     """페이지 제목 후보: 위쪽 35% 영역의 '제목처럼 보이는' 글자(본문보다 크거나 굵고 짧은 줄)만.
     제목이 없으면 빈 문자열 (본문 첫 줄을 제목으로 쓰지 않는다)."""
@@ -74,7 +88,7 @@ def page_title_text(page, units: list[Unit]) -> str:
     top = page.rect.y0 + page.rect.height * 0.35
     cands = [u for u in units
              if u.rect.y0 < top and (u.size >= med * 1.12 or u.bold) and len(u.text) <= 90
-             and not re.match(r"^\s*[•●▪■◦○‣·*\-–—]\s", u.text) and u.cell is None]
+             and not re.match(r"^\s*[•●▪■◦○‣·*\-–—]\s", u.text) and not _small_cell(u, page)]
     return " | ".join(u.text for u in cands)
 
 
@@ -117,7 +131,13 @@ TOC_LINE_RE = re.compile(r"(?:[.·…]\s*){4,}\s*\d*\s*$")
 
 def is_toc_page(units: list[Unit]) -> bool:
     """점선(......) 줄이 여러 개 = 목차 페이지 (목차 안의 'DATA', 'DRAWING' 같은 제목으로 제외하지 않도록)."""
-    n = sum(1 for u in units if TOC_LINE_RE.search(u.text))
+    ms = [m for m in (TOC_LINE_RE.search(u.text) for u in units) if m]
+    n = len(ms)
+    n_num = sum(1 for m in ms if re.search(r"\d", m.group(0)))
+    # 글이 많은 쪽인데 점선 줄 끝에 쪽 번호가 거의 없으면 목차가 아니다 (Rittal 다국어 설명서 윤곽선 쪽:
+    # OCR 이 단 사이 빈칸을 '........' 로 읽어 목차로 오판 → 줄마다 따로 번역되던 문제 - STG 0008-0010)
+    if len(units) > 80 and n_num < 0.3 * n:
+        n = 0
     if n >= 4 or (units and n >= 0.3 * len(units) and n >= 2):
         return True
     # 점선 없이 'Page 37' 로 쪽 번호를 적은 목차 (FHS 0057 p.2633 기어 감속기 매뉴얼: '2.2. TECHNICAL DATA … Page 25'
@@ -217,7 +237,7 @@ DRAWING_BLOCK_RE = [re.compile(p) for p in (
 # 인증서·성적서 문서의 제목 (매뉴얼 안의 'Certificates and approvals' 절 제목은 제외)
 CERT_DOC_RE = re.compile(
     r"\b(?:certificate|bescheinigung|zertifikat|zeugnis|werkszeugnis|abnahmepr[üu]fzeugnis|pr[üu]fbericht|"
-    r"test\s+report|inspection\s+report|"
+    r"test\s+report|inspection\s+report|inspection\s+and\s+test\s+record|test\s+record|"  # (ABB 'INSPECTION AND TEST RECORD' 스캔 성적서 - STG 0008-0010)
     r"inspection\s+certificate|mill\s+certificate|material\s+certificate|type\s+examination)\b|성적서|인증서", re.I)
 # 인증서 본문에 흔한 문구 (스캔 쪽은 큰 제목 'Bescheinigung'을 OCR 이 로고로 버리거나 다르게 읽을 수 있다 →
 # 제목이 아니라 본문 문구 2가지 이상으로도 인증서로 본다)
@@ -242,8 +262,10 @@ KEPT_TITLE_REASONS = ("제외 문서 제목", "데이터시트/양식", "도면"
 # CAD 도면·리스트 양식의 아래쪽 표제란 항목 ('Document title / Doc. number / Sheet / Worked by / Checked by …'):
 # P&ID·Setting list·Measuring points list·제어 구성도 같은 쪽은 표제란에만 문서 이름이 있어 제목 키워드로 못 잡는다
 TITLE_BLOCK_RES = [re.compile(p, re.I) for p in (
-    r"document\s+title", r"\bdoc(?:ument)?\.?\s*(?:no\b|number)|sheet\s+no\b", r"\bsheets\b|next\s+sheet",
-    r"worked\s+by|\bdrawn\b", r"checked\s+by|\bapproved\b", r"machine\s+no\b", r"\bformat\b", r"\brev\.")]
+    r"document\s+title", r"\bdoc(?:ument)?\.?\s*(?:no\b|number)|sheet\s+no\b", r"\bsheets\b|next\s+(?:sheet|page)",
+    r"worked\s+by|\bdrawn\b|created\s+by", r"checked\s+by|\bapproved\b", r"machine\s+(?:no\b|type)", r"\bformat\b",
+    r"\brev\.")]
+# ('Created By / Next Page / Machine type': C.C. Jensen 결선도 표제란 - STG 0008-0010 845~862쪽)
 
 _NUM_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 
@@ -395,7 +417,10 @@ def smooth_scopes(pages: list[int], scopes: dict, units_by_page: dict) -> None:
         us = [u for u in units_by_page.get(p, []) if not (u.scope_keep or "").startswith("글머리 기호")]
         if not us or is_prose_page(us) or is_toc_page(us):
             continue
-        scopes[p] = (False, "앞뒤 쪽이 모두 원문 유지(데이터시트/도면) → 같은 문서의 쪽으로 보고 원문 유지")
+        # 앞 쪽 사유('제외 문서 제목 'Data Sheet'')를 함께 적는다: 데이터시트 묶음이면 앞뒤 쪽처럼 표 밖 설명 문장은
+        # 번역된다 (Weigel 계기 데이터시트 3쪽 중 설명이 가장 많은 가운데 쪽만 통째 영어로 남던 문제 - STG 0008-0010)
+        tail = wa.split(" → ")[0]
+        scopes[p] = (False, f"앞뒤 쪽이 모두 원문 유지(데이터시트/도면: {tail}) → 같은 문서의 쪽으로 보고 원문 유지")
     # 양식형 데이터시트의 다음 쪽(제목 없이 표 칸만 이어지는 2쪽: 전동기 SPECIFICATION SHEET 2/2):
     # 바로 앞 쪽이 양식형 데이터시트이고 이 쪽도 글 대부분이 표 칸 안이면 같은 데이터시트 (설명 문장만 번역)
     for p in pages:
@@ -454,7 +479,8 @@ def large_brochure_page(page) -> bool:
 
 
 # 도면 표제란 낱말 (A1·A2 GA 도면·P&ID 의 표제란에는 거의 다 있다)
-TITLE_BLOCK_RES = [re.compile(r) for r in (
+# (이름을 따로 둔다: 같은 이름이면 위 쪽 아래 표제란 낱말 목록을 덮어써 page_scope 판단이 바뀐다)
+DRAWING_TB_RES = [re.compile(r) for r in (
     r"\bDWG\.?\s*NO\b|\bDRAWING\s+(?:NO|NUMBER)\b|\bDRAWING\s+TITLE\b", r"\bSCALE\b", r"\bDRAWN\b",
     r"\bCHECKED\b", r"\bAPPROVED\b", r"\bSHEET\b", r"\bREV(?:ISION)?\b", r"\bPROJECT\b",
     r"\b(?:Drawn|Checked|Approved|Scale|Sheet)\b", r"\bBearbeiter\b|\bGepr[üu]ft\b|\bMa[ßs]stab\b")]
@@ -470,7 +496,7 @@ def catalog_spread_page(page) -> bool:
         t = page.get_text()
         if len(re.findall(r"[A-Za-z]{3,}", t)) < 15:
             return False
-        return sum(1 for rx in TITLE_BLOCK_RES if rx.search(t)) == 0
+        return sum(1 for rx in DRAWING_TB_RES if rx.search(t)) == 0
     except Exception:  # noqa: BLE001
         return False
 
@@ -516,6 +542,16 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
         # 적합성 선언서: 인증서·성적서처럼 통째 원문이 아니라, 제목·설명 문장만 번역하고 인증 번호 표는 원문 (사용자 요청)
         return False, f"적합성 선언서 '{dm.group(0)}' → 제목·설명 문장만 번역"
     cm = CERT_DOC_RE.search(head_title)
+    if not cm:
+        # 맨 위 띠의 대문자 양식 제목('INSPECTION AND TEST RECORD'): 성적서 양식은 제목이 본문 글자와 같은 크기라
+        # 위 제목 후보에 들지 않는다 (ABB 발전기 시험 성적서 스캔 쪽이 번역돼 칸·서명란이 깨지던 문제 - STG 0008-0010)
+        band = page.rect.y0 + 0.1 * page.rect.height
+        for u in units:
+            t = (u.text or "").strip()
+            if u.rect.y1 <= band and 8 <= len(t) <= 60 and t.upper() == t and re.search(r"[A-Z]{4}", t):
+                cm = CERT_DOC_RE.search(t)
+                if cm:
+                    break
     if cm and not CERT_SECTION_RE.search(head_title) and not GLOSSARY_TITLE_RE.search(head_title):
         # (용어집 쪽: 제목 'Glossary' 아래 첫 용어가 'Certificate of decontamination' 이어도 인증서가 아니다 - KSB 0045 9쪽)
         # 인증서·성적서·적합성 선언서: 문장이 많아도 번역하지 않는다 (사용자 요청: 성적서는 통째로 원문 유지)
@@ -529,7 +565,10 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
         # 아래 Notes 설명 문장만 번역. (매뉴얼 쪽 안의 작은 그래프는 쪽 판단은 그대로 두고 그래프 영역만 원문 유지)
         return False, "그래프 페이지 (축 눈금) → 설명 문장만 번역"
     H = page.rect.height
-    foot = " | ".join(u.text for u in units if u.rect.y0 >= page.rect.y0 + 0.78 * H)
+    # 돌린 쪽(Rotate 90°: C.C. Jensen 결선도)은 글 상자가 돌리기 전 좌표라 보이는 쪽 기준으로 바꿔 아래쪽을 본다
+    rm = page.rotation_matrix if page.rotation else None
+    foot = " | ".join(u.text for u in units
+                      if (u.rect * rm if rm is not None else u.rect).y0 >= page.rect.y0 + 0.78 * H)
     tb = [rx.pattern for rx in TITLE_BLOCK_RES if rx.search(foot)]
     if len(tb) >= 5 and not prose_page:
         # CAD 도면·리스트 표제란(Document title / Doc. number / Sheet / Worked by / Checked by / Machine No.)
