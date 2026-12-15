@@ -935,6 +935,15 @@ def mark_free_parts_lists(units: list[Unit]):
         col = col + cols.get(k_ + 1, []) if k_ + 1 in cols else col
         if len(col) < 5:
             continue
+        tks = {n_.tkey[0] for n_ in col if n_.tkey}
+        if len(tks) == 1 and all(n_.tkey for n_ in col):
+            # 표로 인식된 번호 열: 그 열 머리글이 품번·주문 번호가 아니면('Datasheet', 'User Guide' 문서 번호) 부품 목록이 아니다
+            # (Bently Nevada 3500 문서 번호 표 - STG 2307쪽: 행이 5개 이상인 표만 원문으로 남고 같은 모양의 다음 표는 번역되던 문제)
+            t0_, c0_ = col[0].tkey[0], col[0].tkey[2]
+            hdr_ = [u for u in units if u.tkey and u.tkey[0] == t0_ and u.tkey[1] == 0 and u.tkey[2] == c0_ and u.text.strip()]
+            if hdr_ and not re.search(r"(?i)part|order|article|\bart\.?|item|code|ident|p/n|\bno\.?\b|number|\bnr\.?|n[°º]|bestell|sach",
+                                      hdr_[0].text):
+                continue
         ys = sorted((n_.rect.y0 + n_.rect.y1) / 2 for n_ in col)
         gaps = sorted(b_ - a_ for a_, b_ in zip(ys, ys[1:]))
         sz_ = max(col[0].size or 10.0, 1.0)
