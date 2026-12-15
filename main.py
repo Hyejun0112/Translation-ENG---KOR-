@@ -138,7 +138,7 @@ from engines.pdf_engine import (  # noqa: E402
     save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup, UNITS_CACHE_SCHEMA,
 )
 from engines.lang_engine import foreign_dropped, line_lang  # noqa: E402
-from engines.qa_engine import bilingual_rows, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
+from engines.qa_engine import bilingual_rows, form_consistency, form_signatures, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
     MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
     untranslated_sentence, has_stray_hanja, korean_mixed_words,
@@ -600,6 +600,10 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
         except Exception as e:  # noqa: BLE001
             print(f"  ! 북마크 번역 반영 실패: {e}", file=sys.stderr)
 
+    try:  # 같은 양식 쪽 비교용 표시 (쪽 크기·머리말/바닥글·표 머리글) - 문서를 닫기 전에
+        form_sig = form_signatures(doc, pages, all_units)
+    except Exception:  # noqa: BLE001
+        form_sig = {}
     config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     if cfg.pages is not None:
         src_meta = dict(doc.metadata or {})
@@ -683,6 +687,17 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                        + f" | p.{', '.join(map(str, pg_b[:30]))}{' …' if len(pg_b) > 30 else ''} → '병기 확인' 시트"))
         print(f"  병기 문서: 영어만 번역 - 영어 외 언어 {n_keep}곳 원문 유지, 섞인 문구 {n_mix}건"
               + (f" (외국어까지 번역 {n_bad}건 확인필요)" if n_bad else "") + " → 로그 '병기 확인' 시트")
+    # 같은 양식 쪽 번역 통일: 이웃한 같은 양식 쪽인데 한 쪽은 번역되고 한 쪽은 원문으로 남은 쌍 (사용자 요청)
+    try:
+        pairs = form_consistency(form_sig, all_units, scopes)
+    except Exception:  # noqa: BLE001
+        pairs = []
+    checks.append(("같은 양식 쪽 번역 통일", "OK" if not pairs else "확인필요",
+                   "같은 양식 이웃 쪽의 번역 여부가 모두 같음" if not pairs else
+                   f"{len(pairs)}쌍: " + ", ".join(f"p.{a}({ra:.0%})↔p.{b}({rb:.0%})" for a, b, ra, rb in pairs[:20])
+                   + (" …" if len(pairs) > 20 else "") + " (괄호 = 번역된 문구 비율)"))
+    if pairs:
+        print(f"  ! 같은 양식인데 번역 여부가 다른 쪽 {len(pairs)}쌍 → 최종검사 시트", file=sys.stderr)
     skipped = sorted(p + 1 for p, (ok_, why_) in scopes.items() if (why_ or "").startswith("분석 중 반복 오류"))
     checks.append(("분석 건너뛴 페이지", "OK" if not skipped else "확인필요",
                    "없음" if not skipped else f"p.{', '.join(map(str, skipped))} (분석 중 프로그램이 연속으로 멈춰 원문 유지)"))

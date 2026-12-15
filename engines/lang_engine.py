@@ -354,13 +354,24 @@ def word_lang(raw: str) -> tuple[float, str, bool]:
     return _word_cached(w, cap)
 
 
+def sc_abbr_ok(text: str, m) -> bool:
+    """대문자로 시작하는 짧은 낱말 뒤의 '.' 이 문장 끝 마침표가 아니라 줄임말 점인가:
+    뒤에 글이 더 없거나(줄 끝 'Ind.') 소문자·숫자·기호가 이어지면 줄임말로 본다"""
+    rest = text[m.end() + 1:].lstrip()
+    return not rest or not rest[:1].isupper() or m.start() > 0
+
+
 @functools.lru_cache(maxsize=100000)
 def _line_cached(text: str) -> tuple[float, float, int, int, str]:
     en = fo = 0.0
     n_en = n_fo = 0
     votes: dict = {}
     text = _URL_RE.sub(" ", text)
-    for r in _LETTERS_RE.findall(re.sub(r"[A-Za-z]+-\s*$", " ", text)):  # 줄끝 하이픈 조각('Num-')은 빼고
+    t2 = re.sub(r"[A-Za-z]+-\s*$", " ", text)  # 줄끝 하이픈 조각('Num-')은 빼고
+    for mm in _LETTERS_RE.finditer(t2):
+        r = mm.group(0)
+        if len(r) <= 4 and r[:1].isupper() and t2[mm.end():mm.end() + 1] == "." and sc_abbr_ok(t2, mm):
+            continue  # 줄임말 'Ind.'(Indicator), 'Ext.' - 덴마크어 'ind' 등으로 세지 않는다 (0041 문서 목록 4쪽)
         sc, lg, _ = word_lang(r)
         if sc > 0:
             en += sc

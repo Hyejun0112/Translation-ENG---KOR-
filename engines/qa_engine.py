@@ -191,6 +191,58 @@ SOURCE_KO = {"native": "본문", "native-ocr": "본문(글자깨짐→OCR)", "oc
 _ILLEGAL_XLSX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
+_SAFE_KEEP = ("병기", "글머리 기호", "영한 병기", "검토 마크업", "글자 인코딩", "글자깨짐", "세로 글자", "로고",
+              "사진", "그림 속 아주 작은", "그림 속 수치", "파일/문서 이름")
+
+
+def form_signatures(doc, pages: list, units: list) -> dict:
+    """쪽마다 '양식' 표시: (쪽 크기, 위 12%·아래 8% 띠의 글(숫자 지움), 표 머리글 행 글). 같은 양식 쪽 비교용"""
+    by: dict = {}
+    for u in units:
+        by.setdefault(u.page, []).append(u)
+    sig: dict = {}
+    for p in pages:
+        try:
+            R = doc[p].rect
+        except Exception:  # noqa: BLE001
+            continue
+        us = by.get(p, [])
+        band = [u for u in us if u.rect.y1 <= R.y0 + 0.12 * R.height or u.rect.y0 >= R.y1 - 0.08 * R.height]
+        norm = lambda t: re.sub(r"\s+", " ", re.sub(r"\d+", "#", t.lower())).strip()
+        head = " | ".join(norm(u.text) for u in sorted(band, key=lambda u: (round(u.rect.y0), u.rect.x0)) if u.text.strip())
+        thead = " | ".join(norm(u.text) for u in sorted(us, key=lambda u: (u.tkey or (0, 0, 0))[2])
+                           if u.tkey and u.tkey[1] == 0 and u.text.strip())
+        sig[p] = (round(R.width / 10), round(R.height / 10), head, thead)
+    return sig
+
+
+def form_consistency(sig: dict, units: list, scopes: dict) -> list:
+    """같은 양식(쪽 크기·머리말/바닥글·표 머리글이 같은) 이웃 쪽인데 한 쪽은 번역, 한 쪽은 원문으로 남은 쌍 찾기
+    (0041 문서 목록 4쪽 원문 / 5쪽 번역 - 사용자 요청: 같은 양식은 둘 다 번역하거나 둘 다 원문).
+    반환: [(쪽a, 쪽b, 번역 비율a, 번역 비율b)] (1부터 센 쪽 번호)"""
+    tr: dict = {}
+    kp: dict = {}
+    for u in units:
+        if u.kind != "text" or len(re.findall(r"[A-Za-z]{3,}", u.text)) < 1:
+            continue
+        if u.status in ("TRANSLATED", "OVERRIDE", "FROM_TM"):
+            tr[u.page] = tr.get(u.page, 0) + 1
+        elif u.status == "SCOPE_KEEP" and not (u.scope_keep or "").startswith(_SAFE_KEEP):
+            kp[u.page] = kp.get(u.page, 0) + 1
+    ps = sorted(sig)
+    out = []
+    for a, b in zip(ps, ps[1:]):
+        if b - a > 2 or not sig[a][2] or sig[a] != sig[b]:
+            continue
+        na, nb = tr.get(a, 0) + kp.get(a, 0), tr.get(b, 0) + kp.get(b, 0)
+        if na < 3 or nb < 3:
+            continue
+        ra, rb = tr.get(a, 0) / na, tr.get(b, 0) / nb
+        if abs(ra - rb) >= 0.5:
+            out.append((a + 1, b + 1, ra, rb))
+    return out
+
+
 def _xlsx_sheet(wb, title, header, rows, widths, wrap_cols=()):
     from openpyxl.styles import Alignment, Font, PatternFill
     ws = wb.create_sheet(title)
