@@ -181,7 +181,7 @@ class App(tk.Tk):
         self.v_model = tk.StringVar(value=model_label(config.DEFAULT_MODEL))
         self.v_pages = tk.StringVar(value="")
         self.v_force = tk.BooleanVar(value=False)
-        self.v_scope = tk.BooleanVar(value=True)
+        self.v_scope = tk.BooleanVar(value=False)  # 기본: 전부 번역 (2026-12-15 사용자 지시)
         self.v_ocr = tk.BooleanVar(value=True)
         self.v_strip = tk.BooleanVar(value=False)  # 마크업 전부 지우기 (매번 기본 꺼짐 - 저장 안 함)
         self.v_scale = tk.StringVar(value=f"{round(config.TEXT_SCALE * 100)}%")
@@ -200,7 +200,7 @@ class App(tk.Tk):
                   style="Hint.TLabel").grid(row=2, column=2, columnspan=3, sticky="w", pady=(6, 0))
         o = ttk.Frame(f2)
         o.grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(o, text="O&M 대상만 번역 (도면·데이터시트·부품목록·표 Tag/Value 열은 원문 유지)",
+        ttk.Checkbutton(o, text="데이터시트·도면은 문장만 번역 (끄면 전부 번역 · 병기·BOM·Tag·운전화면은 항상 원문)",
                         variable=self.v_scope).pack(side="left")
         ttk.Checkbutton(o, text="스캔 페이지 OCR", variable=self.v_ocr).pack(side="left", padx=14)
         ttk.Checkbutton(o, text="이미 번역된 파일도 다시 만들기", variable=self.v_force).pack(side="left")
@@ -361,7 +361,7 @@ class App(tk.Tk):
             d = json.loads(SETTINGS.read_text(encoding="utf-8"))
             if d.get("model"):
                 self.v_model.set(model_label(d["model"]))
-            self.v_scope.set(d.get("scope", True))
+            self.v_scope.set(d.get("scope_om", False))  # (예전 "scope" 값은 무시: 기본이 전부 번역으로 바뀜)
             self.v_ocr.set(d.get("ocr", True))
         except Exception:  # noqa: BLE001
             pass
@@ -370,7 +370,7 @@ class App(tk.Tk):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS.write_text(json.dumps({"model": label_to_model(self.v_model.get()),
-                                            "scope": self.v_scope.get(), "ocr": self.v_ocr.get()},
+                                            "scope_om": self.v_scope.get(), "ocr": self.v_ocr.get()},
                                            ensure_ascii=False), encoding="utf-8")
         except Exception:  # noqa: BLE001
             pass
@@ -381,8 +381,7 @@ class App(tk.Tk):
              "--model", label_to_model(self.v_model.get())]
         if self.v_pages.get().strip():
             a += ["--pages", self.v_pages.get().strip()]
-        if not self.v_scope.get():
-            a += ["--scope", "all"]
+        a += ["--scope", "om" if self.v_scope.get() else "all"]
         if not self.v_ocr.get():
             a += ["--no-ocr"]
         if self.v_strip.get():

@@ -321,7 +321,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-15f"
+LAYOUT_VERSION = "2026-12-15g"
 
 def _glossary_in_compound(text: str, en: str) -> bool:
     """용어가 모두 복합어 안에만 쓰였으면 용어집 번역이 안 들어간 게 맞다 → GLOSSARY_MISS 경고하지 않는다.
@@ -855,7 +855,7 @@ class Runner:
                     (f"사용 ({self.ocr.dpi}dpi)" if self.ocr.available else "사용 불가"))
         print(f"  번역: {'레이아웃 테스트(mock)' if self.cfg.backend == 'mock' else 'Claude API ' + self.cfg.model}"
               f" | 용어집 {len(self.gloss.trans)}개(영어유지 {len(self.gloss.keep)}) | OCR {ocr_desc}"
-              f" | 범위 {'O&M 대상만' if self.cfg.scope == 'om' else '전체'}")
+              f" | 범위 {'데이터시트·도면은 문장만' if self.cfg.scope == 'om' else '전부 번역(병기·BOM·Tag·운전화면 원문)'}")
         print("-" * 72)
 
     def run_batch(self, files: list[Path]) -> int:
@@ -1068,7 +1068,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pages", help="일부 페이지만 처리 (예: 1-5,12)")
     ap.add_argument("--mock", action="store_true", help="API 없이 레이아웃 테스트")
     ap.add_argument("--model", help="Claude 모델 (기본: config.DEFAULT_MODEL)")
-    ap.add_argument("--scope", choices=["om", "all"], help="om: O&M 대상만(기본) | all: 전부 번역")
+    ap.add_argument("--scope", choices=["om", "all"], help="all: 전부 번역(기본, 병기·BOM·Tag 열·운전 화면은 원문) | om: 데이터시트·도면은 문장만 번역")
     ap.add_argument("--strip-annots", action="store_true", help="PDF 마크업(주석)을 결과에서 전부 지움")
     ap.add_argument("--no-ocr", action="store_true", help="OCR 사용 안 함")
     ap.add_argument("--text-scale", type=int, help="번역 글자 크기 %% (원문 대비, 60~100, 기본 92)")

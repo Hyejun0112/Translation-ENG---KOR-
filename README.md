@@ -83,8 +83,19 @@ OM_Translator.pyw 더블클릭 → API 키 저장(처음 한 번) → [PDF 추�
 
 ## 4. 번역 규칙
 
+- **기본: 전부 번역** (2026-12-15 사용자 지시 - 데이터시트 쪽마다 일부만 번역되고 일부는 원문으로 남아 통일성이 없던 문제,
+  0045_1): 데이터시트·Technical Data·도면(A3 포함)·인증서·그래프 쪽도 제목·항목 이름·문장·Note 를 모두 번역한다.
+  **항상 원문으로 두는 것**만 아래와 같다 (수치·Tag·모델·코드는 보호 토큰이라 번역문 안에서도 원문 그대로).
+  - 병기 문서의 영어 외 언어 (CLAUDE.md 규칙)
+  - 부품목록(BOM) 표, 'Parts List' 쪽의 목록 (그 쪽의 절 제목·그림 제목·설명 문장은 번역)
+  - 표의 Tag / Model / Code / Part No. / Value / Unit 열 (Parameter·Signal 열의 항목 이름은 번역)
+  - 운전 화면(DCS/HMI 캡처) 쪽, Siemens 그림 번호가 붙은 화면·로직도 그림
+  - 레이아웃이 깨지는 글: 글자 인코딩 깨짐, 세로 글자, 사진/무늬 배경 위 글자, 로고, 아주 작은 글자(3pt 미만), 그림 속 수치·부호(OCR 오인식)
+  - 원본에 이미 있는 한글(영한 병기), 페이지에 박힌 검토 마크업
+- **예전 방식(데이터시트·도면은 문장만 번역)** 은 GUI 의 '데이터시트·도면은 문장만 번역' 체크(또는 `--scope om`)로 쓸 수 있다.
+  아래 '페이지 전체 원문 유지'부터 카탈로그·인증서 판단까지의 항목은 이 방식에서만 적용된다.
 - **번역**: 제목, 본문, 글머리표, 절차, WARNING/CAUTION/NOTE, 표 머리글·지시문, 그림 제목, 북마크
-- **페이지 전체 원문 유지 (Drawing / Datasheet 제외)**: 제목이 Datasheet, Technical Data, Parts List, Bill of Material,
+- **페이지 전체 원문 유지 (Drawing / Datasheet 제외, `--scope om` 일 때)**: 제목이 Datasheet, Technical Data, Parts List, Bill of Material,
   Certificate, P&ID, PFD, Logic/Wiring/Single Line Diagram, GA/Arrangement/Dimensional Drawing 등인 페이지, A3 이상 도면 페이지
   (본문 속 "P&ID No. 0061" 같은 참조는 무시하고, 문장 위주 페이지는 번역)
 - **A3 크기라도 카탈로그 펼침면은 번역** (2026-12-14 사용자 요청, 0009 95~100·119·559쪽): A4 두 쪽을 붙인

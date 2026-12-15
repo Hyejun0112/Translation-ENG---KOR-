@@ -5,7 +5,7 @@ config.py - Plant O&M Translator v2.0 설정
 대부분의 사용자는 이 파일을 고칠 필요가 없습니다.
 바꿀 수 있는 주요 항목:
   - DEFAULT_MODEL      : 번역에 사용할 Claude 모델
-  - TRANSLATE_SCOPE    : "om"(O&M 대상만 번역, 도면/데이터시트 원문 유지) 또는 "all"
+  - TRANSLATE_SCOPE    : "all"(기본: 전부 번역, 병기·BOM·Tag 열·운전 화면만 원문) 또는 "om"(데이터시트·도면은 문장만 번역)
   - OCR_*              : 스캔 PDF 인식 설정
   - WATCH_INTERVAL_SEC : input\\pdf 폴더 확인 주기(초)
 API 키는 이 파일이 아니라 프로젝트 폴더의 .env 파일에 저장됩니다(프로그램 창에서 입력 → [저장]).
@@ -87,7 +87,9 @@ TONE = "formal"                 # formal: ~합니다/~하십시오 | concise: �
 # ----------------------------------------------------------------------------
 # 번역 범위 / 레이아웃
 # ----------------------------------------------------------------------------
-TRANSLATE_SCOPE = "om"          # om: 도면·데이터시트·부품목록·표 Tag/Value/Unit 열 원문 유지 | all
+TRANSLATE_SCOPE = "all"         # all(기본, 2026-12-15 사용자 지시): 전부 번역 - 병기(영어 외 언어)·부품목록(BOM) 표·
+                                #   표 Tag/Model/Code/Value/Unit 열·운전 화면(DCS)·레이아웃 안전 사유만 원문
+                                # om: 도면·데이터시트·A3·인증서 쪽은 원문(설명 문장만 번역)
 TRANSLATE_FIGURE_TEXT = False   # 그림(래스터 이미지) 속 글자까지 번역 (도면 내부 문자는 원문 유지 원칙)
 MIN_FONT_SCALE = 0.6            # 한글이 길 때 글자 축소 하한 (원래 크기 대비)
 MIN_FONT_SIZE = 5.0             # 글자 크기 하한 (pt)

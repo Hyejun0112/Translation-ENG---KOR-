@@ -15,8 +15,12 @@
   판단은 `engines/lang_engine.py`, 확인은 로그의 '병기 확인' 시트.
 - **제조사 카탈로그(밸브·부품) 데이터시트 쪽은 번역한다** (수치·코드·Tag 는 원문). (2026-12-14 사용자 지시)
   판단은 `engines/pdf_engine.py` 의 `catalog_pages`/`unify_catalog_scopes`, 로그 사유 '제조사 카탈로그 쪽 → 번역'.
-- 번역 대상: 표지, 본문, 표 머리글/지시문, 그림 제목. 원문 유지: 데이터시트/도면/부품목록 페이지,
-  Tag·모델·도면번호·수치+단위, 표의 Tag/Value/Unit 열. 상세 규칙은 `README.md` 4절.
+- **기본은 전부 번역한다** (2026-12-15 사용자 지시: 데이터시트가 일부만 번역되는 등 통일성이 없으면 안 된다,
+  데이터시트라도 Note 등 문장은 번역). 데이터시트·도면(A3)·인증서·그래프 쪽도 번역.
+  **반드시 원문**: 병기(영어 외 언어), BOM(부품목록 표·Parts List 쪽 목록), 표 Tag/Model/Code/Value/Unit 열,
+  운전 화면(DCS/HMI) 쪽, Tag·모델·도면번호·수치+단위(보호 토큰), 레이아웃 안전 사유(인코딩 깨짐·세로 글자·로고 등).
+  판단은 `engines/pdf_engine.py` 의 `ALL_SCOPE_KEEP_RE`/`BOM_PAGE_REASON_RE` (config `TRANSLATE_SCOPE = "all"`).
+  예전 방식(데이터시트·도면은 문장만)은 `--scope om`. 상세 규칙은 `README.md` 4절.
 
 ## 검증 방법
 - 여기(클라우드)에는 API 키·맑은 고딕이 없다. 가짜 한글(길이 비슷한 pseudo 텍스트) 백엔드로 전체 문서를 돌려
