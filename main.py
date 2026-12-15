@@ -320,7 +320,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-15a"
+LAYOUT_VERSION = "2026-12-15b"
 STAMP_FILE = ".om_stamps.json"
 _sha_memo: dict = {}
 
@@ -458,8 +458,9 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                     hit = None  # 예전에 영어 문장 그대로 저장된 번역, 병기 문구의 외국어까지 번역된 예전 번역,
                     #             한자가 섞인 예전 번역('상부 및 通電 시' - 0028 9쪽) → 다시 번역
                 if hit is not None and any(ko not in hit for en, ko, note in tgloss.find(u.text)
-                                           if note in ("문서 용어(자동)", "장비 용어") and ko != "KEEP"):
+                                           if note in ("문서 용어(자동)", "장비 용어", "문서 구성") and ko != "KEEP"):
                     hit = None  # 예전 번역이 문서 용어·장비 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
+                    #             ('문서 구성': 목차의 'Appendix A – …' 가 'Appendix A' 로 남고 표지는 '부록 A' - 0009)
                 # (예전엔 아래 두 줄이 위 if 안에 들어가 있어, 다시 번역해야 할 문구가 '번역 없음'인 채
                 #  FROM_TM 으로 표시돼 API 번역에서 빠지고 영어로 남았다 — 배치 실행에서 누락의 주원인)
                 if hit is not None:

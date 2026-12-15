@@ -465,6 +465,30 @@ def foreign_lang_name(text: str) -> str:
     return LANG_KO.get(lang, LANG_KO["etc"])
 
 
+_SYMBOL_ABBR = ("max", "min", "int", "ext", "nom", "in", "out", "a", "i", "d", "o")
+
+
+@functools.lru_cache(maxsize=4096)
+def _en_abbr_of(low: str) -> bool:
+    """'oper' 처럼 마침표를 찍어 줄여 쓴 낱말이 흔한 영어 낱말('operating')의 앞부분인가"""
+    d = _load()
+    if not d or len(low) < 3:
+        return False
+    return any(w.startswith(low) and len(w) >= len(low) + 2 and f >= 40 for w, f in d["words"]["en"].items())
+
+
+def _en_loan(w: str) -> bool:
+    """영어 낱말로도 흔히 쓰고 다른 나라 말 빈도와 비슷한 낱말 ('Headquarter' 영 25 / 독 24).
+    'Lager'(영 32 / 독 46)·'Bild'(26 / 54) 처럼 다른 나라 말 쪽이 뚜렷이 흔하면 아니다"""
+    d = _load()
+    if not d:
+        return False
+    low = w.lower()
+    en = d["words"]["en"].get(low, 0)
+    fo = max((d["words"][l].get(low, 0) for l in d["words"] if l != "en"), default=0)
+    return en >= 20 and en >= fo - 5
+
+
 def foreign_words(src: str) -> list[str]:
     """원문 속 외국어 낱말(번역문에 원문 그대로 남아야 하는 낱말): 사전·글자 묶음으로 외국어인 낱말,
     그리고 ' / ' · 문장 단위로 나눈 조각이 통째로 외국어면 그 조각의 3글자 이상 낱말."""
@@ -480,6 +504,11 @@ def foreign_words(src: str) -> list[str]:
             if _is_foreign(seg):
                 if en_line and _all_en_known(seg):
                     continue  # 'Lever / Gear unit' 의 Lever (스웨덴어 낱말과 철자만 같은 영어 낱말)
+                sw = WORD_RE.findall(seg)
+                if (len(sw) == 1 and l_nen >= 1 and seg.strip().lstrip("*").startswith(sw[0])
+                        and re.search(r"\b" + re.escape(sw[0]) + r"\.", seg) and _en_abbr_of(sw[0].lower())
+                        and _load()["words"]["en"].get(sw[0].lower(), 0) >= 20):
+                    continue  # 영어 줄의 줄임말 조각 'Oper.'(=Operating, 0009 523~528쪽)
                 seg_fo.update(w for w in WORD_RE.findall(seg) if len(w) >= 3)
     # 나란히 쓰기('Backslagsventil 2026 | Check valve 2026 | Takaiskuventtiili 2026'): 영어 조각이 따로 있으면
     # 영어 근거가 없는 다른 조각은 다른 나라 말이다 (사전에 없는 낱말이라도)
@@ -487,7 +516,9 @@ def foreign_words(src: str) -> list[str]:
     if len(par) >= 2 and any(_en_piece(x) for x in par):
         for seg in par:
             s_ne, s_nf = line_lang(seg)[2:4]
-            if s_ne == 0 and not ((en_line or not s_nf) and _all_en_known(seg)):
+            seg_ws = [w for w in WORD_RE.findall(seg) if len(w) >= 3]
+            if (s_ne == 0 and not ((en_line or not s_nf) and _all_en_known(seg))
+                    and not (len(seg_ws) == 1 and s_nf <= 1 and _en_loan(seg_ws[0]))):  # 'Headquarter / Factory' (0009)
                 seg_fo.update(w for w in WORD_RE.findall(seg) if len(w) >= 2)  # 'Lkm St | Qty' 의 St 까지
     out = []
     for w in WORD_RE.findall(src):
@@ -496,9 +527,18 @@ def foreign_words(src: str) -> list[str]:
             continue
         if len(w) < 4 or w.lower() in ("para",):
             continue
+        if w[0] in "Øø" and (w[1:].lower() in _SYMBOL_ABBR or _en_known(w[1:])):
+            continue  # 지름 기호를 붙여 쓴 영어 줄임말 ('Ømax. 11 mm', 0009 509쪽)
         sc, _, _ = word_lang(w)
         if sc <= (-2.0 if en_line and _en_known(w) else -1.0):
             d = _load()
+            en_f = d["words"]["en"].get(w.lower(), 0) if d else 0
+            l_nfo = line_lang(src)[3]
+            if (l_nen >= 1 and l_nfo <= 1 and en_f >= 20 and re.search(r"\b" + re.escape(w) + r"\.", src)
+                    and _en_abbr_of(w.lower())):
+                continue  # 영어 줄 속 줄임말 'Oper.'(=Operating) 이 독일어 'Oper' 와 철자만 같음 (0009 523~528쪽)
+            if l_nen == 0 and l_nfo <= 1 and en_f >= 30 and len(WORD_RE.findall(src)) == 1:
+                continue  # 홀로 쓴 영어 낱말 'Homepage :' (0009 499쪽)
             if (l_en >= l_fo or l_nen >= 1) and d and d["words"]["en"].get(w.lower(), 0) >= 15:
                 continue  # 영어 줄 속의 영어 낱말이 프랑스어 낱말과 철자만 같음 ('NEXT DISPOSITION', 'PRESSURE LIMITER',
                 #           'GENERATOR EXCITER', 'oil absorber' - STG 0008-0009 병기 확인 58건 오탐)

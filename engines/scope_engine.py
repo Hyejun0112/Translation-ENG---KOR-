@@ -141,6 +141,9 @@ INDEX_PAGE_RE = re.compile(
     r"table\s+of\s+contents|document\s+list|list\s+of\s+documents|description\s+of\s+document|index\s+of\s+documents", re.I)
 
 
+APPENDIX_COVER_RE = re.compile(r"(?i)(?:appendix|annex|attachment|anhang)\s+[A-Z0-9]{1,3}\.?$")
+
+
 def cover_page_reason(page, units: list[Unit]) -> str:
     """표지·문서 송부 양식·문서 목록 페이지이면 사유를, 아니면 빈 문자열.
     문서 제목에 'Data sheets', 'Catalogue', 'P&ID' 같은 말이 들어 있어도 표지는 번역한다.
@@ -156,6 +159,11 @@ def cover_page_reason(page, units: list[Unit]) -> str:
         return "표지/문서 송부 양식 페이지"
     if len(units) <= 40 and any(len(u.text) <= 60 and INDEX_PAGE_RE.search(u.text) for u in units):
         return "문서 목록 페이지"
+    # 부록 표지('Appendix D' + 'Valve Catalogue' 두 줄뿐인 간지): 제목의 'Catalogue' 때문에 카탈로그로 보면 부록 A~C
+    # 표지는 '부록 A' 로 번역되고 D·E 표지만 영어로 남는다 (0009 92·145쪽)
+    if (len(units) <= 25 and any(APPENDIX_COVER_RE.match(u.text.strip()) for u in units)
+            and not any(len(re.findall(r"\b[a-z]{2,}\b", u.text)) >= 6 for u in units)):
+        return "부록 표지 페이지"
     # 문서 목록 제목('Document List')이 쪽 위쪽에 있고 아래에 'Page | Description of Document' 목록이 이어지는 쪽:
     # 문서마다 Tag 번호가 줄줄이 달려 글 조각이 많아도 문서 목록이다 (0045 rev.1 5~6쪽 - 문서 제목의 'data sheets'
     # 때문에 데이터시트로 보아 목록 전체가 영어로 남던 문제)
@@ -445,12 +453,39 @@ def large_brochure_page(page) -> bool:
     return False
 
 
+# 도면 표제란 낱말 (A1·A2 GA 도면·P&ID 의 표제란에는 거의 다 있다)
+TITLE_BLOCK_RES = [re.compile(r) for r in (
+    r"\bDWG\.?\s*NO\b|\bDRAWING\s+(?:NO|NUMBER)\b|\bDRAWING\s+TITLE\b", r"\bSCALE\b", r"\bDRAWN\b",
+    r"\bCHECKED\b", r"\bAPPROVED\b", r"\bSHEET\b", r"\bREV(?:ISION)?\b", r"\bPROJECT\b",
+    r"\b(?:Drawn|Checked|Approved|Scale|Sheet)\b", r"\bBearbeiter\b|\bGepr[üu]ft\b|\bMa[ßs]stab\b")]
+
+
+def catalog_spread_page(page) -> bool:
+    """A3(A4 두 쪽) 크기이고 도면 표제란이 전혀 없는 쪽 = 제조사 카탈로그 펼침면 (0009 94·101~103쪽 FLOWBUS
+    Technical Data, 118~121·558~561쪽 HKC APL, 134쪽 DKM 밸브). 실제 GA 도면(0009 39~57쪽, A1)은 표제란 낱말이
+    10가지 모두 있다. 펼침면은 보통 쪽처럼 판단한다 (치수도·수치표는 그 판단대로 원문, 카탈로그면 제목·설명 번역)."""
+    try:
+        if abs(page.rect) > A4_AREA * 2.4:
+            return False
+        t = page.get_text()
+        if len(re.findall(r"[A-Za-z]{3,}", t)) < 15:
+            return False
+        return sum(1 for rx in TITLE_BLOCK_RES if rx.search(t)) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def large_drawing_page(page) -> bool:
+    """A3 이상 큰 쪽을 도면으로 볼 것인가 (브로슈어·카탈로그 펼침면은 아니다)"""
+    return abs(page.rect) > A4_AREA * 1.6 and not large_brochure_page(page) and not catalog_spread_page(page)
+
+
 def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]:
     """(번역 여부, 사유)"""
     # 떼어 낸 글머리 기호/번호(원문 유지 문구로만 남긴 것)는 쪽 판단에 넣지 않는다 (짧은 라벨로 세면 도면으로 오판)
     units = [u for u in units if not (u.scope_keep or "").startswith("글머리 기호")]
     area = abs(page.rect)
-    if area > A4_AREA * 1.6 and not large_brochure_page(page):
+    if large_drawing_page(page):
         if not (drawings_count < 200 and len(units) <= 40
                 and any(len(u.text) <= 60 and INDEX_PAGE_RE.search(u.text) for u in units)):
             return False, "대형 페이지(A3 이상) → 도면으로 판단"
