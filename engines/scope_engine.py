@@ -506,6 +506,22 @@ def large_drawing_page(page) -> bool:
     return abs(page.rect) > A4_AREA * 1.6 and not large_brochure_page(page) and not catalog_spread_page(page)
 
 
+def _kw_in_phrase(title: str, m) -> bool:
+    """'certificate' 가 문구 끝에 붙은 절 제목·문장('Non-hazardous area and Ex d + DIP certificates',
+    'Length and version depend on temperature and certificate:')이면 인증서 문서 제목이 아니다
+    (Endress+Hauser 기술 자료 쪽이 통째로 원문으로 남던 문제 - 0045_1 332·338쪽). 앞에 낱말이 3개 이상이거나 그 줄 낱말이 6개 이상이면 문구 속 낱말."""
+    if not re.search(r"(?i)certific|zertifikat|zeugnis", m.group(0)):
+        return False
+    seg_start = title.rfind(" | ", 0, m.start())
+    seg_end = title.find(" | ", m.end())
+    seg = title[seg_start + 3 if seg_start >= 0 else 0:seg_end if seg_end >= 0 else len(title)]
+    prefix = title[seg_start + 3 if seg_start >= 0 else 0:m.start()]
+    # ('(Ex ia certificates see Seite 30, "Certificates")' 처럼 낱말이 많은 줄도 문구 속)
+    return (len(re.findall(r"[A-Za-z]{2,}", prefix)) >= 3 or len(re.findall(r"[A-Za-z]{2,}", seg)) >= 6
+            or seg.lstrip().startswith("("))  # 괄호 안 참조 '(Ex ia certificates see …)'
+
+
+
 def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]:
     """(번역 여부, 사유)"""
     # 떼어 낸 글머리 기호/번호(원문 유지 문구로만 남긴 것)는 쪽 판단에 넣지 않는다 (짧은 라벨로 세면 도면으로 오판)
@@ -541,7 +557,7 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     if dm:
         # 적합성 선언서: 인증서·성적서처럼 통째 원문이 아니라, 제목·설명 문장만 번역하고 인증 번호 표는 원문 (사용자 요청)
         return False, f"적합성 선언서 '{dm.group(0)}' → 제목·설명 문장만 번역"
-    cm = CERT_DOC_RE.search(head_title)
+    cm = next((x for x in CERT_DOC_RE.finditer(head_title) if not _kw_in_phrase(head_title, x)), None)
     if not cm:
         # 맨 위 띠의 대문자 양식 제목('INSPECTION AND TEST RECORD'): 성적서 양식은 제목이 본문 글자와 같은 크기라
         # 위 제목 후보에 들지 않는다 (ABB 발전기 시험 성적서 스캔 쪽이 번역돼 칸·서명란이 깨지던 문제 - STG 0008-0010)
@@ -582,7 +598,7 @@ def page_scope(page, units: list[Unit], drawings_count: int) -> tuple[bool, str]
     if ((("technical data" in cat_heads and len(cat_heads) >= 2)
          or {"solenoid operators", "accessories"} <= cat_heads) and not is_prose_page(units_t)):
         return False, f"제외 문서 제목 '{sorted(cat_heads)[0]}' (제조사 카탈로그 데이터시트: technical data)"
-    ms = list(EXCLUDE_TITLE_RE.finditer(title))
+    ms = [x for x in EXCLUDE_TITLE_RE.finditer(title) if not _kw_in_phrase(title, x)]
     # 여러 키워드가 있으면 개략도('… SCHEME')보다 목록·데이터시트 쪽 키워드를 사유로 (설명 문장 번역 여부가 갈린다)
     m = next((x for x in ms if not re.search(r"scheme", x.group(0), re.I)), ms[0] if ms else None)
     if m and not re.search(r"contents|목차", title, re.I):
