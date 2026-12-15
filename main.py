@@ -321,7 +321,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-15g"
+LAYOUT_VERSION = "2026-12-15h"
 
 def _glossary_in_compound(text: str, en: str) -> bool:
     """용어가 모두 복합어 안에만 쓰였으면 용어집 번역이 안 들어간 게 맞다 → GLOSSARY_MISS 경고하지 않는다.
