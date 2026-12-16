@@ -184,6 +184,12 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     if (1 <= len(aw) <= 6 and all(w.isupper() for w in aw) and len(bw) >= 3
             and sum(1 for w in bw if w.islower()) >= 2 and not WORD_CONNECTOR_END_RE.search(a["_text"])):
         return False  # 대문자 제목('6) MAINTENANCE INSTRUCTION') 다음의 보통 문장은 새 문단
+    if (re.search(r":\s*$", a["_text"]) and a.get("_rowmate") and 1 <= len(aw) <= 4
+            and not re.match(r"[a-z]", b["_text"].strip())):
+        # 같은 줄 오른쪽에 값이 있는 항목 이름('KKS:' | 'FCV-8266A, …', 'Note:' | '- If the negative …'): 아래 줄은
+        # 이 이름의 둘째 줄이 아니라 다음 항목('Manufacturer' | 'Siemens …') 또는 오른쪽 글의 둘째 줄이다.
+        # 묶이면 이름 칸 상자가 오른쪽 값 자리까지 덮어, 값 번역문이 남은 틈에 4pt 로 찍혔다 (STG 0008-0009 2.3.2 KKS)
+        return False
     if (re.search(r":\s*$", a["_text"]) and re.search(r":\s*$", b["_text"])
             and len(re.findall(r"[A-Za-z]{2,}", b["_text"])) <= 5 and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 6):
         return False  # 양식 항목 이름이 줄마다 ('SMF manufacturing number:' / 'Equipment:'): 각각 다른 항목
@@ -416,14 +422,20 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
         match = []
         for s in row:
             hit = None
-            for g in prev:
-                if any(g is m for m in match):
-                    continue
-                g[-1]["_grp_text"] = " ".join(x["_text"] for x in g)
-                g[-1]["_item"] = bool(g[0].get("_marker"))
-                if (_same_col(g[-1]["bbox"], s["bbox"]) or (len(row) == 1 and x_ok(g, s))) \
-                        and continues(g[-1], s, hedges):
-                    hit = g
+            # 같은 열(시작 위치가 같은 윗줄)을 먼저 찾고, 없을 때만 내어쓰기 줄('NOTE:' 뒤 둘째 줄)로 본다.
+            # 순서대로 하나만 보면 'Note:' | '- If the negative …' 다음 줄 '(-100mbar(g)) the filter …' 가
+            # 왼쪽의 'Note:' 에 붙어 '- If …' 문장이 둘로 갈라졌다 (STG 0008-0009 Franke 필터 참고)
+            for pass_ in (0, 1):
+                for g in prev:
+                    if any(g is m for m in match):
+                        continue
+                    g[-1]["_grp_text"] = " ".join(x["_text"] for x in g)
+                    g[-1]["_item"] = bool(g[0].get("_marker"))
+                    ok = _same_col(g[-1]["bbox"], s["bbox"]) if pass_ == 0 else (len(row) == 1 and x_ok(g, s))
+                    if ok and continues(g[-1], s, hedges):
+                        hit = g
+                        break
+                if hit is not None:
                     break
             match.append(hit)
         # 표의 첫 열이 새 항목으로 시작하면(이어지는 문장이 아니면) 그 행은 통째로 새 행
@@ -431,9 +443,19 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
         #  줄마다 같은 가운데 - 윗줄이 끝나지 않았고 빈자리 판단(continues)도 이어진다고 보면 같은 칸의 줄바꿈)
         centered_cont = (match[0] is not None and _centered(match[0][-1], row[0])
                          and not TERMINAL_RE.search(match[0][-1]["_text"]))
+        # 칸이 좁아 첫 열 글이 넘어간 줄('Start permissive' / 'FG'): 첫 낱말이 윗줄 끝 빈자리에 들어갈 수 없었고,
+        # 같은 행의 다른 칸도 모두 윗줄에서 이어지면 새 행이 아니라 같은 칸의 줄바꿈이다
+        # (나뉘면 'FG' 만 원문 크기로 남아 번역문 '기동 허용' 보다 커 보였다 - STG 0008-0009 인터록 표)
+        wrapped = False
+        if match[0] is not None and all(m is not None for m in match) and \
+                not any(_col_new_item(g[-1], s, len(g)) for s, g in zip(row, match)):
+            a0 = match[0][-1]
+            avail0 = (a0.get("_limit", a0["bbox"][2]) - a0.get("_left", a0["bbox"][0])) - (a0["bbox"][2] - a0["bbox"][0])
+            wrapped = (row[0].get("_fw", 0.0) > avail0 + 0.5 and not TERMINAL_RE.search(a0["_text"])
+                       and abs(a0["_size"] - row[0]["_size"]) <= 0.6)
         lead_new = (len(row) > 1 and row[0]["bbox"][0] <= first_x + 3.0
                     and not (match[0] is not None and strong_continuation(match[0][-1], row[0]))
-                    and not centered_cont)
+                    and not centered_cont and not wrapped)
         if lead_new:
             # 첫 열이 새 항목이어도, 멀리 떨어진 다른 열의 글은 제 열의 윗줄에서 이어질 수 있다
             # (왼쪽 주소 칸 옆의 가운데 맞춘 경고 상자 'CONTAINED WITHIN THIS' / 'DOCUMENT MAY COMPROMISE')
