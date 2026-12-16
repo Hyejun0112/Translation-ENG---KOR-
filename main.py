@@ -135,7 +135,7 @@ from engines.pdf_engine import (  # noqa: E402
     normalize_rotation,
     Unit, build_fonts, build_ocr_engine, classify_unit, clean_text, describe_classes, detach_annotations, fitz,
     draw_layout_debug, parse_pages, prepare_units, remap_toc, render_page, restore_annotations, select_pages_safe,
-    save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup, UNITS_CACHE_SCHEMA,
+    save_pdf_safe, strip_markup_annotations, flattened_markup, remove_flattened_markup, UNITS_CACHE_SCHEMA, restyle_unchanged,
 )
 from engines.lang_engine import foreign_dropped, line_lang  # noqa: E402
 from engines.qa_engine import bilingual_rows, form_consistency, form_signatures, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
@@ -321,7 +321,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-16g"
+LAYOUT_VERSION = "2026-12-16h"
 
 def _glossary_in_compound(text: str, en: str) -> bool:
     """용어가 모두 복합어 안에만 쓰였으면 용어집 번역이 안 들어간 게 맞다 → GLOSSARY_MISS 경고하지 않는다.
@@ -523,6 +523,9 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
             miss = missing_protected(protector, u.text, u.ko)
             if miss:
                 u.notes.append("TAG_CHANGED(원문 Tag/숫자/단위 확인: " + ", ".join(miss[:5]) + ")")
+
+    # 번역해도 원문과 같은 짧은 낱말('HVAC')이 원래 크기로 남아 옆 번역문보다 커 보이지 않게 (0357 34쪽)
+    restyle_unchanged(all_units)
 
     # 렌더링
     translated_pages: set[int] = set()

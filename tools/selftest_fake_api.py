@@ -42,6 +42,8 @@ def ko_of(t):
     from engines.lang_engine import WORD_RE, _is_foreign, foreign_words
     if _is_foreign(re.sub(r"\[\[K\d+\]\]", " ", t)):
         return t
+    if re.fullmatch(r"\s*[A-Z]{2,6}(?:\s+[A-Z]{2,6})?\s*", t):
+        return t  # 약어만 있는 문구('HVAC')는 실제 번역기도 그대로 돌려준다 → '원문과 동일' 경로 시험
     keep = set(foreign_words(t))
     def rep2(m):
         w = m.group(0)

@@ -190,6 +190,12 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
         # 이 이름의 둘째 줄이 아니라 다음 항목('Manufacturer' | 'Siemens …') 또는 오른쪽 글의 둘째 줄이다.
         # 묶이면 이름 칸 상자가 오른쪽 값 자리까지 덮어, 값 번역문이 남은 틈에 4pt 로 찍혔다 (STG 0008-0009 2.3.2 KKS)
         return False
+    if ((a.get("_rowcode") and 1 <= len(aw) <= 5 and re.match(r"[A-Z]", b["_text"].strip()))
+            or (b.get("_rowcode") and 1 <= len(bw) <= 5 and not WORD_CONNECTOR_END_RE.search(a["_text"]))) \
+            and not re.search(r"[,;]\s*$", a["_text"]):
+        # 문서 목록 표: 줄마다 '항목 이름 | 문서 번호' ('Valve list | VP-…0031' / 'Equipment List | VP-…0007' /
+        # 'Operation & Maintenance Manual …'). 이름끼리 또는 아랫줄 문장과 한 문구로 묶이면 번호 열이 흐트러졌다 (0357 55쪽)
+        return False
     if (re.search(r":\s*$", a["_text"]) and re.search(r":\s*$", b["_text"])
             and len(re.findall(r"[A-Za-z]{2,}", b["_text"])) <= 5 and len(re.findall(r"[A-Za-z]{2,}", a["_text"])) <= 6):
         return False  # 양식 항목 이름이 줄마다 ('SMF manufacturing number:' / 'Equipment:'): 각각 다른 항목
