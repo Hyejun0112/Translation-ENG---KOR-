@@ -13,3 +13,7 @@ cache/
 logs/
 *.pdf
 ocr_debug_*.png
+
+# 시험 실행용 레이아웃 캐시(LAYOUT_PKL)
+/x
+*.pkl
