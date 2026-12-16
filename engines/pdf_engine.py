@@ -734,8 +734,8 @@ def _row_label(units: list, r, size: float) -> bool:
 
 
 # ─── 영어가 아닌 글 판단은 engines/lang_engine.py (번역 요청 쪽에서도 같은 기준을 쓴다) ───────────
-from engines.lang_engine import (_is_foreign, _lang_score, detect_doc_languages, foreign_lang_name,  # noqa: E402
-                                 line_lang, set_doc_languages)
+from engines.lang_engine import (_en_loan, _is_foreign, _lang_score, detect_doc_languages, foreign_lang_name,  # noqa: E402
+                                 foreign_words, line_lang, set_doc_languages)
 
 
 def _doc_languages(doc, label: str = "") -> Optional[frozenset]:
@@ -843,7 +843,25 @@ def mark_foreign_language(page, units: list[Unit], force: bool = False) -> int:
             lim = 2.0 if col and n_en_strong == 0 else 1.0
             for u in cells:
                 if not verdict[id(u)] and line_lang(u.text)[0] < lim:
+                    ws = re.findall(r"[A-Za-z]{3,}", u.text)
+                    if (n_en and ws and len(ws) <= 2 and all(_en_loan(w) for w in ws)
+                            and isinstance(key, tuple) and key[0] == "xcol"):
+                        # 언어별 낱말을 한 칸씩 쌓은 머리글 열('Mitta / Dimensioner / Dimension / Koko / Storlek / Size')의
+                        # 흔한 영어 낱말('Dimension' - 프랑스어와 철자가 같아 점수 0)은 영어 (0042_1 60쪽)
+                        continue
                     verdict[id(u)] = True
+    for key, cells in tables.items():
+        # 언어별 낱말을 한 칸씩 쌓은 머리글 열(핀란드어·스웨덴어·영어): 흔한 영어 낱말 칸은 영어로 되돌린다
+        # ('Mitta / Dimensioner / Dimension / Koko / Storlek / Size' 의 'Dimension' 이 이웃 칸을 따라 외국어로 남던 문제 - 0042_1 60쪽)
+        if not (isinstance(key, tuple) and key[0] == "xcol"):
+            continue
+        if not any(not verdict[id(u)] and line_lang(u.text)[0] >= 1.0 for u in cells):
+            continue
+        for u in cells:
+            ws = re.findall(r"[A-Za-z]{3,}", u.text)
+            if (verdict[id(u)] and ws and len(ws) <= 2 and line_lang(u.text)[1] < 1.0
+                    and all(_en_loan(w) for w in ws)):
+                verdict[id(u)] = False
     # 글씨 모양으로 언어를 나눈 병기 쪽(AVS: 핀란드어는 바로 선 글씨, 영어는 기울임 글씨): 판단이 애매한 문구
     # ('Sarja Ecostar 77 & Ballstar 50' - 제품명뿐이라 낱말 근거가 약함)는 같은 글씨 모양의 다른 문구 언어를 따른다
     def _ital(u) -> Optional[bool]:
@@ -891,11 +909,33 @@ def mark_foreign_language(page, units: list[Unit], force: bool = False) -> int:
                 verdict[id(u)] = True
     # 외국어 근거가 약한 문구(한 낱말 라벨 'Spanner', 'Lever', 상표 이름)는 이 쪽에 뚜렷한 외국어 글이 여럿
     # (3개 이상) 있을 때만 외국어로 본다 → 영어 매뉴얼 쪽의 낱말 하나가 원문으로 남지 않게
-    strong = sum(1 for u in cand if verdict[id(u)] and line_lang(u.text)[1] >= 2.0)
+    # (영어 조각만 번역하는 나란히 쓴 머리글 'Mitat | Dimensioner | Dimensions (mm)' 의 외국어 조각도 센다 →
+    #  그 머리글이 영어 쪽으로 바뀌었다고 같은 표의 핀란드어 낱말 'Ruuvivaihde' 가 번역으로 풀리지 않게 - 0042_1 57쪽)
+    strong = sum(1 for u in cand if line_lang(u.text)[1] >= 2.0 and (verdict[id(u)] or foreign_words(u.text)))
     if strong < 3:
         for u in cand:
             if verdict[id(u)] and line_lang(u.text)[1] < 2.0:
                 verdict[id(u)] = False
+    # 나라 깃발별 칸의 제목: 바로 아래 항목이 모두 다른 나라 말이면 제목도 그 칸의 말로 본다.
+    # (0042_1 56쪽: 제조사가 제목을 바꿔 적어 스웨덴 깃발 칸 제목이 영어 'Onnline butterfly valve 8000' →
+    #  제목만 한글, 아래는 스웨덴어로 남아 어색했다. 영국 깃발 칸의 스웨덴어 제목은 원래대로 원문)
+    v0 = dict(verdict)
+    for u in cand:
+        if verdict[id(u)] or u.tkey or len(re.findall(r"[A-Za-z]{2,}", u.text)) > 8:
+            continue
+        if not any(v0[id(o)] and o is not u and abs(o.size - u.size) <= 0.5 for o in cand):
+            continue  # 같은 크기의 다른 나라 말 제목이 나란히 있는 쪽(언어별 칸)만
+        below = sorted((o for o in cand if o is not u and o.rect.y0 >= u.rect.y1 - 1
+                        and abs(o.rect.x0 - u.rect.x0) <= 1.5 * u.size and o.size < u.size - 0.5),
+                       key=lambda o: o.rect.y0)
+        run, last = [], u.rect.y1
+        for o in below:
+            if o.rect.y0 - last > 1.5 * max(o.size, 4.0):
+                break
+            run.append(o)
+            last = o.rect.y1
+        if len(run) >= 2 and all(verdict[id(o)] for o in run):
+            verdict[id(u)] = True
     fo_units = [u for u in cand if verdict[id(u)]]
     if not fo_units or (en_units == 0 and not force):
         return 0
@@ -2597,6 +2637,66 @@ def join_bullet_lines(d: dict) -> None:
             b["lines"] = [ln for ln in b["lines"] if ln.get("spans")]
 
 
+_GARBLED_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def fill_garbled_control_spans(d: dict) -> int:
+    """글자깨짐 쪽: 글자 코드가 모두 제어문자(\\x01~\\x1f)로 깨진 줄 조각은 글자를 지우면 빈 줄이 되어 버려졌다
+    → OCR 이 읽은 글을 넣을 자리(문구)가 없어 그 줄만 번역되지 않고 원문으로 남았다
+    (STG 0008-0010 Franke 오일 미스트 분리기 설명서: 'Connection', 'Technical data:', 'Has the geodetic height been kept?',
+     'The result is a clean stream of air.', 'Attention:', 'dust' 등 - 같은 쪽에서 몇 글자가 우연히 '!', '3', '#' 처럼
+     보이는 문자로 깨진 줄만 번역되어 쪽마다 들쭉날쭉 누락).
+    제어문자 2개 이상인 조각은 제어문자를 자리 글자('x')로 바꿔 문구로 남긴다 (글 내용은 어차피 OCR 로 다시 읽는다.
+    OCR 이 아무것도 못 읽으면 빈 글 → 원본 글자 그대로). 반환: 바꾼 조각 수"""
+    n = 0
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            sps = [sp for sp in ln.get("spans", []) if sp.get("text", "").strip()]
+            # 줄 앞의 글머리표('•' Symbol, '-' TimesNewRoman)도 제어문자 한 글자로 깨져 지워졌다 → 항목 구분이 없어
+            # 목록 줄들이 한 문단으로 합쳐지고('ambient temperatures dust soiling height of installation',
+            # '• Switch off … • Unscrew …' 가 한 덩어리로 작게) 번역됐다. 본문과 다른 글꼴의 한 글자 + 띄운 글 조각이면
+            # 글머리표('•')로 바꿔 둔다 (원래 글머리표 글자는 그대로 남고 뒤 글만 항목으로 번역)
+            if (len(sps) >= 2 and len(sps[0]["text"].strip()) == 1 and _GARBLED_CTRL_RE.match(sps[0]["text"].strip())
+                    and sps[0].get("font") != sps[1].get("font")
+                    and sps[0]["bbox"][2] - sps[0]["bbox"][0] <= 1.0 * max(sps[0].get("size", 1.0), 1.0)
+                    and sps[1]["bbox"][0] - sps[0]["bbox"][2] >= 0.4 * max(sps[1].get("size", 1.0), 1.0)):
+                sps[0]["text"] = "\u2022"
+                # 글머리표와 글 사이의 탭·공백 조각은 뺀다 (항목 글 상자가 탭 자리부터 시작해 번역문이 왼쪽으로 밀리지 않게)
+                k0 = next(i for i, sp in enumerate(ln["spans"]) if sp is sps[0])
+                ln["spans"] = ln["spans"][:k0 + 1] + [sp for sp in ln["spans"][k0 + 1:]
+                                                      if sp.get("text", "").strip() or sp["bbox"][0] >= sps[1]["bbox"][0]]
+                n += 1
+    # 글머리표만 따로 한 줄로 저장된 경우: 같은 높이 바로 오른쪽(글자 0.4~2.5개 띄움)에 다른 글꼴의 글 줄이 있으면 글머리표
+    lns = [ln for b in d.get("blocks", []) for ln in b.get("lines", [])]
+    for ln in lns:
+        sps = [sp for sp in ln.get("spans", []) if sp.get("text", "").strip()]
+        if len(sps) != 1 or len(sps[0]["text"].strip()) != 1 or not _GARBLED_CTRL_RE.match(sps[0]["text"].strip()):
+            continue
+        bx0, by0, bx1, by1 = sps[0]["bbox"]
+        sz = max(sps[0].get("size", 1.0), 1.0)
+        if bx1 - bx0 > 1.0 * sz:
+            continue
+        for m in lns:
+            if m is ln or not m.get("spans"):
+                continue
+            ms = [sp for sp in m["spans"] if sp.get("text", "").strip()]
+            if not ms or ms[0].get("font") == sps[0].get("font") or len(ms[0]["text"].strip()) < 2:
+                continue
+            mx0, my0, mx1, my1 = m["bbox"]
+            if abs(my1 - by1) <= 0.45 * sz and 0.4 * sz <= mx0 - bx1 <= 2.5 * sz:
+                sps[0]["text"] = "\u2022"
+                n += 1
+                break
+    for b in d.get("blocks", []):
+        for ln in b.get("lines", []):
+            for sp in ln.get("spans", []):
+                t = sp.get("text", "")
+                if len(_GARBLED_CTRL_RE.findall(t)) >= 2:
+                    sp["text"] = re.sub(r"[\x00-\x1f]", "x", t)
+                    n += 1
+    return n
+
+
 def join_garbled_fragments(d: dict) -> int:
     """글자깨짐 쪽: 같은 기준선에서 서로 겹치거나 맞닿은 줄 조각을 한 줄로 잇는다. 반환: 이은 수.
     깨진 Type3 글꼴은 글자 폭이 모두 1em 으로 적혀 있어(실제 위치는 따로 지정) 글자 상자가 다음 조각과 겹치고,
@@ -3059,6 +3159,7 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
     """네이티브(텍스트 레이어가 있는) 페이지에서 번역 단위를 추출. garbled: 글자깨짐 쪽(줄 조각 잇기)"""
     d = page.get_text("dict", flags=TEXT_FLAGS)
     if garbled:
+        fill_garbled_control_spans(d)
         join_garbled_fragments(d)
     drop_microscopic_spans(d)
     join_char_lines(page, d)
@@ -3749,7 +3850,7 @@ DS_PROSE_REASON_RE = re.compile(
 #    사진/무늬 배경 위·로고·그림 속 수치(OCR 오인식)·아주 작은 글자·파일 이름·글머리 기호
 ALL_SCOPE_KEEP_RE = re.compile(
     r"^(?:검토 마크업|영한 병기|병기|마크업|글자 인코딩|글자깨짐|표에 글자 인코딩|OCR 로 못 읽은|세로 글자|회전|사진|로고|"
-    r"그림 속 수치|그림 속 아주 작은|파일/문서 이름|글머리 기호|부품목록 표|운전 화면|"
+    r"그림 속 수치|그림 속 아주 작은|파일/문서 이름|글머리 기호|부품목록 표|운전 화면|주문 코드표|안전 표지 신호어|"
     r"표 '(?!(?i:parameter|signal))[^']*' 열)")
 # 전부 번역 모드에서도 쪽 단위로 원문 유지하는 부품목록(BOM) 쪽 ('3.5.3.1 General assembly and parts list type GL':
 # 표로 인식되지 않은 '101 Body / 102 End cover' 목록) → 절 제목·그림 제목·설명 문장만 번역
@@ -3767,6 +3868,22 @@ DRAWING_TB_REASON_RE = re.compile(r"^(?:도면 페이지|회로도/도면|도면
 GUESSED_DRAWING_RE = re.compile(r"^도면/다이어그램으로 판단")
 # 전부 번역 모드에서도 쪽 통째 원문: A3 이상 표제란 도면(STG 회로도·GA 도면), 운전 화면, 화면 캡처 제목 쪽
 WHOLE_KEEP_REASON_RE = re.compile(r"^(?:대형 페이지|운전 화면)|제외 문서 제목 '(?:dcs|plc|hmi)\s+screen'", re.I)
+# 주문 코드표 쪽 (AVS 'TILAUSOHJE / ORDERING INFORMATION': 77-40-FB-S1-50-C 코드와 'CODE' 열 표들)
+ORDER_CODE_REASON = "주문 코드표 쪽(ORDERING INFORMATION) → 원문 유지"
+_ORDER_TITLE_RE = re.compile(r"^(?:ordering\s+information|how\s+to\s+order|ordering\s+code|order\s+code)$", re.I)
+_CODE_HDR_RE = re.compile(r"^(?:code|koodi|codice|código|kod|kode|koda)$", re.I)
+
+
+def ordering_code_page(page, us: list) -> bool:
+    """주문 코드표 쪽: 쪽 위쪽 30% 안에 'ORDERING INFORMATION'(How to order) 제목이 따로 있고,
+    'CODE' 머리글 칸이 3개 이상인 쪽 (선택 항목마다 코드 열이 붙은 표 묶음).
+    항목 이름·코드가 짝을 이룬 약어 표라 번역하면 코드와 뜻이 어긋나 보인다 → 쪽 통째 원문
+    (0042_1 AVS 볼밸브 13·25·38쪽, 사용자 지시). SMC 'How to Order' 처럼 CODE 열이 없는 쪽은 해당 없음."""
+    H, y0 = page.rect.height, page.rect.y0
+    title = any(_ORDER_TITLE_RE.match((u.text or "").strip()) and u.rect.y1 <= y0 + 0.3 * H for u in us)
+    if not title:
+        return False
+    return sum(1 for u in us if _CODE_HDR_RE.match((u.text or "").strip())) >= 3
 # 그림·표 제목 ('Fig. 3.5.3.1 GL standard execution.', 'Figure 4 …', 'Table 2 …')
 CAPTION_LINE_RE = re.compile(r"^(?:fig(?:ure)?\.?|table|tab\.)\s*\d+(?:\.\d+)*\.?\s+[A-Za-z]", re.I)
 # ('도면/다이어그램으로 판단(선 많고 짧은 라벨 위주)': 선이 많아 도면으로 본 매뉴얼·카탈로그 쪽도 절 제목과 설명 문장
@@ -5031,6 +5148,46 @@ def _ocr_text_ok(t: str) -> bool:
     return not (len(t) >= 8 and sum(len(w) for w in good) < 0.25 * len(re.sub(r"[\s.·…]", "", t)))
 
 
+_PRE_OCR_TABLE_KEEP_RE = re.compile(r"^(?:수치 위주 표|부품목록 표|표 '[^']*' 열)")
+
+
+def split_garbled_title_lines(units: list) -> list:
+    """글자깨짐 쪽: OCR 전에는 글자가 엉터리라 줄 잇기가 줄 내용을 못 보고 한 덩어리로 묶는 경우가 있다
+    (머리말 'MANUAL' / 'Oil Mist Separator' 가 어떤 쪽은 두 줄, 어떤 쪽은 한 줄 번역 - STG 0008-0010 Franke 설명서,
+    통일성). OCR 로 읽은 줄 글을 보고, 짧은 제목 줄(4낱말 이하, 문장부호·연결어로 끝나지 않고 오른쪽이 크게 빈 줄)
+    다음에 대문자로 시작하는 줄이 오면 따로 나눈다."""
+    out: list = []
+    for u in units:
+        lt = getattr(u, "_line_texts", None) or {}
+        lns = list(u.lines or [])
+        if u.source != "native-ocr" or len(lns) < 2 or len(lt) < len(lns) or u.cell is not None or u.rotated:
+            out.append(u)
+            continue
+        sz = max(u.size or 0.0, 4.0)
+        xmax = max(l[2] for l in lns)
+        cuts = []
+        for k in range(1, len(lns)):
+            prev, cur = lt.get(k - 1, "").strip(), lt.get(k, "").strip()
+            if (prev and cur and re.match(r"[A-Z0-9]", cur) and len(prev.split()) <= 4
+                    and not re.search(r"[.,;:\-]$", prev) and not WORD_CONNECTOR_END_RE.search(prev)
+                    and lns[k - 1][2] < xmax - 3 * sz):
+                cuts.append(k)
+        if not cuts:
+            out.append(u)
+            continue
+        lw = getattr(u, "_line_words", None) or {}
+        for a_, b_ in zip([0] + cuts, cuts + [len(lns)]):
+            g = list(range(a_, b_))
+            v = copy.copy(u)
+            _set_toc_lines(v, [lns[k] for k in g])
+            v.notes = list(u.notes)
+            v._line_texts = {i: lt[k] for i, k in enumerate(g) if k in lt}
+            v._line_words = {i: lw[k] for i, k in enumerate(g) if k in lw}
+            v.text = clean_text(" ".join(lt.get(k, "") for k in g).strip())
+            out.append(v)
+    return out
+
+
 def merge_garbled_continuations(units: list) -> list:
     """글자깨짐 쪽: OCR 글로 바꾼 뒤 이어지는 줄을 한 문구로 묶는다.
     줄 잇기(merge_paragraphs)는 OCR 전의 깨진 글자로 하므로 'Make sure that the grease in the SYSTEM 24 is'
@@ -5090,8 +5247,8 @@ def merge_garbled_continuations(units: list) -> list:
                 break
             b = below[0]
             at, bt = a.text.rstrip(), b.text.lstrip()
-            if re.search(r"[.!?:;]$", at) or BULLET_RE.match(bt) or NUMBERING_RE.match(bt):
-                break
+            if re.search(r"[.!?:;]$", at) or BULLET_RE.match(bt) or NUMBERING_RE.match(bt) or b.bullet:
+                break  # (글머리표 항목은 따로 - 깨진 '-' 글머리표 목록 'ambient temperatures' / 'dust' / 'soiling' …)
             if not (bt[:1].islower() or WORD_CONNECTOR_END_RE.search(at)):
                 break
             # 사이에 다른 문구(옆 열의 글)가 끼어 있으면 잇지 않는다
@@ -5966,6 +6123,62 @@ def mark_ocr_logos(units: list[Unit], page_rect) -> None:
             if near.intersects(u.rect) and len(re.findall(r"[A-Za-z]{2,}", u.text)) <= 4:
                 u.scope_keep = "로고 옆 슬로건(스캔) → 원문 유지"
                 break
+
+
+_SIGNAL_WORD_RE = re.compile(
+    r"(?:\S{1,2}\s+)?(?:DANGER|WARNING|CAUTION|NOTICE|ATTENTION|NOTE|IMPORTANT|"
+    r"GEFAHR|WARNUNG|VORSICHT|ACHTUNG|HINWEIS|ATTENZIONE|AVVERTENZA|PERICOLO|AVERTISSEMENT)!?")
+
+
+def mark_signal_word_labels(page, units: list[Unit]) -> int:
+    """안전 표지(ANSI·ISO 경고 표지)의 신호어 'DANGER'·'WARNING'·'CAUTION'·'NOTICE': 색이 칠해진 작은 상자
+    (빨강·주황·노랑·파랑) 안에 경고 삼각형 아이콘과 함께 그려진 그림 표지다. 번역하면 '⚠주의' 처럼 아이콘과 겹치고
+    표지 모양이 깨진다 → 원문 유지 (STG 0008-0010 Franke 오일 미스트 분리기 설명서 6쪽, 사용자 지시
+    '주의 표지판(아이콘) 번역 안되게'). 표지 옆 설명 문장은 그대로 번역한다. 반환: 표시한 수"""
+    cands = [u for u in units if not u.scope_keep and u.size and len(u.lines or [1]) <= 1
+             and _SIGNAL_WORD_RE.fullmatch(re.sub(r"\b(\w+)(?:\s+\1\b)+", r"\1", (u.text or "").strip()))]
+    if not cands:
+        return 0
+    try:
+        boxes = [dr["rect"] for dr in page.get_drawings()
+                 if dr.get("fill") and len(dr["fill"]) == 3 and max(dr["fill"]) - min(dr["fill"]) >= 0.3
+                 and dr["rect"].width < 0.5 * page.rect.width and dr["rect"].height >= 3]
+    except Exception:  # noqa: BLE001
+        return 0
+    n = 0
+    for u in cands:
+        c = fitz.Point((u.rect.x0 + u.rect.x1) / 2, (u.rect.y0 + u.rect.y1) / 2)
+        for r in boxes:
+            if r.contains(c) and r.height <= 4 * max(u.rect.height, u.size) and r.width <= 12 * max(u.rect.width, 1.0):
+                u.scope_keep = "안전 표지 신호어(색 상자 속 그림 표지) → 원문 유지"
+                n += 1
+                break
+    return n
+
+
+def mark_logo_taglines(page, units: list[Unit]) -> int:
+    """쪽 위 로고 그림 바로 밑의 대문자 한두 낱말 상표 문구('onnline' 로고 밑 'PROFESSIONAL'):
+    다른 쪽에선 같은 자리 글이 도형으로 그려져 원문인데, 글자로 적힌 쪽(0042_1 59·60쪽)만 번역되어 통일성이 없었다.
+    → 쪽 위 15% 안, 로고 그림(쪽 위 15% 안의 그림)과 가로로 겹치고 바로 아래(글자 1.5개 안)에 붙은 문구는 원문 유지"""
+    H, y0 = page.rect.height, page.rect.y0
+    try:
+        logos = [r for it in page.get_images(full=True) for r in page.get_image_rects(it[0])
+                 if r.y1 <= y0 + 0.15 * H and r.width < 0.6 * page.rect.width]
+    except Exception:  # noqa: BLE001
+        return 0
+    n = 0
+    for u in units:
+        t = (u.text or "").strip()
+        if (u.scope_keep or not u.size or u.rect.y1 > y0 + 0.15 * H
+                or not re.fullmatch(r"[A-Z][A-Z&\-]{3,}(?: [A-Z][A-Z&\-]+)?", t)):
+            continue
+        for r in logos:
+            if (min(r.x1, u.rect.x1) - max(r.x0, u.rect.x0) > 0.5 * u.rect.width
+                    and -0.5 * u.size <= u.rect.y0 - r.y1 <= 1.5 * u.size):
+                u.scope_keep = "로고 밑 상표 문구 → 원문 유지"
+                n += 1
+                break
+    return n
 
 
 def block_to_unit(pno: int, b) -> Unit:
@@ -8158,7 +8371,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 120  # 120: 앞 공백 자리 체크박스 도형과 번역문 겹침 (0045_1 55) / 119: 스캔 표 줄무늬 행 번역 통일·OCR 상자 아래 줄 겹침 자르기 (0041 SKF 279) / 118: 제목 낱말 도면은 표제란 있을 때만, 문서 번호 표는 BOM 아님, BOM 표 통째 원문·옆 소제목 번역 (STG 5708·2307, 0045_1 565) / 117: 전부 번역 모드 보완(표제란 A3 도면 통째 원문, A4 도면은 제목·문장·Note 만, 짐작 도면 쪽은 번역, 도면 쪽 머리말 번역, 표 기호 머리글 원문 - STG 사전 점검) / 116: 전부 번역 모드 기본(데이터시트·도면·A3·인증서도 번역, 병기·BOM·Tag 열·운전 화면·안전 사유만 원문, 사용자 지시) / 115: 0045_1 누락 검토(도면 판단 쪽도 절 제목·설명 문장 번역, 문구 속 'certificates' 는 인증서 아님, 기호 범례 통일) / 114: STG 0008-0010 전 쪽 검토(Siemens 그림 번호 그림 원본, 트리 창 화면, 극소 글자, 목차 점선 �, 성적서·부품목록 제목, 데이터시트 가운데 쪽, 윤곽선 글머리표, 줄끝 하이픈 아이콘, 윤곽선 다국어 쪽 언어 판단·목차 오판·줄 잇기, 옆 단 점선 오판, 돌린 결선도 표제란, OCR 중복 줄 합치기, 작은 윤곽선 글씨 영역) / 113: 운전 화면(DCS/HMI) 캡처 쪽 원문 유지, 그림 아이콘을 문장 속으로 옮김, 프로그램 화면·기능 로직도 그림 원본, 그림에 가려진 글자 제외, Wingdings ✧ 글머리표 (STG 0008-0010) / 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 122  # 122: 글자깨짐 쪽 제어문자 줄·글머리표 살려 OCR 글 넣기, OCR 뒤 표 판단 다시, 제목 줄 나누기, 안전 표지 신호어 원문, 병기 데이터 표 그림 원문 (STG 0008-0010 Franke·AEL) / 121: 주문 코드표 쪽 통째 원문(0042_1 13·25·38), 나란히 쓴 영어 조각·쌓인 언어별 머리글의 영어 낱말·깃발 칸 제목·로고 밑 상표 문구 (0042_1 55~60) / 120: 앞 공백 자리 체크박스 도형과 번역문 겹침 (0045_1 55) / 119: 스캔 표 줄무늬 행 번역 통일·OCR 상자 아래 줄 겹침 자르기 (0041 SKF 279) / 118: 제목 낱말 도면은 표제란 있을 때만, 문서 번호 표는 BOM 아님, BOM 표 통째 원문·옆 소제목 번역 (STG 5708·2307, 0045_1 565) / 117: 전부 번역 모드 보완(표제란 A3 도면 통째 원문, A4 도면은 제목·문장·Note 만, 짐작 도면 쪽은 번역, 도면 쪽 머리말 번역, 표 기호 머리글 원문 - STG 사전 점검) / 116: 전부 번역 모드 기본(데이터시트·도면·A3·인증서도 번역, 병기·BOM·Tag 열·운전 화면·안전 사유만 원문, 사용자 지시) / 115: 0045_1 누락 검토(도면 판단 쪽도 절 제목·설명 문장 번역, 문구 속 'certificates' 는 인증서 아님, 기호 범례 통일) / 114: STG 0008-0010 전 쪽 검토(Siemens 그림 번호 그림 원본, 트리 창 화면, 극소 글자, 목차 점선 �, 성적서·부품목록 제목, 데이터시트 가운데 쪽, 윤곽선 글머리표, 줄끝 하이픈 아이콘, 윤곽선 다국어 쪽 언어 판단·목차 오판·줄 잇기, 옆 단 점선 오판, 돌린 결선도 표제란, OCR 중복 줄 합치기, 작은 윤곽선 글씨 영역) / 113: 운전 화면(DCS/HMI) 캡처 쪽 원문 유지, 그림 아이콘을 문장 속으로 옮김, 프로그램 화면·기능 로직도 그림 원본, 그림에 가려진 글자 제외, Wingdings ✧ 글머리표 (STG 0008-0010) / 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -8532,6 +8745,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             else:
                 for u in units:
                     u.scope_keep = "글자깨짐 페이지 - OCR(Tesseract) 필요"
+                    if not re.sub(r"[x\s]", "", u.text or ""):
+                        u.text = ""  # 제어문자 자리 글자('xxxx')뿐인 줄 → 예전처럼 빈 줄 (로그에 엉터리 글을 적지 않게)
             continue
         if cls in ("scanned", "invisible", "forced"):
             if ocr_ok:
@@ -8618,6 +8833,16 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 print(f"\n  · p.{jobs[i][0] + 1} 표 그림 글자 인식 불량({nbad}곳, {ratio:.0%}) → 그림 원본 유지", flush=True)
                 res[i] = []
                 continue
+            # 칸마다 독일어·영어를 나란히 쓴 데이터 표 그림('Berechnungsdruck design pressure', 'Raum chamber'):
+            # 영어 낱말만 그림 위에 번역해 덮으면 독일어·한글·영어가 뒤섞이고 OCR 오타('Betnebsdruck')까지 섞여 조잡하다
+            # → 그림 원본 그대로 (데이터시트 표로 보고 원문 유지 - STG 0008-0010 AEL 열교환기 '3 Operational and Thermal
+            #  Design Data' 표, 사용자 지시. 표 밖의 절 제목·Remarks 문장은 번역)
+            lets = [b for b in res.get(i, []) if re.search(r"[A-Za-z]{3,}", b.text)]
+            mixed = [b for b in lets if (lambda ll: ll[2] >= 1 and ll[3] >= 1)(line_lang(b.text))]
+            if len(mixed) >= 4 and len(mixed) >= 0.2 * len(lets):
+                print(f"\n  · p.{jobs[i][0] + 1} 병기(영어+다른 나라 말) 데이터 표 그림({len(mixed)}칸) → 그림 원본 유지", flush=True)
+                res[i] = []
+                continue
             # 프로그램 창 화면 캡처: 메뉴 줄('Project Edit View Insert Online Options Tools Window Help',
             # 'File Action View Help') 또는 대화상자 단추('OK'·'Apply' + 'Cancel')가 보이는 그림 → 그림 원본 그대로
             # (STG 0008-0010 DIGSI 5 화면 'Hardware and protocols', 'Measuring-points routing' 이 그림 위에 번역돼 지저분하던 문제)
@@ -8665,7 +8890,19 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
             if mode == "words":
                 assign_ocr_words(per_page.get(pno, []), res.get(i, []), doc[pno])
                 per_page[pno] = split_garbled_toc(per_page.get(pno, []), doc[pno].rect)
+                per_page[pno] = split_garbled_title_lines(per_page[pno])
                 per_page[pno] = merge_garbled_continuations(per_page.get(pno, []))
+                # 표 판단(BOM·수치표·Tag 열)은 OCR 전의 엉터리 글로 했으므로 OCR 글로 다시 한다
+                # (Franke 설명서 'Spare parts | Order no. | Pos. | Quantity' 예비품 표가 번역되고, 목차가 '수치 위주 표'로
+                #  통째 원문이 되던 문제 - STG 0008-0010)
+                us_ = per_page[pno]
+                for u in us_:
+                    if u.source == "native-ocr" and _PRE_OCR_TABLE_KEEP_RE.match(u.scope_keep or ""):
+                        u.scope_keep = ""
+                mark_keep_columns(us_)
+                mark_keep_tables(us_)
+                mark_free_parts_lists(us_)
+                mark_header_parts_lists(us_)
                 keep_partly_read_tables(per_page[pno])
                 continue
             for b in res.get(i, []):
@@ -8734,6 +8971,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         keep_drawing_image_labels(doc, img_units)
     for pno in pages:
         mark_ocr_logos(per_page.get(pno, []), doc[pno].rect)
+        mark_logo_taglines(doc[pno], per_page.get(pno, []))
+        mark_signal_word_labels(doc[pno], per_page.get(pno, []))
     all_units: list[Unit] = []
     for pno in pages:
         us = [u for u in per_page.get(pno, []) if u.text]
@@ -8811,6 +9050,9 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
         catalog = set()
         # 운전 화면(DCS/HMI 캡처) 쪽은 전부 번역 모드에서도 원문 유지 (사용자 지시)
         mark_screen_pages(pages, per_page, scopes, doc)
+    for pno in pages:  # 주문 코드표 쪽은 두 방식 모두 통째 원문 (0042_1 13·25·38쪽, 사용자 지시)
+        if ordering_code_page(doc[pno], per_page[pno]):
+            scopes[pno] = (False, ORDER_CODE_REASON)
     # (전부 번역 모드에서도: 원문으로 둔 도면·BOM 쪽의 머리말·바닥글은 다른 쪽과 같게 번역)
     running = running_band_ids(pages, per_page, scopes, doc)
     for pno in pages:
@@ -8916,7 +9158,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 prose = prose | {id(u) for u in top if u.size >= 0.95 * big}
         if prose:
             prose = expand_footnote_ids(us, prose, pwords)  # 카탈로그 문장 거르기 뒤에도 같은 각주 목록은 전부 번역
-        run_ids = {id(u) for u in us if id(u) in running} if not ok else set()
+        # (주문 코드표 쪽은 머리말·바닥글까지 통째 원문 - 사용자 지시 '이 Page 전체 번역 안되게')
+        run_ids = {id(u) for u in us if id(u) in running} if not ok and why != ORDER_CODE_REASON else set()
         if prose:
             scopes[pno] = (False, f"{why} → 표 밖 설명 문장 {len(prose)}개는 번역")
         if run_ids - prose:

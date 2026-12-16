@@ -202,6 +202,21 @@ def _en_piece(seg: str) -> bool:
 
 
 _PAR_SPLIT_RE = re.compile(r"\s*\|\s*|\s+/\s*|\s*/\s+")  # 언어별로 나란히 쓴 글의 구분 (' | ', ' / ')
+
+
+def _par_en_pieces(segs: list[str]) -> set[int]:
+    """나란히 쓴 글('Mitat | Dimensioner | Dimensions (mm)')에서 영어 조각의 번호.
+    영어 근거만 있는 조각 + (세 나라 말 이상일 때) 낱말이 모두 흔한 영어 낱말인 조각
+    ('Dimensions' 는 프랑스어와 철자가 같아 영어 점수가 0 → 줄 전체가 핀란드어로 원문 유지되고,
+     같은 문서의 'Kv arvot | Kv Värden | Kv Value' 는 영어 조각만 번역되어 통일성이 없었다 - 0042_1 57·60쪽)"""
+    idx = {i for i, x in enumerate(segs) if _en_piece(x)}
+    if not idx and len(segs) >= 3:
+        # (낱말 4글자 이상이 있는 조각만: 'Tel. +358 …', 'ISO 4126 - 1' 같은 약어·번호 조각은 영어 근거가 아니다
+        #  - 0042_1 바닥글 'ECONOSTO OY | Lukkosalmentie 1, … | Tel. …', 독일 규격 목록 'AD-Merkblatt … / ISO 4126 - 1')
+        known = [i for i, x in enumerate(segs) if _all_en_known(x) and re.search(r"[A-Za-z]{4,}", x)]
+        if known and len(known) < len(segs):
+            idx = set(known)
+    return idx
 _SEG_SPLIT_RE = re.compile(r"\s+[/|]\s+|\s*;\s*|(?<=[.!?:])\s+")
 
 
@@ -434,7 +449,7 @@ def _is_foreign(text: str) -> Optional[bool]:
     if not n_en and not n_fo:
         return None
     segs = [x for x in _PAR_SPLIT_RE.split(text or "") if x.strip()]
-    if len(segs) >= 2 and any(_en_piece(x) for x in segs):
+    if len(segs) >= 2 and _par_en_pieces(segs):
         return False  # 'Kv arvot | Kv Värden | Kv Value': 영어 조각이 있는 나란히 쓰기 → 영어 조각만 번역 (섞인 문구)
     if fo >= 0.9 and fo > 1.5 * en:
         return True
@@ -524,8 +539,11 @@ def foreign_words(src: str) -> list[str]:
     # 나란히 쓰기('Backslagsventil 2026 | Check valve 2026 | Takaiskuventtiili 2026'): 영어 조각이 따로 있으면
     # 영어 근거가 없는 다른 조각은 다른 나라 말이다 (사전에 없는 낱말이라도)
     par = [x for x in _PAR_SPLIT_RE.split(src) if x.strip()]
-    if len(par) >= 2 and any(_en_piece(x) for x in par):
-        for seg in par:
+    par_en = _par_en_pieces(par) if len(par) >= 2 else set()
+    if par_en:
+        for k, seg in enumerate(par):
+            if k in par_en:
+                continue  # 영어 조각 (번역할 부분)
             s_ne, s_nf = line_lang(seg)[2:4]
             seg_ws = [w for w in WORD_RE.findall(seg) if len(w) >= 3]
             if (s_ne == 0 and not ((en_line or not s_nf) and _all_en_known(seg))

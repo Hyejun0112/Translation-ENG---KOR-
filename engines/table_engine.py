@@ -912,7 +912,9 @@ def mark_keep_columns(units: list[Unit]):
 
 # 표 통째 원문 유지: 부품목록(BOM) 머리글
 QTY_HDR_RE = re.compile(r"^(?:(?:unit\s+)?q\.?\s?['’]?ty\.?|qty\.?|quantity|pcs\.?|pieces|nos\.?)$", re.I)
-PARTNO_HDR_RE = re.compile(r"^(?:part\s*(?:n[°o]\.?|number|nr\.?|#)|p/n|item\s*(?:no\.?|number))$", re.I)
+# (주문 번호·품번 열: 'Order no.' - OCR 이 'Orderno.' 로 붙여 읽기도 한다, Franke 예비품 표 - STG 0008-0010)
+PARTNO_HDR_RE = re.compile(r"^(?:part\s*(?:n[°o]\.?|number|nr\.?|#)|p/n|item\s*(?:no\.?|number)|"
+                           r"order\s*(?:no\.?|number|code)|article\s*(?:no\.?|number))$", re.I)
 MAT_HDR_RE = re.compile(r"^(?:materials?|mat(?:l|')?\.?)$", re.I)
 POS_HDR_RE = re.compile(r"^(?:pos(?:ition)?\.?|item|it|no\.?|nr\.?)$", re.I)
 
