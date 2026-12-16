@@ -7047,6 +7047,12 @@ def _place_lines(u: Unit, font, size: float, lines: list[str]):
             # 한 줄 → 한 줄: 작아진 글자를 윗선에 맞추면 같은 줄의 다른 글(표의 값, 원문 유지 글)보다 떠 보인다
             # → 원래 기준선에 맞춘다 (글자가 원래 칸 위로 나가지 않는 범위에서)
             y = max(y, min(u.origin_y, u.rect.y1 - 0.2 * size))
+        elif lines and size < u.size - 0.3 and not u.leader and u.cell is None:
+            # 여러 줄 문단도 첫 줄은 원래 기준선에 맞춘다: 윗선에 맞추면 작아진 만큼(80% 면 약 1.5~3pt) 떠서
+            # 왼쪽에 원문 그대로 남은 글머리 기호(-)와 높이가 어긋났다 (0357 보일러 정비 매뉴얼, 사용자 지적).
+            # 마지막 줄이 원래 문단 상자 밑을 넘지 않는 만큼만 내린다
+            need = (len(lines) - 1) * size * LINE_H + 0.28 * size
+            y = max(y, min(u.origin_y, u.rect.y1 - need))
     else:
         y = u.rect.y0 + asc * size
     placed = []
@@ -7622,7 +7628,7 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     normalize_tiny_text_matrix(page)
     collapse_overprint_tj(page)  # 겹쳐 찍은 같은 글('[(100)1668 (100)]TJ')이 지우기 뒤 두 겹으로 밀리지 않게
     # 번역해도 원문과 같은 문구(사람 이름·날짜·코드 등)는 지우고 다시 쓰지 않고 원본 글꼴 그대로 둔다
-    todo = [u for u in units if u.ko and not _same_as_source(u)]
+    todo = [u for u in units if u.ko and (not _same_as_source(u) or getattr(u, "_restyle", False))]
     for u in list(todo):
         font = fonts["bold" if (u.bold and fonts["bold"]["font"]) else "regular"]["font"]
         miss = {c for c in u.ko if not c.isspace() and not font.has_glyph(ord(c))}
@@ -8226,7 +8232,107 @@ def _finalize_units(all_units: list, classes: dict, n_fig: int, scopes: dict,
     fix_ocr_tokens(all_units, extra)
     for u in all_units:
         classify_unit(u, protector, overrides)
+    restyle_kept_codes(all_units, scopes)
     return all_units, classes, n_fig, scopes
+
+
+# 문서 번호·Tag 처럼 번역할 낱말이 없는 줄 ('VP-220202-16-101-0007-0006', 'PUB002-041')
+_CODE_LINE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./_\-]*\d[A-Za-z0-9./_\-]*")
+
+
+def restyle_kept_codes(all_units: list, scopes: dict) -> int:
+    """본문 문단 사이에 따로 놓인 문서 번호 줄은 '원문 유지'(KEEP)라 원래 글꼴·크기(10pt Arial)로 남고,
+    바로 옆 번역문은 설정 비율(예: 80% → 8pt)로 다시 쓰여 크기가 들쭉날쭉했다. 같은 문장 속 번호는
+    번역문과 같은 크기로 찍혀 더 어색했다 (0357 보일러 정비 매뉴얼 4.8·4.9절 VP 번호, 사용자 지적).
+    → 이웃(같은 단 위아래 한 줄 안, 또는 같은 줄)에 번역할 문구가 있는 번호 줄은 글자는 그대로 두고
+       번역문과 같은 방법(한글 글꼴·같은 비율)으로 다시 쓴다. 번호만 줄줄이 적은 목록은 같은 열 전체,
+       쪽 맨 위로 이어진 목록은 앞뒤 쪽과 같게. 괘선 표 칸·그림·도면 쪽·글머리 기호는 해당 없음."""
+    by_page: dict = {}
+    for u in all_units:
+        by_page.setdefault(u.page, []).append(u)
+    n = 0
+    left: dict = {}
+    done_all: list = []
+
+    def _near(u, o, same_col: bool) -> bool:
+        sz = u.size
+        if abs(o.size - sz) > 0.6 or bool(o.bold) != bool(u.bold):
+            return False
+        gap = max(o.rect.y0 - u.rect.y1, u.rect.y0 - o.rect.y1)
+        if same_col:  # 번호 목록의 다음 줄 (같은 열)
+            return abs(o.rect.x0 - u.rect.x0) <= 3.0 and gap <= 1.5 * sz
+        same_line = abs(o.origin_y - u.origin_y) <= 0.3 * sz
+        xo = min(o.rect.x1, u.rect.x1) - max(o.rect.x0, u.rect.x0) > 0
+        return same_line or (xo and gap <= 1.5 * sz)
+
+    for pno, us in by_page.items():
+        sc = scopes.get(pno)
+        if sc is not None and not sc[0]:
+            continue
+        pend = [o for o in us if o.status == "PENDING" and o.cell is None and not o.ocr and not o.rotated]
+        def _code(u) -> bool:
+            t = (u.text or "").strip()
+            return not (u.status != "KEEP" or u.scope_keep or u.symbol or u.ocr
+                        or u.rotated or u.leader or u.kind != "text" or not u.size or len(t) < 6
+                        or not _CODE_LINE_RE.fullmatch(t) or not re.search(r"[A-Za-z-]", t)
+                        or re.fullmatch(r"[\d.]+", t))
+
+        cand = []
+        cols: dict = {}
+        for u in us:
+            if u.cell is not None or u.tkey:
+                if u.tkey and (u.text or "").strip():
+                    cols.setdefault((u.tkey[0], u.tkey[-1]), []).append(u)
+                continue
+            if not _code(u):
+                continue
+            if any((o.rect & u.rect).get_area() > 0.2 * max(u.rect.get_area(), 1.0) for o in pend):
+                continue  # 다른 번역 문구 상자 안에 든 번호(두 줄이 한 문구로 묶인 'Valve list / Equipment List …')는 그대로
+            cand.append(u)
+        tab_done = []
+        for col in cols.values():
+            # 표: 같은 열이 전부 번호이고, 같은 행 옆 칸이 번역될 때만 열 전체를 같게 (한 열 안에서 글꼴이 섞이지 않게)
+            # (0357 81쪽 'Closed Cooling Water System Description | VP-…0383')
+            if all(_code(u) for u in col) and any(
+                    abs(o.origin_y - u.origin_y) <= 0.3 * u.size and abs(o.size - u.size) <= 0.6
+                    for u in col for o in us if o.status == "PENDING" and o.tkey and o.tkey[0] == u.tkey[0]):
+                tab_done += col
+        if not cand and not tab_done:
+            continue
+        top = min((o.rect.y0 for o in us if o.text and o.text.strip() and not o.scope_keep.startswith("글머리")
+                   and o.size >= 0.9 * max((c.size for c in cand), default=0.0)), default=0.0)
+        prev_pend = [o for o in by_page.get(pno - 1, []) if o.status == "PENDING" and o.cell is None]
+        done = [u for u in cand if any(_near(u, o, False) for o in pend)
+                # 앞 쪽 마지막 문장에서 이어진 쪽 맨 위 번호 ('… system descriptions: Flue Gas System Description' / '- VP-…0376')
+                or (u.rect.y0 <= top + 0.5 and any(  # (글머리 기호가 붙은 목록 항목만 - 머리말 문서 번호 제외)
+                    b.scope_keep.startswith("글머리") and b.rect.x1 <= u.rect.x0 + 1
+                    and abs(b.origin_y - u.origin_y) <= 0.3 * u.size for b in us) and any(abs(o.size - u.size) <= 0.6 and bool(o.bold) == bool(u.bold)
+                                                    for o in prev_pend))]
+        rest = [u for u in cand if u not in done]
+        grew = True
+        while grew and rest:  # 번호만 줄줄이 적은 목록: 첫 줄만 바뀌고 나머지는 원래 크기로 남지 않게 (0357 37쪽)
+            grew = False
+            for u in list(rest):
+                if any(_near(u, o, True) for o in done):
+                    done.append(u)
+                    rest.remove(u)
+                    grew = True
+        done_all += done + tab_done
+        if rest:
+            left[pno] = rest
+    # 앞 쪽에서 이어진 번호 목록(쪽 맨 위 '- VP-…0376', 0357 70쪽): 이웃 쪽의 같은 열 번호가 바뀌었으면 같게
+    for pno, rest in left.items():
+        mates = [o for o in done_all if abs(o.page - pno) == 1]
+        for u in rest:
+            if any(abs(o.rect.x0 - u.rect.x0) <= 3.0 and abs(o.size - u.size) <= 0.6 and bool(o.bold) == bool(u.bold)
+                   for o in mates):
+                done_all.append(u)
+    for u in done_all:
+        u.ko, u.status = u.text, "TRANSLATED"
+        u._restyle = True
+        u.notes.append("주변 번역문과 글자 크기 통일 (번호는 원문 그대로 다시 씀)")
+        n += 1
+    return n
 
 
 # ─── 분석 중 '조용히 죽는' 페이지 자동 건너뛰기 ──────────────────────────────
