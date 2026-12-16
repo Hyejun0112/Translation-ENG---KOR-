@@ -165,9 +165,13 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     lab = re.compile(r"[A-Z][a-z]+(?: [a-z]+)?:\s+\S")
     if lab.match(b["_text"].strip()) and lab.match(a["_text"].strip()):
         return False  # 'Green: spark detector is …' / 'Yellow: spark detector has …' 처럼 항목 이름이 줄마다
-    if re.search(r"[A-Za-z0-9]-\s*$", a["_text"]) and re.match(r"[A-Z0-9][A-Z0-9+\-]{3,}", b["_text"].strip()) \
-            and abs(a["_size"] - b["_size"]) <= 0.6:
-        return True  # 줄 끝에서 나뉜 문서·부품 번호('… document 100023-' / 'A1HHE++++-MDC3751')
+    m_code = re.match(r"[A-Z0-9][A-Z0-9+\-]{3,}", b["_text"].strip())
+    if re.search(r"[A-Za-z0-9]-\s*$", a["_text"]) and m_code and re.search(r"\d", m_code.group()) \
+            and abs(a["_size"] - b["_size"]) <= 0.6 and -0.3 * size <= b["bbox"][1] - a["bbox"][3] <= 0.8 * size:
+        # 줄 끝에서 나뉜 문서·부품 번호('… document 100023-' / 'A1HHE++++-MDC3751'): 번호엔 숫자가 있고 바로 아래 줄.
+        # (숫자 없는 대문자 낱말 'NOTE!' 를 번호로 보아 'protect against me-' 가 두 줄 아래 다음 상자의 'NOTE!' 와 묶이고,
+        #  가운데 'chanical damage.' 는 따로 번역돼 겹쳤다 - STG 0008-0010 원본 806쪽 CJC NOTE! 상자)
+        return True
     if re.match(r"\*{1,3}\d{0,2}\)?\s*\S", b["_text"].strip()) and re.match(r"\*{1,3}", a["_text"].strip()):
         return False  # 별표 각주가 줄마다 ('* Suggested … after 2 years service' / '** Suggested … after 5 years')
     if re.fullmatch(r"\(?\d{1,3}\)?", a["_text"].strip()) and re.match(r"[A-Z]", b["_text"].strip()):
