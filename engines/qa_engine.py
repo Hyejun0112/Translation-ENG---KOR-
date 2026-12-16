@@ -28,6 +28,17 @@ from engines.lang_engine import foreign_dropped, foreign_lang_name, foreign_word
 from engines.pdf_engine import PAGE_CLASS_KO, Unit
 
 
+
+def _live_links(page) -> list:
+    """쪽의 링크 중 살아 있는 것만: 문서에 없는 쪽을 가리키는 내부 링크(나눠 받은 파일의 목차가 다음 파일 쪽을
+    가리키는 경우)는 저장할 때 PyMuPDF 가 버리므로 세지 않는다 (STG 0008-0010 끝쪽 목차: 35개 중 18개가 파일 밖)."""
+    try:
+        n = len(page.parent)
+        return [l for l in page.get_links()
+                if not (l.get("kind") == 1 and isinstance(l.get("page"), int) and not (0 <= l["page"] < n))]
+    except Exception:  # noqa: BLE001
+        return []
+
 def _graphics_only(page, dpi: int = 50):
     """글자를 모두 뺀 화면(그림·선·배경)과 글자 줄 상자 목록"""
     tmp = fitz.open()
@@ -152,7 +163,7 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                 n_annot += len(ka)
                 if strip_annots:  # '마크업 전부 지우기': 마크업은 0개, 링크는 원본 그대로여야 정상
                     ka = [t for t in ka if t == "Widget"]
-                if ka != kb or len(a.get_links()) != len(b.get_links()):
+                if ka != kb or len(_live_links(a)) != len(_live_links(b)):
                     annot_bad.append(pno + 1)
             checks.append(("페이지 순서", "OK" if not order_bad else "확인필요", "원본과 같은 순서로 저장"))
             checks.append(("페이지 크기/방향", "OK" if not size_bad else "확인필요",

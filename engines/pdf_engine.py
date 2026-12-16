@@ -977,7 +977,7 @@ def merge_paragraphs(units: list[Unit], hedges: Optional[list] = None) -> list[U
     for b in sorted(units, key=lambda u: (round(u.rect.y0, 1), u.rect.x0)):
         target = None
         if (ok(b) and not b.bullet and not BULLET_RE.match(b.text) and not NUMBERING_RE.match(b.text)
-                and not LEADER_RE.match(b.text)):
+                and not LEADER_RE.match(b.text) and not getattr(b, "_item_start", False)):
             for a in reversed(out[-8:]):
                 # 그림 속 상자 글(괘선 없는 표 행으로 잡힌 'tab' 줄): 가운데가 같고 바로 아래 줄로 이어지는 미완 문장이면
                 # 블록이 나뉘었어도 같은 문구 (0041 209쪽 고장표 'Check if all coils are connected and' / 'if so proceed …')
@@ -1460,7 +1460,14 @@ def join_icon_split_lines(d: dict, icons: list, vedges: Optional[list] = None, c
                 continue  # 사이에 세로 괘선 = 다른 칸
             if cells and cell_of(la["bbox"]) != cell_of(lb["bbox"]):
                 continue
-            ic = _icon_in_gap(icons, gx0, gx1, lb["bbox"][1], lb["bbox"][3], size)
+            # 조각 끝·앞의 빈칸 글자는 아이콘 자리와 겹친다 ('If the symbol ␣' 이 아이콘 왼쪽 1.7pt 를 덮음 →
+            # 문장이 아이콘 자리에서 세 조각으로 갈려 서로 겹쳐 쓰였다 - STG 0008-0010 KTR 커플링 Ex 표시 문장)
+            la_t = "".join(sp["text"] for sp in la["spans"])
+            n_tr = len(la_t) - len(la_t.rstrip())
+            n_ld = len(lb_text) - len(lb_text.lstrip())
+            # (쉼표처럼 왼쪽 여백이 있는 글자는 글자 상자가 아이콘에 조금 걸친다: 0.2 글자 더 봐준다)
+            ic = _icon_in_gap(icons, gx0 - 0.35 * size * n_tr - 0.2 * size, gx1 + 0.35 * size * n_ld + 0.2 * size,
+                              lb["bbox"][1], lb["bbox"][3], size)
             if ic is not None and lb_punct and ic["r"].x1 < lb["bbox"][0] - 1.5 * size:
                 ic = None  # 마침표가 아이콘에 붙어 있을 때만
             both = "".join(sp["text"] for sp in la["spans"] + lb["spans"])
@@ -1906,6 +1913,42 @@ def annotate_segments(blocks: list, cells: list, vedges: list, thin: list) -> se
 _CALLOUT_TXT_RE = re.compile(r"^(?:[1-9]|1\d|20|[A-Z])$")
 
 
+def _box_border_visible(page, fr) -> bool:
+    """네모 테두리(선 4개)가 실제로 보이는가: 쪽을 그려 네 변 자리에 잉크가 있는 변이 3개 이상.
+    흰 가림판 뒤에 숨겨 둔 그림 선이 번호를 둘러싼 것처럼 잡히는 경우를 거른다 (STG 0008-0010 OIC 매뉴얼 250쪽:
+    분해도 가림판 뒤 선 때문에 문장 속 굵은 부품 번호 '12' '14' '15' 를 네모 번호로 보고 '테두리 지우기'를 하면서
+    그림 묶음이 다시 쓰여 숨긴 분해도가 드러나고 그림 번호가 까만 덩어리가 됐다)"""
+    try:
+        z = 4.0
+        pix = page.get_pixmap(matrix=fitz.Matrix(z, z), clip=fitz.Rect(fr) + (-1, -1, 1, 1),
+                              colorspace=fitz.csGRAY, alpha=False, annots=False)
+    except Exception:  # noqa: BLE001
+        return True
+    w, h, buf = pix.width, pix.height, pix.samples
+    if w < 4 or h < 4:
+        return True
+
+    def dark(x, y):
+        return 0 <= x < w and 0 <= y < h and buf[y * w + x] < 140
+
+    bx0, by0 = int(round(1 * z)), int(round(1 * z))
+    bx1, by1 = w - 1 - int(round(1 * z)), h - 1 - int(round(1 * z))
+    band = int(round(0.8 * z))
+
+    def cover(horizontal: bool, at: int) -> float:
+        rng = range(bx0 + band, bx1 - band + 1) if horizontal else range(by0 + band, by1 - band + 1)
+        if len(rng) <= 0:
+            return 0.0
+        hit = 0
+        for i in rng:
+            if any(dark(i, at + k) if horizontal else dark(at + k, i) for k in range(-band, band + 1)):
+                hit += 1
+        return hit / len(rng)
+
+    edges = [cover(True, by0), cover(True, by1), cover(False, bx0), cover(False, bx1)]
+    return sum(1 for e in edges if e >= 0.6) >= 3
+
+
 def convert_inline_callouts(page, d: dict) -> None:
     """문장 속 네모 테두리 번호('Remove caps [1] from the compensators [2].')를 ①②로 바꾼다.
     테두리는 글자가 아니라 선 4개로 그려져 있어, 번역하면 번호만 옮겨지고 빈 테두리가 영어 자리에 남아
@@ -1936,7 +1979,7 @@ def convert_inline_callouts(page, d: dict) -> None:
                         for q in near[1:]:
                             fr |= q
                         if (fr.width <= 15 and fr.height <= 15 and fr.x0 <= r.x0 + 0.5 and fr.x1 >= r.x1 - 0.5
-                                and fr.y0 <= (r.y0 + r.y1) / 2 <= fr.y1):
+                                and fr.y0 <= (r.y0 + r.y1) / 2 <= fr.y1 and _box_border_visible(page, fr)):
                             sp["text"] = sp["text"].replace(t, chr(0x2460 + int(t) - 1) if t.isdigit()
                                                             else chr(0x24B6 + ord(t) - 65))
                             sp["_callout"] = (fr.x0, fr.y0, fr.x1, fr.y1)
@@ -1978,13 +2021,14 @@ def split_heading_number_spans(page, d: dict) -> None:
             ln["spans"] = [a, b2] + spans[1:]
 
 
-def split_spans_at_walls(page, d: dict, vedges: list) -> int:
+def split_spans_at_walls(page, d: dict, vedges: list, cells: Optional[list] = None) -> int:
     """한 글자 조각이 세로 괘선을 넘어 두 칸에 걸친 경우('Revision date: Revised Information:' 이 한 조각인데
     170pt 세로 괘선이 'date:' 와 'Revised' 사이를 지남): 괘선 자리에서 조각을 나눈다. 안 나누면 두 칸 글이
     한 문구로 번역되어 번역문이 괘선 위로 겹쳐 찍혔다 (0357 보일러 정비 매뉴얼 3쪽 개정 이력 표 머리글).
     괘선이 글자 사이 빈칸(공백)을 지날 때만 나눈다. 반환: 나눈 수."""
-    if not vedges:
+    if not vedges or not cells:
         return 0
+    crects = [fitz.Rect(c[0]) for c in cells]
     n = 0
     for b in d.get("blocks", []):
         if b.get("type") != 0:
@@ -1997,7 +2041,13 @@ def split_spans_at_walls(page, d: dict, vedges: list) -> int:
                 x0, y0, x1, y1 = sp["bbox"]
                 t = sp["text"]
                 pad = max(1.0, 0.3 * (y1 - y0))
-                walls = [x for x, a, bb in vedges if x0 + 2.0 < x < x1 - 2.0 and a <= y0 + pad and bb >= y1 - pad]
+                # (표 칸 경계인 세로 괘선만: 그림의 짧은 세로 획은 괘선이 아니다 - STG 0008-0010 OIC 매뉴얼 505쪽
+                #  'Place the idle screws left and right of the main screw' 가 그림 선 때문에 'of' 앞뒤로 갈려
+                #  세 조각이 겹쳐 쓰였다)
+                cy_ = (y0 + y1) / 2
+                walls = [x for x, a, bb in vedges if x0 + 2.0 < x < x1 - 2.0 and a <= y0 + pad and bb >= y1 - pad
+                         and any(c.y0 - 1 <= cy_ <= c.y1 + 1 and (abs(c.x0 - x) <= 1.5 or abs(c.x1 - x) <= 1.5)
+                                 for c in crects)]
                 if not walls or " " not in t.strip():
                     new_spans.append(sp)
                     continue
@@ -3364,9 +3414,9 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
     convert_inline_callouts(page, d)
     join_bullet_lines(d)
     vedges, hedges, thin = page_geometry(page)
-    split_spans_at_walls(page, d, vedges)  # 세로 괘선을 넘어 두 칸에 걸친 글자 조각 나누기 (0357 3쪽)
     cells = merge_unruled_cells(find_table_cells(page) if table_cells is None else table_cells,
                                 _drop_text_underlines(d, hedges))
+    split_spans_at_walls(page, d, vedges, cells)  # 세로 괘선을 넘어 두 칸에 걸친 글자 조각 나누기 (0357 3쪽)
     cells = extend_last_column(cells, hedges, page.rect.x1)
     units: list[Unit] = []
     seen = set()
@@ -3385,6 +3435,11 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
 
     icons = inline_icons(page)
     if icons:
+        # 문장 속 아이콘의 테두리 선은 표의 세로 괘선이 아니다: 괘선으로 두면 아이콘 앞뒤에서 문장이 다시 갈려
+        # 조각끼리 겹쳐 쓰였다 (STG 0008-0010 KTR 커플링 'If the symbol [Ex] was punched in addition to marking [CE], …')
+        vedges = [v for v in vedges
+                  if not any((abs(v[0] - ic["r"].x0) < 0.8 or abs(v[0] - ic["r"].x1) < 0.8)
+                             and v[1] >= ic["r"].y0 - 0.8 and v[2] <= ic["r"].y1 + 0.8 for ic in icons)]
         snap_icon_lead_spans(page, d, icons)
         split_spans_at_icons(page, d, icons)
         join_icon_split_lines(d, icons, vedges, cells)
@@ -5373,15 +5428,39 @@ def split_garbled_title_lines(units: list) -> list:
     return out
 
 
-def merge_garbled_continuations(units: list) -> list:
+def _marker_glyph_rects(page) -> list:
+    """쪽의 글자 조각 상자 중 빈칸이 아닌 것 (글자깨짐 쪽 각주·목록 번호 자리 확인용)."""
+    out = []
+    try:
+        for b in page.get_text("rawdict")["blocks"]:
+            for ln in b.get("lines", []):
+                for sp in ln["spans"]:
+                    t = "".join(c["c"] for c in sp["chars"])
+                    if t.strip(" \t\xa0"):
+                        out.append(fitz.Rect(sp["bbox"]))
+    except Exception:  # noqa: BLE001
+        return []
+    return out
+
+
+def merge_garbled_continuations(units: list, page=None) -> list:
     """글자깨짐 쪽: OCR 글로 바꾼 뒤 이어지는 줄을 한 문구로 묶는다.
     줄 잇기(merge_paragraphs)는 OCR 전의 깨진 글자로 하므로 'Make sure that the grease in the SYSTEM 24 is'
     + 'suitable.' 처럼 문장 둘째 줄이 따로 남는다 → 첫 줄 번역이 둘째 줄 자리를 못 써 4pt 로 줄어든다
     (0041 SKF LAGD 윤활기 설치 쪽). 같은 왼쪽 끝·같은 크기·바로 아랫줄이고, 윗줄이 문장 끝이 아니며
     아랫줄이 소문자로 시작(또는 윗줄이 연결어로 끝)할 때만 잇는다."""
     def ok(u):
-        return (u.kind == "text" and u.cell is None and not u.rotated and not u.scope_keep and not u.tkey
+        return (u.kind == "text" and not u.rotated and not u.scope_keep
                 and bool(re.search(r"[A-Za-z]{2,}", u.text or "")))
+
+    def same_cell(a, b):
+        # 표 칸 안 문장도 같은 칸이면 잇는다 ('Filtered oil cannot drain' / 'off' → 'off' 만 따로 'OFF' 로 번역되던 문제,
+        # STG 0008-0010 Franke 고장진단 표). 칸 밖 글과 칸 안 글, 서로 다른 칸끼리는 잇지 않는다
+        if a.tkey != b.tkey:
+            return False
+        if a.cell is None or b.cell is None:
+            return a.cell is None and b.cell is None
+        return all(abs(x - y) <= 2 for x, y in zip(tuple(a.cell), tuple(b.cell)))
     for u in units:  # (목차 줄 나누기 뒤에 생긴 엉터리 OCR 조각도 원본 그대로)
         if u.source == "native-ocr" and not u.scope_keep and u.text and not _ocr_text_ok(u.text):
             u.scope_keep = "글자깨짐 쪽의 번호·기호 → 원본 글자 그대로"
@@ -5417,6 +5496,23 @@ def merge_garbled_continuations(units: list) -> list:
         lab.text = clean_text(lt.get(0, ""))
         if not re.search(r"[A-Za-z]{2,}", lab.text):
             lab.scope_keep = "글자깨짐 쪽의 번호·기호 → 원본 글자 그대로"
+    # 첫 줄 바로 왼쪽(글자 크기 3배 안)에 문구에 들지 않은 번호 글자가 있는 문구 = 새 각주·목록 항목
+    # (STG 0008-0010 Franke 정비 주기 표 각주: 제어문자로 깨진 각주 번호 '2' 는 문구로 남지 않아 각주 1 끝
+    #  'suction pipe' 에 각주 2 'in places of high air pollution …' 가 붙었다). 뒤의 merge_paragraphs 도 이 표시를 따른다
+    if page is not None:
+        marks = _marker_glyph_rects(page)
+        for u in units:
+            if u.source != "native-ocr" or not marks:
+                continue
+            sz = max(u.size or 0.0, 4.0)
+            bl = fitz.Rect((u.lines or [tuple(u.rect)])[0][:4])
+            for m in marks:
+                if (m.x1 <= bl.x0 + 0.5 and m.x0 >= bl.x0 - 3 * sz
+                        and min(m.y1, bl.y1) - max(m.y0, bl.y0) >= 0.3 * min(m.height, bl.height)
+                        and not any(v is not u and v.rect.contains(fitz.Point((m.x0 + m.x1) / 2, (m.y0 + m.y1) / 2))
+                                    for v in units)):
+                    u._item_start = True
+                    break
     pool = sorted(units, key=lambda u: (round(u.rect.y0, 1), u.rect.x0))
     gone = set()
     for a in pool:
@@ -5427,7 +5523,7 @@ def merge_garbled_continuations(units: list) -> list:
             last = fitz.Rect((a.lines or [tuple(a.rect)])[-1][:4])
             below = [b for b in pool if b is not a and id(b) not in gone and ok(b)
                      and abs(b.rect.x0 - a.rect.x0) <= 3 and -0.3 * sz <= b.rect.y0 - last.y1 <= 0.8 * sz
-                     and abs((b.size or 0) - (a.size or 0)) <= 0.1 * sz]
+                     and abs((b.size or 0) - (a.size or 0)) <= 0.1 * sz and same_cell(a, b)]
             if len(below) != 1:
                 break
             b = below[0]
@@ -5436,6 +5532,8 @@ def merge_garbled_continuations(units: list) -> list:
                 break  # (글머리표 항목은 따로 - 깨진 '-' 글머리표 목록 'ambient temperatures' / 'dust' / 'soiling' …)
             if not (bt[:1].islower() or WORD_CONNECTOR_END_RE.search(at)):
                 break
+            if getattr(b, "_item_start", False):
+                break  # 아랫줄 바로 왼쪽에 번호 글자 = 새 각주·목록 항목
             # 사이에 다른 문구(옆 열의 글)가 끼어 있으면 잇지 않는다
             span = fitz.Rect(min(a.rect.x0, b.rect.x0), last.y1, max(a.rect.x1, b.rect.x1), b.rect.y0)
             if any(o is not a and o is not b and id(o) not in gone and (o.rect & span).get_area() > 1 for o in pool):
@@ -5618,6 +5716,8 @@ def _join_ocr_rows(ws: list) -> str:
     for w in ws:
         cy = (w.rect[1] + w.rect[3]) / 2
         h = max(1.0, w.rect[3] - w.rect[1])
+        if rows:  # 작은 기호('- Page 18 -' 의 줄표, 높이 1pt)도 같은 행 글자 높이로 본다 ('18 - Page -' 로 뒤섞이던 문제)
+            h = max(h, max(v.rect[3] - v.rect[1] for v in rows[-1]))
         if rows and abs(cy - (rows[-1][-1].rect[1] + rows[-1][-1].rect[3]) / 2) < 0.5 * h:
             rows[-1].append(w)
         else:
@@ -7212,7 +7312,7 @@ def _page_form_calls(page) -> list:
     return out
 
 
-def _restore_untouched_forms(page, forms0: list, red_rects: list) -> int:
+def _restore_untouched_forms(page, forms0: list, red_rects: list, kw: Optional[dict] = None) -> int:
     """지울 글자가 없던 그림 묶음(Form XObject)은 지우기 전 원래 것으로 되돌린다.
     MuPDF 의 지우기 처리는 쪽 안의 모든 그림 묶음 내용을 다시 쓰면서(sanitize) 일부 채움 도형을 빠뜨린다:
     분해도 일부를 가리던 흰 가림판(짝수-홀수 채움 다각형)이 사라져 숨겨 둔 부품 그림과 겹친 번호가 드러났다
@@ -7222,12 +7322,37 @@ def _restore_untouched_forms(page, forms0: list, red_rects: list) -> int:
     forms1 = _page_form_calls(page)
     if len(forms1) != len(forms0):
         return 0
+    kw = kw or {}
+    text_on = kw.get("text", 0) != getattr(fitz, "PDF_REDACT_TEXT_NONE", 1)
+    gfx_on = kw.get("graphics", 0) != getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0)
+    img_on = kw.get("images", 0) != getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0)
+
+    covered_only = kw.get("graphics", 0) == getattr(fitz, "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED", 1)
+
+    def hits(rects) -> int:
+        return sum(1 for b in rects if any(b.intersects(r) for r in red_rects))
+
+    def covered(rects) -> int:
+        # '덮이면 지우기': 지울 상자 안에 통째로 든 도형만 지워진다 (분해도를 가리는 큰 흰 가림판은 해당 없음)
+        return sum(1 for b in rects if any((r + (-0.5, -0.5, 0.5, 0.5)).contains(b) for r in red_rects))
+
     def red_words():
+        # 지울 자리에 남은 것(글자·도형·그림) 수: 묶음을 되돌렸을 때 늘어나면 그 묶음에 지울 것이 있었다
+        # (글자만 지우는 처리뿐 아니라 아이콘·밑줄 도형을 지우는 처리도 - 그때도 MuPDF 가 모든 묶음을 다시 써서
+        #  번호 글자 테두리 굵기(2 Tr 의 선 굵기 0.0635)가 빠져 그림 번호가 까만 덩어리가 되고 흰 가림판이 사라졌다,
+        #  STG 0008-0010 OIC 매뉴얼 250·253쪽)
         try:
-            ws = page.get_text("words")
+            n = 0
+            if text_on or not (gfx_on or img_on):
+                n += hits([fitz.Rect(w[:4]) for w in page.get_text("words")])
+            if gfx_on:
+                drs = [fitz.Rect(d["rect"]) for d in page.get_cdrawings()]
+                n += covered(drs) if covered_only else hits(drs)
+            if img_on:
+                n += hits([fitz.Rect(i["bbox"]) for i in page.get_image_info()])
+            return n
         except Exception:  # noqa: BLE001
             return -1
-        return sum(1 for w in ws if any(fitz.Rect(w[:4]).intersects(r) for r in red_rects))
     try:
         kind, res = doc.xref_get_key(page.xref, "Resources")
         holder = int(res.split()[0]) if kind == "xref" else page.xref
@@ -7237,24 +7362,38 @@ def _restore_untouched_forms(page, forms0: list, red_rects: list) -> int:
     base = red_words()
     if base < 0:
         return 0
-    n = 0
+    pairs = []
     done = set()
     for (n0, x0), (n1, x1) in zip(forms0, forms1):
         if x0 == x1 or n1 in done:
             continue
         done.add(n1)
+        pairs.append((n1, x0, x1))
+
+    def put(group, old: bool) -> bool:
         try:
-            doc.xref_set_key(holder, key.format(n1), f"{x0} 0 R")
-            if red_words() > base:  # 이 묶음에는 지울 글자가 있었다 → 새 것 그대로
-                doc.xref_set_key(holder, key.format(n1), f"{x1} 0 R")
-            else:
-                n += 1
+            for n1, x0, x1 in group:
+                doc.xref_set_key(holder, key.format(n1), f"{x0 if old else x1} 0 R")
+            return True
         except Exception:  # noqa: BLE001
-            try:
-                doc.xref_set_key(holder, key.format(n1), f"{x1} 0 R")
-            except Exception:  # noqa: BLE001
-                pass
-    return n
+            return False
+
+    # 묶음 여럿을 한꺼번에 되돌려 보고, 지울 자리에 무언가 다시 나타날 때만 반으로 나눠 다시 본다
+    # (도형이 수천 개인 쪽에서 묶음마다 도형 목록을 다시 읽으면 매우 느리다 - STG 0008-0010 KTR 310쪽)
+    def trial(group) -> int:
+        if not group:
+            return 0
+        if not put(group, True):
+            put(group, False)
+            return 0
+        if red_words() <= base:
+            return len(group)
+        put(group, False)  # 이 묶음들 가운데 지울 것이 있던 묶음이 있다 → 새 것 그대로 두고 나눠서 다시
+        if len(group) == 1:
+            return 0
+        h = len(group) // 2
+        return trial(group[:h]) + trial(group[h:])
+    return trial(pairs)
 
 
 def redact_keep_tj(page, **kw):
@@ -7279,10 +7418,9 @@ def redact_keep_tj(page, **kw):
     except Exception:  # noqa: BLE001
         red_rects = []
     page.apply_redactions(**kw)
-    # (글자만 지우는 경우만: 밑줄·아이콘 그림을 일부러 지우는 처리에서는 되돌리면 지운 것이 살아난다)
-    if forms0 and red_rects and kw.get("graphics", 0) == getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0) \
-            and kw.get("images", 0) == getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0):
-        _restore_untouched_forms(page, forms0, red_rects)
+    # (밑줄·아이콘 도형·그림을 지우는 처리도: 되돌린 묶음 때문에 지울 자리의 도형·그림이 늘면 그 묶음은 새 것 그대로)
+    if forms0 and red_rects:
+        _restore_untouched_forms(page, forms0, red_rects, kw)
     if not before:
         return
     try:
@@ -8165,11 +8303,16 @@ def _icon_fit_h(size: float) -> float:
 
 
 def _redraw_icon(page, paths: list, dx: float, dy: float) -> int:
-    """아이콘 도형을 (dx, dy) 만큼 옮겨 다시 그린다. 반환: 그린 도형 수"""
+    """아이콘 도형을 (dx, dy) 만큼 옮겨 다시 그린다. 반환: 그린 도형 수
+    도형마다 commit 하면 commit 마다 쪽 전체 내용을 다시 훑어(q/Q 짝 세기) 도형 수천 개 아이콘에서
+    수 분이 걸렸다 (STG 0008-0010 KTR 기호 아이콘) → 한 Shape 에 finish 로 도형별 모양을 따로 두고 commit 은 한 번만."""
     n = 0
+    sh = page.new_shape()
+    off = fitz.Point(dx, dy)
     for pth in paths:
-        sh = page.new_shape()
-        off = fitz.Point(dx, dy)
+        if not pth.get("items"):  # 예전처럼 수만 센다 (빈 도형은 그리지 않음 - finish 가 아무것도 안 함)
+            n += 1
+            continue
         for it in pth.get("items", []):
             op = it[0]
             if op == "l":
@@ -8186,8 +8329,9 @@ def _redraw_icon(page, paths: list, dx: float, dy: float) -> int:
                   fill_opacity=pth.get("fill_opacity") or 1, stroke_opacity=pth.get("stroke_opacity") or 1,
                   lineCap=max(pth.get("lineCap") or (0,)) if isinstance(pth.get("lineCap"), (tuple, list))
                   else (pth.get("lineCap") or 0), lineJoin=pth.get("lineJoin") or 0)
-        sh.commit(overlay=True)
         n += 1
+    if n:
+        sh.commit(overlay=True)
     return n
 
 
@@ -8876,7 +9020,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 125  # 125: 빈칸으로 열 맞춘 문서 번호 줄 나누기·문서 목록 행 묶지 않기·남은 원문 낱말 크기 통일 (0357 55쪽) / 124: 세로 쪽 그림의 부품 번호 범례도 원문(여러 줄 범례 묶음) (STG 0008-0009 84·103~124·142) / 123: 칸 안 세로 괘선으로 번역 단위 나누기, 값 옆 항목 이름(KKS:·Note:)이 아래 줄을 묶지 않음, 같은 열 줄 먼저 잇기, 내어쓰기 문단 가운데 정렬 오판, 아이콘 옆 설명 글 세로줄 맞춤, 가로 배치도 부품 범례 원문 (STG 0008-0009) / 122: 글자깨짐 쪽 제어문자 줄·글머리표 살려 OCR 글 넣기, OCR 뒤 표 판단 다시, 제목 줄 나누기, 안전 표지 신호어 원문, 병기 데이터 표 그림 원문 (STG 0008-0010 Franke·AEL) / 121: 주문 코드표 쪽 통째 원문(0042_1 13·25·38), 나란히 쓴 영어 조각·쌓인 언어별 머리글의 영어 낱말·깃발 칸 제목·로고 밑 상표 문구 (0042_1 55~60) / 120: 앞 공백 자리 체크박스 도형과 번역문 겹침 (0045_1 55) / 119: 스캔 표 줄무늬 행 번역 통일·OCR 상자 아래 줄 겹침 자르기 (0041 SKF 279) / 118: 제목 낱말 도면은 표제란 있을 때만, 문서 번호 표는 BOM 아님, BOM 표 통째 원문·옆 소제목 번역 (STG 5708·2307, 0045_1 565) / 117: 전부 번역 모드 보완(표제란 A3 도면 통째 원문, A4 도면은 제목·문장·Note 만, 짐작 도면 쪽은 번역, 도면 쪽 머리말 번역, 표 기호 머리글 원문 - STG 사전 점검) / 116: 전부 번역 모드 기본(데이터시트·도면·A3·인증서도 번역, 병기·BOM·Tag 열·운전 화면·안전 사유만 원문, 사용자 지시) / 115: 0045_1 누락 검토(도면 판단 쪽도 절 제목·설명 문장 번역, 문구 속 'certificates' 는 인증서 아님, 기호 범례 통일) / 114: STG 0008-0010 전 쪽 검토(Siemens 그림 번호 그림 원본, 트리 창 화면, 극소 글자, 목차 점선 �, 성적서·부품목록 제목, 데이터시트 가운데 쪽, 윤곽선 글머리표, 줄끝 하이픈 아이콘, 윤곽선 다국어 쪽 언어 판단·목차 오판·줄 잇기, 옆 단 점선 오판, 돌린 결선도 표제란, OCR 중복 줄 합치기, 작은 윤곽선 글씨 영역) / 113: 운전 화면(DCS/HMI) 캡처 쪽 원문 유지, 그림 아이콘을 문장 속으로 옮김, 프로그램 화면·기능 로직도 그림 원본, 그림에 가려진 글자 제외, Wingdings ✧ 글머리표 (STG 0008-0010) / 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 126  # 126: 글자깨짐 쪽 OCR 이 건너뛴 줄을 원본 줄 상자로 다시 읽기·같은 칸 줄 잇기·깨진 각주 번호 뒤 줄 따로·쪽 번호 낱말 순서 (STG 0008-0010 Franke 18·19쪽), 줄 속 아이콘 양옆 공백 허용해 문장 잇기(KTR 기호 문장), 칸 안 세로 괘선 나누기는 표 칸 경계와 맞을 때만(OIC 505 'of' 갈림), 아이콘 자체 테두리는 괘선 아님 / 125: 빈칸으로 열 맞춘 문서 번호 줄 나누기·문서 목록 행 묶지 않기·남은 원문 낱말 크기 통일 (0357 55쪽) / 124: 세로 쪽 그림의 부품 번호 범례도 원문(여러 줄 범례 묶음) (STG 0008-0009 84·103~124·142) / 123: 칸 안 세로 괘선으로 번역 단위 나누기, 값 옆 항목 이름(KKS:·Note:)이 아래 줄을 묶지 않음, 같은 열 줄 먼저 잇기, 내어쓰기 문단 가운데 정렬 오판, 아이콘 옆 설명 글 세로줄 맞춤, 가로 배치도 부품 범례 원문 (STG 0008-0009) / 122: 글자깨짐 쪽 제어문자 줄·글머리표 살려 OCR 글 넣기, OCR 뒤 표 판단 다시, 제목 줄 나누기, 안전 표지 신호어 원문, 병기 데이터 표 그림 원문 (STG 0008-0010 Franke·AEL) / 121: 주문 코드표 쪽 통째 원문(0042_1 13·25·38), 나란히 쓴 영어 조각·쌓인 언어별 머리글의 영어 낱말·깃발 칸 제목·로고 밑 상표 문구 (0042_1 55~60) / 120: 앞 공백 자리 체크박스 도형과 번역문 겹침 (0045_1 55) / 119: 스캔 표 줄무늬 행 번역 통일·OCR 상자 아래 줄 겹침 자르기 (0041 SKF 279) / 118: 제목 낱말 도면은 표제란 있을 때만, 문서 번호 표는 BOM 아님, BOM 표 통째 원문·옆 소제목 번역 (STG 5708·2307, 0045_1 565) / 117: 전부 번역 모드 보완(표제란 A3 도면 통째 원문, A4 도면은 제목·문장·Note 만, 짐작 도면 쪽은 번역, 도면 쪽 머리말 번역, 표 기호 머리글 원문 - STG 사전 점검) / 116: 전부 번역 모드 기본(데이터시트·도면·A3·인증서도 번역, 병기·BOM·Tag 열·운전 화면·안전 사유만 원문, 사용자 지시) / 115: 0045_1 누락 검토(도면 판단 쪽도 절 제목·설명 문장 번역, 문구 속 'certificates' 는 인증서 아님, 기호 범례 통일) / 114: STG 0008-0010 전 쪽 검토(Siemens 그림 번호 그림 원본, 트리 창 화면, 극소 글자, 목차 점선 �, 성적서·부품목록 제목, 데이터시트 가운데 쪽, 윤곽선 글머리표, 줄끝 하이픈 아이콘, 윤곽선 다국어 쪽 언어 판단·목차 오판·줄 잇기, 옆 단 점선 오판, 돌린 결선도 표제란, OCR 중복 줄 합치기, 작은 윤곽선 글씨 영역) / 113: 운전 화면(DCS/HMI) 캡처 쪽 원문 유지, 그림 아이콘을 문장 속으로 옮김, 프로그램 화면·기능 로직도 그림 원본, 그림에 가려진 글자 제외, Wingdings ✧ 글머리표 (STG 0008-0010) / 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -9132,7 +9276,30 @@ def restyle_kept_codes(all_units: list, scopes: dict) -> int:
     return n
 
 
-def restyle_unchanged(all_units: list) -> int:
+_KO_FONT_OBJ: dict = {}
+
+
+def _ko_text_width(text: str, size: float, bold: bool = False) -> float:
+    """한글 글꼴(번역문 글꼴)로 쓴 글 폭 어림 (글꼴을 못 열면 Helvetica 폭의 1.1배)."""
+    kind = "bold" if bold else "regular"
+    if kind not in _KO_FONT_OBJ:
+        f = None
+        try:
+            path = find_font("", kind) or find_font("", "regular")
+            f = fitz.Font(fontfile=path) if path else None
+        except Exception:  # noqa: BLE001
+            f = None
+        _KO_FONT_OBJ[kind] = f
+    f = _KO_FONT_OBJ[kind]
+    try:
+        if f is not None:
+            return f.text_length(text, fontsize=size)
+        return 1.1 * fitz.get_text_length(text, fontname="helv", fontsize=size)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def restyle_unchanged(all_units: list, scale: float = 1.0) -> int:
     """번역기가 원문 그대로 돌려준 짧은 낱말('HVAC', 'Tanks' 옆의 약어 항목)은 '원문과 동일'로 원래 글꼴·크기
     (10pt Arial)로 남아, 같은 목록의 번역문(80% → 8pt 한글)보다 커 보였다 (0357 보일러 정비 매뉴얼 34쪽 목록,
     사용자 지적 '글자 크기도 다르고 조잡'). → 같은 열(시작 위치가 같은 위아래 줄) 또는 같은 줄에 같은 크기의
@@ -9164,6 +9331,11 @@ def restyle_unchanged(all_units: list) -> int:
                     ok = True
                     break
             if not ok:
+                continue
+            # 다시 쓴 글이 원래 자리보다 넓어지면(좁은 글꼴 'AkzidenzGrotesk' 주소 'Fax: +49-7451-82-21' 을 한글 글꼴로)
+            # 줄이거나 옆 글과 겹친다 → 원문 그대로 둔다 (STG 0008-0010 Rexroth 주소란 겹침)
+            need = _ko_text_width(u.text.strip(), sz * scale, bool(u.bold))
+            if need > 0.98 * u.rect.width:
                 continue
             u.ko, u.status = u.text, "TRANSLATED"
             u._restyle = True
@@ -9365,7 +9537,9 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 units = []
             per_page[pno] = units
             if ocr_ok:
-                jobs.append((pno, "words", fitz.Rect(page.rect), []))
+                # 원본 줄 상자를 함께 넘긴다: 쪽 전체 OCR 이 건너뛴 표 칸 줄만 잘라 다시 읽는다 (STG 0008-0010 Franke)
+                hint_lines = [tuple(ln[:4]) for u in units for ln in (u.lines or [tuple(u.rect)])]
+                jobs.append((pno, "words", fitz.Rect(page.rect), hint_lines))
             else:
                 for u in units:
                     u.scope_keep = "글자깨짐 페이지 - OCR(Tesseract) 필요"
@@ -9515,7 +9689,7 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 assign_ocr_words(per_page.get(pno, []), res.get(i, []), doc[pno])
                 per_page[pno] = split_garbled_toc(per_page.get(pno, []), doc[pno].rect)
                 per_page[pno] = split_garbled_title_lines(per_page[pno])
-                per_page[pno] = merge_garbled_continuations(per_page.get(pno, []))
+                per_page[pno] = merge_garbled_continuations(per_page.get(pno, []), doc[pno])
                 # 표 판단(BOM·수치표·Tag 열)은 OCR 전의 엉터리 글로 했으므로 OCR 글로 다시 한다
                 # (Franke 설명서 'Spare parts | Order no. | Pos. | Quantity' 예비품 표가 번역되고, 목차가 '수치 위주 표'로
                 #  통째 원문이 되던 문제 - STG 0008-0010)

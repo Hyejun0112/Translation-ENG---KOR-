@@ -39,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover
     pytesseract = None  # type: ignore
 
-OCR_VERSION = "25"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
+OCR_VERSION = "26"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
 
 DEFAULT_BULLET_RE = re.compile(
     r"^\s*(?:\*{1,3}\d{1,2}\)|[•●▪■◦○‣·*\-–—]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\d+(?:\.\d+)+\.?)\s+"
@@ -939,9 +939,88 @@ class OcrEngine:
                         for w in new.words])
         return new if new.conf > ln.conf + 3 else ln
 
-    def _ocr_words(self, gray, origin, scale) -> list[OcrBlock]:
+    def _reread_hint_line(self, gray, box) -> list[Word]:
+        """글자깨짐 쪽: PDF 원본이 알려 준 줄 상자(이미지 좌표) 하나만 잘라 한 줄 모드(psm 7)로 읽는다."""
+        H, W = gray.shape
+        x0, y0, x1, y1 = box
+        lh = max(1.0, y1 - y0)
+        pad = int(max(4, 0.35 * lh))
+        cx0, cy0 = max(0, int(x0) - pad), max(0, int(y0) - pad)
+        cx1, cy1 = min(W, int(x1) + pad), min(H, int(y1) + pad)
+        crop = gray[cy0:cy1, cx0:cx1]
+        if crop.size == 0 or (crop < 128).mean() < 0.004:
+            return []
+        f = 1.0
+        if lh < 28:
+            f = min(3.0, 32.0 / lh)
+            crop = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+        _, bw = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        if (bw < 128).mean() > 0.5:
+            bw = 255 - bw
+        bw = cv2.copyMakeBorder(bw, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+        try:
+            ws = self._tess(bw, 7)
+        except Exception:  # noqa: BLE001
+            return []
+        out = []
+        for w in ws:
+            nw = Word(cx0 + (w.x0 - 10) / f, cy0 + (w.y0 - 10) / f, cx0 + (w.x1 - 10) / f,
+                      cy0 + (w.y1 - 10) / f, w.text, w.conf)
+            if not (y0 - 0.15 * lh <= nw.cy <= y1 + 0.15 * lh):
+                return []  # 이웃 줄 글자를 읽었다 → 버림
+            out.append(nw)
+        return out
+
+    def _fill_hint_lines(self, gray, words: list[Word], hints: list[tuple]) -> list[Word]:
+        """글자깨짐 쪽: 쪽 전체 OCR(psm 3/11)이 표 칸 글자를 통째로 건너뛰는 경우가 있다
+        (STG 0008-0010 Franke 정비 주기 표: 'filter' 'weekly' 'Depression' 'Filter tubes' 를 못 읽어 영어로 남음,
+         고장진단 표 머리글 'Fault' 를 'Faut'(신뢰도 22)로 읽음).
+        PDF 원본에는 줄 상자가 있으므로, 낱말이 하나도 안 잡혔거나 신뢰도가 낮은 줄만 잘라 다시 읽는다."""
+        H, W = gray.shape
+        out = list(words)
+        for x0, y0, x1, y1 in hints:
+            x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(float(W), x1), min(float(H), y1)
+            lh = y1 - y0
+            if lh < 6 or x1 - x0 < 4 or lh > 0.08 * H:
+                continue
+            inside = [w for w in out if x0 <= w.cx <= x1 and y0 <= w.cy <= y1]
+            low = [w for w in inside if w.conf < 60 and re.search(r"[A-Za-z]", w.text)]
+            # 줄의 일부만 읽힘('Operating status' 를 'g status' 로): 읽힌 낱말 폭이 줄 폭의 60% 미만
+            part = bool(inside and x1 - x0 >= 3 * lh
+                        and max(w.x1 for w in inside) - min(w.x0 for w in inside) < 0.6 * (x1 - x0))
+            # 줄 앞 번호를 점만 읽음('1. Siphon operation:' → '.' + 'Siphon operation:' → 번역문 끝에 ': .')
+            lead = min(inside, key=lambda w: w.x0) if inside else None
+            lead_p = bool(lead is not None and len(inside) >= 2 and re.fullmatch(r"[.,:;·]+", lead.text))
+            if inside and not low and not part and not lead_p:
+                continue
+            new = []
+            if len(ink_bands(gray, (x0, y0, x1, y1))) == 1:  # 여러 행(또는 그림)이 걸린 줄은 한 줄 모드로 못 읽는다
+                new = [w for w in self._reread_hint_line(gray, (x0, y0, x1, y1))
+                       if not (NOISE_RE.match(w.text) and w.conf < 85)]
+            if lead_p and not (new and re.match(r"[A-Za-z0-9(]", min(new, key=lambda w: w.x0).text)
+                               and sum(w.conf * len(w.text) for w in new) / max(1, sum(len(w.text) for w in new)) >= 70):
+                # 다시 읽어도 번호를 못 읽음 → 점 조각만 버린다 (줄 앞 번호는 원본 글자로 남는다 - assign_ocr_words)
+                out = [w for w in out if w is not lead]
+                continue
+            if not new:
+                continue
+            nconf = sum(w.conf * len(w.text) for w in new) / max(1, sum(len(w.text) for w in new))
+            if not inside:
+                if nconf >= 60 and re.search(r"[A-Za-z0-9]", "".join(w.text for w in new)):
+                    out += new
+                continue
+            oconf = sum(w.conf * len(w.text) for w in inside) / max(1, sum(len(w.text) for w in inside))
+            olen = sum(len(w.text) for w in inside)
+            nlen = sum(len(w.text) for w in new)
+            if ((nconf > oconf + 10 and nconf >= 60) or (part and nlen >= 1.3 * olen and nconf >= max(70, oconf - 10))
+                    or (lead_p and nlen >= olen and nconf >= max(70, oconf - 10))):
+                ids = {id(w) for w in inside}
+                out = [w for w in out if id(w) not in ids] + new
+        return out
+
+    def _ocr_words(self, gray, origin, scale, hints_pt: Optional[list] = None) -> list[OcrBlock]:
         """글자깨짐 페이지용: 단어 단위 인식 결과만 돌려준다 (위치/크기는 PDF 원본 정보를 사용).
-        1차 psm 3 + 인식된 단어를 지운 이미지로 psm 11 복구 패스."""
+        1차 psm 3 + 인식된 단어를 지운 이미지로 psm 11 복구 패스 + 원본 줄 상자(hints_pt) 중 못 읽은 줄 다시 읽기."""
         Hh = gray.shape[0]
         words = self._tess(gray, 3)
         masked = gray.copy()
@@ -952,6 +1031,10 @@ class OcrEngine:
             words += [w for w in self._tess(masked, 11) if w.conf >= 60]
         except Exception:  # noqa: BLE001
             pass
+        if hints_pt:
+            hints = [((r[0] - origin[0]) * scale, (r[1] - origin[1]) * scale,
+                      (r[2] - origin[0]) * scale, (r[3] - origin[1]) * scale) for r in hints_pt]
+            words = self._fill_hint_lines(gray, words, hints)
         out = []
         for w in words:
             if w.h < 4 or w.h > Hh * 0.2 or w.conf < 20:
@@ -985,7 +1068,7 @@ class OcrEngine:
                 angle = 0.0
 
         if mode == "words":
-            return self._ocr_words(gray, origin, scale)
+            return self._ocr_words(gray, origin, scale, exclude_pt)  # words 모드: 원본 줄 상자(다시 읽기 힌트)
 
         cells = detect_table_cells(gray) if (mode == "page" and self.tables) else []
         words = self._tess(gray, 3 if mode == "page" else 11)

@@ -321,7 +321,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-16i"
+LAYOUT_VERSION = "2026-12-16j"
 
 def _glossary_in_compound(text: str, en: str) -> bool:
     """용어가 모두 복합어 안에만 쓰였으면 용어집 번역이 안 들어간 게 맞다 → GLOSSARY_MISS 경고하지 않는다.
@@ -525,7 +525,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                 u.notes.append("TAG_CHANGED(원문 Tag/숫자/단위 확인: " + ", ".join(miss[:5]) + ")")
 
     # 번역해도 원문과 같은 짧은 낱말('HVAC')이 원래 크기로 남아 옆 번역문보다 커 보이지 않게 (0357 34쪽)
-    restyle_unchanged(all_units)
+    restyle_unchanged(all_units, getattr(cfg, "text_scale", 1.0))
 
     # 렌더링
     translated_pages: set[int] = set()
@@ -704,6 +704,12 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     skipped = sorted(p + 1 for p, (ok_, why_) in scopes.items() if (why_ or "").startswith("분석 중 반복 오류"))
     checks.append(("분석 건너뛴 페이지", "OK" if not skipped else "확인필요",
                    "없음" if not skipped else f"p.{', '.join(map(str, skipped))} (분석 중 프로그램이 연속으로 멈춰 원문 유지)"))
+    # 번역 범위: '데이터시트·도면은 문장만'(om)으로 돌리면 데이터시트 표·도면 쪽이 영어로 남는다 → 로그에서 바로 보이게
+    # (STG 0008-0010: 예전에 켠 GUI 체크가 저장돼 몰래 적용되면서 '누락'처럼 보였다)
+    checks.append(("번역 범위", "OK" if cfg.scope != "om" else "확인필요",
+                   "전부 번역 (병기·BOM·Tag 열·운전 화면·도면 표제란 등만 원문)" if cfg.scope != "om" else
+                   "데이터시트·도면은 문장만 번역 (--scope om / GUI 체크) → 데이터시트 표·도면 쪽 글은 영어로 남음. "
+                   "전부 번역하려면 체크를 끄고 '다시 만들기'로 다시 돌리세요"))
     write_log_xlsx(log_path, src.name, all_units, classes, scopes, checks, pages)
     save_doc_terms(src, all_units)
     if doc_terms:

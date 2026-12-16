@@ -361,7 +361,9 @@ class App(tk.Tk):
             d = json.loads(SETTINGS.read_text(encoding="utf-8"))
             if d.get("model"):
                 self.v_model.set(model_label(d["model"]))
-            self.v_scope.set(d.get("scope_om", False))  # (예전 "scope" 값은 무시: 기본이 전부 번역으로 바뀜)
+            # '데이터시트·도면은 문장만 번역' 은 불러오지 않는다: 프로그램을 켤 때마다 꺼진 상태(전부 번역)로 시작.
+            # (예전에 한 번 켠 값이 저장돼 다음 번역에도 몰래 적용되면서 데이터시트 표·도면 쪽이 영어로 남았다
+            #  - STG 0008-0010 KR 결과의 '수치 위주 표 → 원문 유지' 누락)
             self.v_ocr.set(d.get("ocr", True))
         except Exception:  # noqa: BLE001
             pass
@@ -370,7 +372,7 @@ class App(tk.Tk):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS.write_text(json.dumps({"model": label_to_model(self.v_model.get()),
-                                            "scope_om": self.v_scope.get(), "ocr": self.v_ocr.get()},
+                                            "ocr": self.v_ocr.get()},
                                            ensure_ascii=False), encoding="utf-8")
         except Exception:  # noqa: BLE001
             pass

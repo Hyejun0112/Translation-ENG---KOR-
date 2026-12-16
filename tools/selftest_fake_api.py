@@ -108,6 +108,10 @@ def main(argv):
         pages = argv[argv.index("--pages") + 1]
         args.remove(pages)
         extra = ["--pages", pages]
+    if "--scope" in argv:  # 번역 범위 (all | om)
+        scope = argv[argv.index("--scope") + 1]
+        args.remove(scope)
+        extra += ["--scope", scope]
     os.environ["MODE"] = mode
     out = Path(args[0])
     import config
