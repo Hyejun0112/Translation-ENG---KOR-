@@ -8221,6 +8221,111 @@ def _leader_num_rect(page, u: Unit):
     return r
 
 
+_LIST_MARK_RE = re.compile(r"[-–—•·o*▪■●○◦]|\(?\d{1,2}[.)]|\(?[a-z][.)]")
+_B14 = {}
+
+
+def _b14_font(name: str):
+    if name not in _B14:
+        _B14[name] = fitz.Font(name)
+    return _B14[name]
+
+
+def _list_mark_glyph(page, b: Unit) -> Optional[dict]:
+    """글머리 기호 단위의 원래 글자 조각(글꼴·크기·색·기준점). 기본 글꼴(Helvetica/Courier/Times)로 같은 모양을
+    다시 그릴 수 있을 때만 반환 (Symbol/Wingdings 사용자 정의 글자는 None)."""
+    ch = (b.text or "").strip()
+    if not _LIST_MARK_RE.fullmatch(ch):
+        return None
+    try:
+        d = page.get_text("dict", clip=fitz.Rect(b.rect) + (-0.5, -0.5, 0.5, 0.5), flags=TEXT_FLAGS)
+    except Exception:  # noqa: BLE001
+        return None
+    sps = [sp for bl in d.get("blocks", []) for ln in bl.get("lines", []) for sp in ln.get("spans", [])
+           if sp["text"].strip() == ch and abs(sp["size"] - b.size) < 0.6]
+    if len(sps) != 1:
+        return None
+    sp = sps[0]
+    fn = (sp.get("font") or "").lower().split("+")[-1]
+    if any(k in fn for k in ("symbol", "wingding", "dingbat")):
+        return None
+    bold = "bold" in fn or bool(sp.get("flags", 0) & 16)
+    if "courier" in fn or "mono" in fn:
+        b14 = "cobo" if bold else "cour"
+    elif "times" in fn or "serif" in fn and "sans" not in fn:
+        b14 = "tibo" if bold else "tiro"
+    else:
+        b14 = "hebo" if bold else "helv"
+    if not all(_b14_font(b14).has_glyph(ord(c)) for c in ch):
+        return None
+    col = sp.get("color", 0)
+    color = fitz.sRGB_to_pdf(col) if hasattr(fitz, "sRGB_to_pdf") else (0, 0, 0)
+    ox, oy = sp["origin"]
+    return {"text": ch, "font": b14, "size": sp["size"], "color": color, "x": ox, "y": oy,
+            "bbox": fitz.Rect(sp["bbox"])}
+
+
+def compact_list_gaps(page, units: list, plans: list) -> list:
+    """글머리 목록에서 영어로 두세 줄이던 항목이 번역문으로 한 줄이 되면, 다음 항목은 원래 자리에 남아 중간에
+    빈 줄이 생겨 줄 간격이 들쭉날쭉해 보였다 (0357 보일러 정비 매뉴얼 55·68쪽 '- 제어 밸브와 액추에이터는 …' 다음,
+    사용자 지적 '줄 간격 다르고 조잡'). → 빈 줄 없이 이어지는 목록 묶음 안에서는 앞 항목이 줄어든 만큼 다음 항목을
+    (글머리 기호와 함께) 위로 당겨 원래 항목 간격을 유지한다. 남는 빈자리는 목록 끝(다음 문단 앞)으로 모인다.
+    옮길 수 없는 것(원문 그대로 남는 같은 줄의 다른 글, 기본 글꼴로 다시 그릴 수 없는 기호, 표 칸·아이콘·밑줄 문구)이
+    있는 항목은 옮기지 않는다. plans 의 줄 위치를 고치고, 옮긴 글머리 기호 목록 [(Unit, 글자 정보, dy)] 를 반환."""
+    pidx = {id(pl[0]): i for i, pl in enumerate(plans)}
+    marks = [b for b in units if (b.scope_keep or "").startswith("글머리") and not b.rotated and b.size
+             and _LIST_MARK_RE.fullmatch((b.text or "").strip())]
+    if not marks:
+        return []
+    items = []
+    for i, pl in enumerate(plans):
+        u, placed = pl[0], pl[3]
+        if (u.ocr or u.rotated or u.cell is not None or u.tkey or u.align != "left" or u.obstacles or u.icon_map
+                or u.uls or u.leader or not placed or not u.lines or not u.size or u.source != "native"):
+            continue
+        l0 = u.lines[0]
+        bs = [b for b in marks if b.rect.x1 <= l0[0] + 1.0 and l0[0] - b.rect.x0 <= 6 * u.size
+              and abs(b.origin_y - l0[4]) <= 0.3 * u.size]
+        if bs:
+            items.append((u, max(bs, key=lambda b: b.rect.x1)))
+    if len(items) < 2:
+        return []
+    items.sort(key=lambda t: t[0].lines[0][4])
+    used = {id(x) for t in items for x in t}
+    moved = []
+    for (a, ba), (c, bc) in zip(items, items[1:]):
+        sz = a.size
+        s = c.lines[0][4] - a.lines[-1][4]  # 원래 항목 사이 기준선 간격
+        if not (0.5 * sz < s <= 1.6 * sz) or abs(c.size - sz) > 0.6 or abs(c.rect.x0 - a.rect.x0) > 6 * sz:
+            continue
+        lo_x = min(ba.rect.x0, bc.rect.x0)
+        y_a, y_c = a.lines[-1][4], c.lines[0][4]
+        if any(id(o) not in used and (o.text or "").strip() and y_a + 0.3 * sz < o.origin_y < y_c - 0.3 * sz
+               and o.rect.x1 > lo_x for o in units):
+            continue  # 사이에 다른 글
+        pa, pc = plans[pidx[id(a)]][3], plans[pidx[id(c)]][3]
+        new_last_a = pa[-1][1]  # (앞 항목을 이미 옮겼으면 plans 에 옮긴 자리가 들어 있다)
+        dy = min(0.0, new_last_a + s - pc[0][1])
+        if dy > -0.5:
+            continue
+        # 같은 줄의 다른 글(오른쪽 열의 문서 번호 등): 다시 쓰는 글이면 함께 옮기고, 원문 그대로 남는 글이면 옮기지 않는다
+        y0c, y1c = c.lines[0][1], c.lines[-1][3]
+        mates = [o for o in units if o is not c and o is not bc and (o.text or "").strip()
+                 and min(o.rect.y1, y1c) - max(o.rect.y0, y0c) > 0.5 * min(o.rect.height, max(y1c - y0c, 1.0))]
+        if any(id(o) not in pidx or o.rect.y0 < y0c - 1.0 or o.rect.y1 > y1c + 1.0 for o in mates):
+            continue
+        g = _list_mark_glyph(page, bc)
+        if g is None:
+            continue
+        moved.append((bc, g, dy))
+        for o in [c] + mates:
+            k = pidx[id(o)]
+            uu, fname, size, placed, area, color = plans[k]
+            plans[k] = (uu, fname, size, [(x, y + dy, t) for x, y, t in placed], fitz.Rect(area) + (0, dy, 0, dy), color)
+        c.notes.append(f"목록 줄 간격 맞춤 (앞 항목 번역문이 줄어 {-dy:.1f}pt 위로)")
+    return moved
+
+
 def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
     stats = {"ul_removed": 0, "drawn": 0}
     # 지우기(redaction) 전에: 아주 작은 글자 행렬을 보통 행렬로 (남는 원문 글자의 간격 보정이 사라져 밀리는 것 방지)
@@ -8390,6 +8495,9 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             color = fitz.sRGB_to_pdf(u.color) if hasattr(fitz, "sRGB_to_pdf") else (0, 0, 0)
         plans.append((u, fname, size, placed, area, color))
 
+    # 1-0) 목록 항목이 번역으로 줄어 생긴 빈 줄: 다음 항목을 글머리 기호와 함께 위로 당긴다
+    moved_marks = compact_list_gaps(page, units, plans) if getattr(cfg, "compact_lists", True) else []
+
     # 1-1) 겹침/페이지 밖 검사 (최종 검사용)
     fonts_obj = {"OMKO": fonts["regular"]["font"], "OMKOB": fonts["bold"]["font"]}
     for i in range(len(plans)):
@@ -8488,6 +8596,11 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
         elif has_text_layer and u.source == "ocr-page":
             page.add_redact_annot(fitz.Rect(u.rect) + (-1, -1, 1, 1), fill=False)
             n_redact += 1
+    for b, g, dy in moved_marks:  # 옮길 글머리 기호의 원래 글자 (기호 글자 칸 안만)
+        bb = g["bbox"]
+        page.add_redact_annot(fitz.Rect(bb.x0 + 0.2, g["y"] - 0.7 * g["size"], bb.x1 - 0.2, g["y"] + 0.15 * g["size"]),
+                              fill=False)
+        n_redact += 1
     if n_redact:
         pin_text_linewidth(page)  # 지우는 글자 묶음에 든 외곽선 굵기를 남은 글자가 잃지 않게
         apply_redactions(page, cfg.whiteout and not any_ocr)
@@ -8673,6 +8786,12 @@ def _render_page(page, units: list[Unit], fonts, cfg: Config) -> dict:
             for x0, x1, y, th, col in _underline_spans(u, placed, size, mix):
                 page.draw_rect(fitz.Rect(x0, y, x1, y + th), color=None, fill=col, width=0, overlay=True)
                 stats["drawn"] += 1
+    for b, g, dy in moved_marks:  # 위로 옮긴 글머리 기호: 원래와 같은 기본 글꼴·크기·색으로
+        # (insert_text 의 기본 글꼴은 Latin-1 밖 글자('–' en dash)를 '·' 로 찍는다 → 유니코드 글자 그대로 쓰는 TextWriter)
+        tw = fitz.TextWriter(page.rect, color=g["color"])
+        tw.append(fitz.Point(g["x"], g["y"] + dy), g["text"], font=_b14_font(g["font"]), fontsize=g["size"])
+        tw.write_text(page)
+        stats["drawn"] += 1
     for u, fname, size, lines in rot_plans:  # 회전 글자
         mix = fonts_obj[fname]
         color = fitz.sRGB_to_pdf(u.color) if hasattr(fitz, "sRGB_to_pdf") else (0, 0, 0)
