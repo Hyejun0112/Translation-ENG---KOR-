@@ -39,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover
     pytesseract = None  # type: ignore
 
-OCR_VERSION = "26"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
+OCR_VERSION = "27"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
 
 DEFAULT_BULLET_RE = re.compile(
     r"^\s*(?:\*{1,3}\d{1,2}\)|[•●▪■◦○‣·*\-–—]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\d+(?:\.\d+)+\.?)\s+"
@@ -971,6 +971,49 @@ class OcrEngine:
             out.append(nw)
         return out
 
+    def _leftover_lines(self, gray, words: list[Word]) -> list[Word]:
+        """두 번 읽고도 남은 글줄 모양 잉크를 한 줄씩 잘라 다시 읽는다.
+        (STG 0008-0010 Franke 사이펀 그림의 'oil level': 그림 전체로는 두 번 다 못 읽고, 잘라 읽으면 바로 읽힘
+         → 같은 그림의 'oil tank' 만 번역되고 'oil level' 은 영어로 남던 문제)
+        읽은 낱말이 3개 이상인 그림에서, 그 낱말들과 비슷한 글자 높이의 가로로 긴 잉크 덩어리만 본다."""
+        hs = [w.h for w in words if re.search(r"[A-Za-z]{2,}", w.text) and w.conf >= 70]
+        if len(hs) < 3:
+            return []
+        hm = median(hs)
+        H, W = gray.shape
+        ink = (gray < 140).astype("uint8") * 255
+        for w in words:  # 읽은 낱말 자리 지우기 (신뢰도 0 의 엉터리 낱말 'itieva' 가 그림 절반을 덮는 경우는 빼고)
+            if w.conf < 50:
+                continue
+            pad = int(0.3 * w.h) + 2
+            ink[max(0, int(w.y0) - pad):int(w.y1) + pad, max(0, int(w.x0) - pad):int(w.x1) + pad] = 0
+        # 긴 가로·세로 선(괘선·그림 테두리) 지우기
+        k = max(15, int(3 * hm))
+        lines_h = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (k, 1)))
+        lines_v = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, k)))
+        ink = cv2.subtract(ink, cv2.bitwise_or(lines_h, lines_v))
+        blob = cv2.dilate(ink, cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(0.6 * hm)), 1)))
+        n, _lab, stats, _c = cv2.connectedComponentsWithStats(blob, 8)
+        cands = []
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            if not (0.6 * hm <= h <= 1.8 * hm and w >= 2.0 * h and w <= 0.6 * W):
+                continue
+            if cv2.countNonZero(ink[y:y + h, x:x + w]) < 0.08 * w * h:
+                continue
+            cands.append((x, y, x + w, y + h))
+        out = []
+        for box in sorted(cands, key=lambda b: (b[1], b[0]))[:20]:
+            new = [w for w in self._reread_hint_line(gray, box) if not NOISE_RE.match(w.text)]
+            good = [w for w in new if re.search(r"[A-Za-z]{2,}", w.text)]
+            if not good or min(w.conf for w in good) < 75:
+                continue
+            if not re.search(r"[A-Za-z]{3,}", " ".join(w.text for w in good)) or \
+                    not re.search(r"[aeiouyAEIOUY]", " ".join(w.text for w in good)):
+                continue
+            out += new
+        return out
+
     def _fill_hint_lines(self, gray, words: list[Word], hints: list[tuple]) -> list[Word]:
         """글자깨짐 쪽: 쪽 전체 OCR(psm 3/11)이 표 칸 글자를 통째로 건너뛰는 경우가 있다
         (STG 0008-0010 Franke 정비 주기 표: 'filter' 'weekly' 'Depression' 'Filter tubes' 를 못 읽어 영어로 남음,
@@ -1092,6 +1135,7 @@ class OcrEngine:
                 extra = []
             words += [w for w in extra
                       if w.conf >= max(min_conf, 60) and not NOISE_RE.match(w.text) and 5 <= w.h < Hh * 0.2]
+            words += self._leftover_lines(gray, words)
 
         # 이미 원본 텍스트가 있는 영역(그림 위 벡터 글자)은 제외
         if exclude_pt:

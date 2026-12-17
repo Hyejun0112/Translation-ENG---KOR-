@@ -431,6 +431,10 @@ _BIG_CODE_RE = re.compile(r"\d{1,2}[A-Z]?|[A-Z]\d?|\d[A-Z]{1,2}")
 def _symbol_glyph(sp: dict) -> bool:
     """줄 맨 앞의 그림 기호 한두 글자(경고 삼각형 등): 번역문에 섞이지 않게 글머리표처럼 원래 글자 그대로 둔다"""
     t = (sp.get("text") or "").strip()
+    if 0 < len(t) <= 2 and "wingding" in (sp.get("font") or "").lower() and t.isascii():
+        # Wingdings 글자인데 표로 못 바꾼 것 (Elmo Rietschle 설명서 'M8: 18 – 22 Nm' 앞 초록 체크표시가 '9' 로 읽혀
+        # 번역문에 '9 M8: …' 로 찍혔다) → 글머리 기호로 보고 원래 모양 그대로 둔다
+        return True
     return 0 < len(t) <= 2 and bool(_SYMBOL_FONT_RE.search(sp.get("font", "")))
 
 
@@ -2193,6 +2197,78 @@ def split_space_runs(page, d: dict) -> int:
     return n
 
 
+def split_at_column_starts(page, d: dict) -> int:
+    """괘선 없는 2열 표에서 첫 칸 글이 길어 둘째 칸 글과 빈칸 하나로 붙어 한 조각이 된 줄
+    ('Assembly instructions * Description of the assembly …' - Elmo Rietschle 6쪽 '다른 유효 문서' 표):
+    이웃 행(위아래 6줄 안)들이 같은 두 x 위치(이 줄 시작, 둘째 열 시작)에서 나란히 시작하면, 그 둘째 열 시작 자리에서
+    조각을 나눈다 → 두 칸 글이 한 문장으로 번역돼 첫 칸에서 둘째 칸까지 가로질러 찍히지 않는다. 반환: 나눈 수."""
+    lines = [ln for b in d.get("blocks", []) if b.get("type") == 0 for ln in b.get("lines", [])
+             if abs(ln.get("dir", (1, 0))[0]) >= 0.99 and ln.get("spans")]
+    starts = [(ln["bbox"][0], ln["bbox"][1], ln["bbox"][3]) for ln in lines
+              if (ln["spans"][0].get("text") or "").strip()]
+    n = 0
+    for ln in lines:
+        if len(ln["spans"]) != 1:
+            continue
+        sp = ln["spans"][0]
+        t = sp.get("text") or ""
+        if not re.search(r"\S \S", t):
+            continue
+        x0, y0, y1 = ln["bbox"][0], ln["bbox"][1], ln["bbox"][3]
+        h = max(y1 - y0, 1.0)
+        x1 = ln["bbox"][2]
+        # 이웃 행: 이 줄 시작 x 와 같은 x 로 시작하는 줄과, 같은 높이에서 오른쪽(둘째 열)에서 시작하는 줄의 짝
+        cols, above, below = Counter(), set(), set()
+        for ax, ay0, ay1 in starts:
+            if abs(ax - x0) > 0.8 or abs(ay0 - y0) < 0.5 * h or abs(ay0 - y0) > 6 * h:
+                continue
+            for bx, by0, by1 in starts:
+                if x0 + 30 < bx < x1 - 20 and abs(by0 - ay0) <= 1.0:
+                    cols[round(bx, 0)] += 1
+                    (above if ay0 < y0 else below).add(round(bx, 0))
+        # 표 행 사이에 낀 줄만 (위·아래 모두 같은 두 열의 행이 있어야): 표 바로 위 제목 줄
+        # ('Jacking oil pump 1 and 2 (PU-8204A …)' 아래에 'Operation | Operating value' 표)을 나누지 않는다
+        cand = [x for x, c in cols.items() if c >= 2 and x in above and x in below]
+        # (문단 줄은 아니어야: 위아래 3줄 안에서 같은 x 로 시작하는 다른 줄은 모두 둘째 열 앞에서 끝난다)
+        cand = [x for x in cand if not any(
+            o is not ln and abs(o["bbox"][0] - x0) <= 0.8 and abs(o["bbox"][1] - y0) <= 3 * h and o["bbox"][2] > x + 5
+            for o in lines)]
+        if not cand:
+            continue
+        try:
+            raw = page.get_text("rawdict", clip=fitz.Rect(sp["bbox"]) + (-0.5, -0.5, 0.5, 0.5))
+            chars = [c for bb in raw.get("blocks", []) for l2 in bb.get("lines", []) for s2 in l2.get("spans", [])
+                     if abs(s2["size"] - sp["size"]) < 0.05 for c in s2.get("chars", [])]
+        except Exception:  # noqa: BLE001
+            continue
+        if "".join(c["c"] for c in chars).startswith(t):
+            chars = chars[:len(t)]
+        if "".join(c["c"] for c in chars) != t:
+            continue
+        cut = None
+        for i in range(1, len(t)):
+            if t[i - 1] == " " and t[i] != " " and any(abs(chars[i]["bbox"][0] - x) <= 1.0 for x in cand):
+                cut = i
+                break
+        if cut is None or not t[:cut].strip() or not t[cut].isupper():
+            # (둘째 칸 글은 대문자로 시작: 'Jacking oil pump | 1 and 2 (PU-8204A …)' 처럼 숫자·소문자에서 자르지 않는다)
+            continue
+        pieces = []
+        for a, e in ((0, cut), (cut, len(t))):
+            piece = chars[a:e]
+            r = fitz.Rect(piece[0]["bbox"])
+            for c in piece[1:]:
+                r |= fitz.Rect(c["bbox"])
+            ns = dict(sp, text="".join(c["c"] for c in piece), bbox=tuple(r),
+                      origin=(piece[0]["origin"][0], sp["origin"][1]))
+            if a > 0:
+                ns["_tabcol"] = True  # 다른 칸 (split_line_segments)
+            pieces.append(ns)
+        ln["spans"] = pieces
+        n += 1
+    return n
+
+
 def fold_stacked_scripts(page, d: dict) -> int:
     """본문 줄의 빈칸 자리에 따로 저장된 작은 첨자 글자를 그 자리에 넣는다.
     'Air at 32°F  [m   /h]' + 따로 저장된 위첨자 '3'·아래첨자 'n' (m³ₙ/h) 처럼 첨자를 겹쳐 쌓은 단위는
@@ -3216,6 +3292,291 @@ def fix_remapped_symbol_glyphs(page, d: dict) -> int:
     return n_fix
 
 
+# ---- 글자 코드표(ToUnicode) 없이 넣은 Type0 글꼴 풀기 ----
+# WIKA 데이터시트(STG 0008-0010 압력계 160~163쪽): 같은 HelveticaWorld 글꼴이 '코드표 있는 글꼴'과 '코드표 없는
+# Identity-H 글꼴' 두 벌로 들어 있다. 뒤쪽으로 찍힌 글('for contents measurement and filter monitoring',
+# '¹·ÄƑ º»Æ»Ä…', 머리말 'º·Ê· É¾»»Ê')은 추출하면 글자 번호(GID)가 그대로 나와 엉터리 글자가 되고, 번역문에 섞이거나
+# 줄째 영어로 남았다. 글자 모양(윤곽선 좌표)은 같은 글꼴이므로 같은 쪽·이웃 쪽의 코드표 있는 글꼴 글자와 모양을
+# 맞춰 원래 글자를 정확히 되찾는다 (OCR 보다 정확). 모양 짝이 없는 글자는 같은 글꼴 안의 알파벳·숫자 순서
+# (GID 가 a~z 차례로 붙음), 문서 낱말(fi/fl/ff 합자), 그린 모양(■ · ≤)으로 채운다. 끝내 못 푼 글자가 있는 조각은
+# 그대로 두고(문구는 '글자 인코딩 깨짐 → 원문 유지') 엉터리 글자를 번역문에 넣지 않는다.
+_CID_TT_CACHE: dict = {}
+_CID_REF_CACHE: dict = {}
+_CID_DEC_CACHE: dict = {}
+_CID_LIGATURES = ("fi", "fl", "ff", "ffi", "ffl")
+# 합자 낱말 맞추기의 기본 낱말 (문서 둘레에 그 낱말이 코드표 있는 글꼴로 한 번도 안 나올 때)
+_CID_BASE_WORDS = set("""effect effects effective efficiency efficient different difference differential office offer off
+sufficient affect affected buffer coefficient diffuser staff stiff stuffing flow flows flowing flange flanges fluid fluids
+filter filters filtering field fields final finally first fire fix fixed fitted fitting fittings file files figure fill
+filled filling flat flexible float flush flushing flame floor profile specific specified specification specifications
+certificate certificates certified modification modifications classification identification confirm configuration
+define defined definition notification verification satisfied qualified inflow outflow overflow reflect conflict
+influence fine finish finished firm fluctuating flammable inflammable deflection deflect flash flushed suffix prefix
+traffic official benefit benefits magnifying amplifier""".split())
+
+
+def _cid_unmapped_fonts(page) -> dict:
+    """코드표(ToUnicode) 없이 Identity 로 넣은 Type0 글꼴 {글꼴 이름(접두어 뺀): [xref, ...]}"""
+    doc = page.parent
+    out: dict = {}
+    try:
+        for f in page.get_fonts(full=True):
+            xref, typ, base, enc = f[0], f[2], f[3], f[5]
+            if typ != "Type0" or "Identity" not in (enc or ""):
+                continue
+            if doc.xref_get_key(xref, "ToUnicode")[0] != "null":
+                continue
+            fl = (base or "").lower()
+            if any(k in fl for k in ("wingding", "webding", "dingbat", "zapf", "symbol", "math", "icon")):
+                continue  # 기호·아이콘 글꼴은 글자가 아니다 (아이콘 처리 그대로)
+            out.setdefault((base or "").split("+")[-1], []).append(xref)
+    except Exception:  # noqa: BLE001
+        return {}
+    return out
+
+
+def _cid_tt(doc, xref):
+    """글꼴 파일(TrueType 윤곽선 'glyf' 있는 것만) - 문서·글꼴별로 한 번만 읽는다"""
+    key = (id(doc), xref)
+    if key not in _CID_TT_CACHE:
+        tt = None
+        try:
+            import io
+            from fontTools.ttLib import TTFont
+            buf = doc.extract_font(xref)[3]
+            if buf:
+                tt = TTFont(io.BytesIO(buf), lazy=True)
+                if "glyf" not in tt:
+                    tt = None
+        except Exception:  # noqa: BLE001
+            tt = None
+        _CID_TT_CACHE[key] = tt
+    return _CID_TT_CACHE[key]
+
+
+def _cid_outline(tt, gid: int):
+    """글자 윤곽선 서명 (좌표·윤곽 끝 번호). 빈 글자(띄어쓰기)는 'empty', 없는 번호는 None"""
+    try:
+        order = tt.getGlyphOrder()
+        if not 0 <= gid < len(order):
+            return None
+        glyf = tt["glyf"]
+        g = glyf[order[gid]]
+        if g.numberOfContours == 0:
+            return "empty"
+        c, e, _ = g.getCoordinates(glyf)
+        xs, ys = [p[0] for p in c], [p[1] for p in c]
+        if not xs or max(xs) == min(xs) or max(ys) == min(ys):
+            return "empty"  # 넓이 없는 윤곽(점 하나) = 좁은 띄어쓰기 (Elmo Rietschle 'G-BH1 | G-BH9')
+        return (tuple(c), tuple(e))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _cid_advance_ok(tt, gid: int, size: float, width: float) -> bool:
+    """추출한 글자 폭이 글꼴의 글자 폭과 맞는지 (같은 이름 다른 글꼴의 같은 번호를 잘못 짝짓지 않게)"""
+    try:
+        adv = tt["hmtx"][tt.getGlyphOrder()[gid]][0]
+        upem = tt["head"].unitsPerEm or 1000
+        want = adv * size / upem
+        return abs(want - width) <= max(0.12 * want, 0.25)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _cid_refs(doc, pno: int) -> dict:
+    """글자 모양 → 글자 후보 {윤곽선 서명: {글자}}: 이 쪽과 앞뒤 3쪽의 코드표 있는 글꼴로 찍힌 글자에서 모은다"""
+    st = _CID_REF_CACHE.setdefault(id(doc), {"pages": set(), "ref": {}, "words": set()})
+    for q in range(max(0, pno - 3), min(len(doc), pno + 4)):
+        if q in st["pages"]:
+            continue
+        st["pages"].add(q)
+        try:
+            pg = doc[q]
+            fonts = pg.get_fonts(full=True)
+            bad = {x for xs in _cid_unmapped_fonts(pg).values() for x in xs}
+            trace = pg.get_texttrace()
+        except Exception:  # noqa: BLE001
+            continue
+        for t in trace:
+            chs = [c for c in t.get("chars", ()) if c[0] != 0xFFFD and c[0] >= 32]
+            if not chs:
+                continue
+            st["words"].update(w.lower() for w in re.findall(r"[A-Za-z]{3,}", "".join(chr(c[0]) for c in t["chars"]
+                                                                                  if c[0] != 0xFFFD)))
+            size = t.get("size") or 0
+            for f in fonts:
+                if (f[3] or "").split("+")[-1] != t.get("font") or f[0] in bad:
+                    continue
+                tt = _cid_tt(doc, f[0])
+                if tt is None:
+                    continue
+                for c in chs:
+                    u, g, bb = c[0], c[1], c[3]
+                    if not _cid_advance_ok(tt, g, size, bb[2] - bb[0]):
+                        continue
+                    s = _cid_outline(tt, g)
+                    if s and s != "empty":
+                        st["ref"].setdefault(s, set()).add(chr(u))
+    return st["ref"]
+
+
+def _cid_char_class(ch: str) -> str:
+    if len(ch) != 1:
+        return ""
+    return "l" if "a" <= ch <= "z" else "u" if "A" <= ch <= "Z" else "d" if "0" <= ch <= "9" else ""
+
+
+def _cid_fill_runs(dec: dict, gids: set) -> None:
+    """모양 짝이 없는 글자: 같은 글꼴 안 알파벳·숫자 차례(GID 연속)로 채운다 ('v'=204, 'x'=206 → 205='w')"""
+    for _ in range(3):
+        changed = False
+        for g in sorted(gids - set(dec)):
+            lo = next((k for k in range(1, 7) if _cid_char_class(dec.get(g - k, ""))), None)
+            hi = next((k for k in range(1, 7) if _cid_char_class(dec.get(g + k, ""))), None)
+            guess = None
+            if lo and hi:
+                a, b = dec[g - lo], dec[g + hi]
+                if _cid_char_class(a) == _cid_char_class(b) and ord(b) - ord(a) == lo + hi:
+                    guess = chr(ord(a) + lo)
+            elif lo and _cid_char_class(dec.get(g - lo - 1, "")) == _cid_char_class(dec[g - lo]) \
+                    and ord(dec[g - lo]) - ord(dec[g - lo - 1]) == 1:
+                guess = chr(ord(dec[g - lo]) + lo)
+                if _cid_char_class(guess) != _cid_char_class(dec[g - lo]):
+                    guess = None
+            elif hi and _cid_char_class(dec.get(g + hi + 1, "")) == _cid_char_class(dec[g + hi]) \
+                    and ord(dec[g + hi + 1]) - ord(dec[g + hi]) == 1:
+                guess = chr(ord(dec[g + hi]) - hi)
+                if _cid_char_class(guess) != _cid_char_class(dec[g + hi]):
+                    guess = None
+            if guess:
+                dec[g] = guess
+                changed = True
+        if not changed:
+            break
+
+
+def _cid_shape_char(page, inst) -> str:
+    """그린 모양으로 기호 찾기 (■ · ≤ 등). inst = (글자 상자, 기준선 y, 크기)"""
+    try:
+        cb, oy, size = inst
+        size = max(size, 1.0)
+        zoom = 60.0 / size
+        clip = fitz.Rect(cb[0], oy - 1.05 * size, max(cb[2], cb[0] + 0.3), oy + 0.35 * size)
+        pix = page.get_pixmap(clip=clip, matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY)
+        sig = _glyph_sig(pix, (oy - clip.y0) * zoom, 60.0)
+        if sig is None:
+            return ""
+        m, sc, sc2 = _match_glyph(sig)
+        return m if sc >= 0.5 and sc - sc2 >= 0.05 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _cid_decoder(page, name: str, xrefs: list, trace: list) -> tuple[dict, set]:
+    """코드표 없는 글꼴 하나의 풀이표 {원래 추출 글자(chr(GID)): 글자} 와 이 쪽에서 그 글꼴로 찍힌 GID 모음"""
+    doc = page.parent
+    used: set = set()
+    inst: dict = {}
+    for t in trace:
+        if t.get("font") != name:
+            continue
+        for c in t.get("chars", ()):
+            if c[0] == 0xFFFD:
+                used.add(c[1])
+                inst.setdefault(c[1], (c[3], c[2][1], t.get("size") or 0))
+    if not used:
+        return {}, used
+    ref = _cid_refs(doc, page.number)
+    words = _CID_REF_CACHE.get(id(doc), {}).get("words", set()) | _CID_BASE_WORDS
+    tts = [tt for tt in (_cid_tt(doc, x) for x in xrefs) if tt is not None]
+    if not tts:
+        return {}, used
+    tt = tts[0]
+    key = (id(doc), xrefs[0])
+    dec: dict = dict(_CID_DEC_CACHE.get(key, {}))
+    for g in used - set(dec):
+        s = _cid_outline(tt, g)
+        if s == "empty":
+            dec[g] = " "
+        elif s in ref and len(ref[s]) == 1:
+            dec[g] = next(iter(ref[s]))
+    _cid_fill_runs(dec, used)
+    # 합자(fi·fl·ff): 이 글자가 낀 낱말을 문서 낱말과 맞춰 본다 ('Ű'+'lter' → 'filter')
+    seqs = ["".join(chr(c[1]) for c in t.get("chars", ()) if c[0] == 0xFFFD) for t in trace if t.get("font") == name]
+    for g in sorted(used - set(dec)):
+        ctx = [w for s in seqs for w in re.findall(r"\S+", "".join(dec.get(ord(ch), "\x00") if ord(ch) != g else "\x01"
+                                                                for ch in s)) if "\x01" in w]
+        if ctx and all(re.search(r"[A-Za-z]\x01|\x01[A-Za-z]", w) for w in ctx):
+            score = {}
+            for lig in _CID_LIGATURES:
+                n = 0
+                for w in ctx:
+                    core = re.sub(r"[^A-Za-z\x01\x00]", "", w).lower()
+                    pat = "".join(lig if ch == "\x01" else "[a-z]" if ch == "\x00" else re.escape(ch) for ch in core)
+                    ln_ = len(core) - 1 + len(lig)
+                    if any(len(x) == ln_ and re.fullmatch(pat, x) for x in words):
+                        n += 1
+                score[lig] = n
+            best = sorted(score.items(), key=lambda kv: -kv[1])
+            if best and best[0][1] > 0 and (len(best) < 2 or best[0][1] > best[1][1]):
+                dec[g] = best[0][0]
+            continue  # 낱말 속 글자는 모양 비교로 정하지 않는다 ('Certiﬁcates' 의 합자가 'δ' 로 잡히던 문제)
+        ch = _cid_shape_char(page, inst[g]) if g in inst else ""
+        if ch:
+            dec[g] = ch
+    _CID_DEC_CACHE[key] = {g: v for g, v in dec.items()}
+    return {chr(g): v for g, v in dec.items()}, used
+
+
+def decode_unmapped_cid_spans(page, d: dict) -> int:
+    """코드표 없이 넣은 Type0 글꼴로 찍힌 조각의 글자를 원래 글자로 바꾼다 (위 설명). 반환: 바꾼 조각 수"""
+    um = _cid_unmapped_fonts(page)
+    if not um:
+        return 0
+    try:
+        trace = page.get_texttrace()
+    except Exception:  # noqa: BLE001
+        return 0
+    decs = {name: _cid_decoder(page, name, xrefs, trace) for name, xrefs in um.items()}
+    # 같은 글꼴 가족(HelveticaWorld Regular/Bold)은 글자 번호(GID) 차례가 같다: 겹치는 글자가 모두 같으면
+    # 한쪽에서 못 푼 글자를 다른 쪽 풀이로 채운다 (굵은 'Temperature effect' 의 'T'·'ff' - 본문 글꼴에서 풀림)
+    for name, (dec, used) in decs.items():
+        miss = {chr(g) for g in used} - set(dec)
+        if not miss:
+            continue
+        for other, (dec2, _u2) in decs.items():
+            if other == name or other.split("-")[0] != name.split("-")[0]:
+                continue
+            both = set(dec) & set(dec2)
+            if len(both) >= 5 and all(dec[c] == dec2[c] for c in both):
+                tmp = {ord(c): v for c, v in dec2.items()}
+                _cid_fill_runs(tmp, {ord(c) for c in miss})  # (다른 글꼴의 알파벳 차례로도 채운다)
+                for c in miss:
+                    if ord(c) in tmp:
+                        dec[c] = tmp[ord(c)]
+    n = 0
+    for name, (dec, used) in decs.items():
+        if not used:
+            continue
+        usedc = {chr(g) for g in used}
+        for b in d.get("blocks", []):
+            for ln in b.get("lines", []) if b.get("type") == 0 else []:
+                for sp in ln["spans"]:
+                    if (sp.get("font") or "").split("+")[-1] != name:
+                        continue
+                    t = sp.get("text") or ""
+                    core = [c for c in t if not c.isspace() or c in usedc]
+                    if not core or sum(1 for c in core if c in usedc) < 0.8 * len(core):
+                        continue
+                    if not all(c in dec or (c.isspace() and c not in usedc) for c in t):
+                        sp["_cid_undecoded"] = True  # 끝내 못 푼 글자 → 원문 유지 (엉터리 글자를 번역하지 않게)
+                        continue
+                    sp["text"] = "".join(dec.get(c, c) for c in t)
+                    n += 1
+    return n
+
+
 NAMEPLATE_TOKEN_RE = re.compile(r"(?i)\b(?:rpm|1/min|kw|hz|bar|m³/h|m3/h|ip\s?\d\d|s/?n|sn|id|po|serial|"
                                 r"mat\.?\s*no|fabr\.?-?nr|year|jahr|typ|type|code|eff\.|cos\s*φ?|ins\.?\s*cl|°c)\b")
 
@@ -3485,8 +3846,10 @@ def extract_units(page, table_cells: Optional[list] = None, garbled: bool = Fals
     drop_overdrawn_spans(d)
     drop_hidden_spans(page, d)
     drop_image_hidden_spans(page, d)  # 나중에 그려진 그림에 덮인 글 (STG 0008-0010 WinCC 66쪽)
+    decode_unmapped_cid_spans(page, d)  # 코드표 없는 Type0 글꼴 글자 풀기 (WIKA 데이터시트)
     fix_remapped_symbol_glyphs(page, d)
     split_space_runs(page, d)
+    split_at_column_starts(page, d)
     fold_stacked_scripts(page, d)
     try:
         has_t3 = any(f[2] == "Type3" for f in page.get_fonts())
@@ -6348,6 +6711,29 @@ def figure_id_tag(page, r) -> str:
     return ""
 
 
+def ocr_non_english(text: str) -> bool:
+    """그림 OCR 줄이 영어가 아닌가: 3글자 이상 낱말 2개 이상 중 영어 사전 낱말이 3분의 1 미만
+    ('Olriicklauf vorn Olnebelabscheider', 'Oleinfiillstutzen zur Erstbefullung vor der Inbetriebnahme')"""
+    ws = re.findall(r"[A-Za-zÄÖÜäöüß]{3,}", text or "")
+    if len(ws) < 2:
+        return False
+    try:
+        from engines.lang_engine import _load
+        d = _load()
+    except Exception:  # noqa: BLE001
+        d = None
+    if not d:
+        return False
+    en = d["words"]["en"]
+    others = [v for k, v in d["words"].items() if k != "en"]
+
+    def is_en(w):  # 영어 빈도가 높고, 다른 나라 말에서 더 흔한 낱말('der', 'zur')은 아닌 것
+        f = en.get(w.lower(), 0)
+        return f >= 30 and f >= max((o.get(w.lower(), 0) for o in others), default=0)
+    n_en = sum(1 for w in ws if is_en(w))
+    return n_en < len(ws) / 3.0
+
+
 def tree_view_figure(blocks) -> bool:
     """프로그램 트리/목록 창 화면 캡처 그림 (DIGSI 5 'Project tree', 'Global libraries' - STG 0008-0010 6414·6716·6719쪽):
     짧은 항목 이름이 들여쓰기만 다르게 한 줄에 하나씩 고른 간격으로 늘어서 있다.
@@ -6372,6 +6758,8 @@ def tree_view_figure(blocks) -> bool:
         return False  # 위치 번호 범례
     if sum(1 for l in lines if l[4].rstrip().endswith(":")) > 1:
         return False  # 양식·대화상자 칸 이름
+    if sum(1 for l in lines if re.match(r"\s*[a-z]", l[4])) >= 0.3 * n:
+        return False  # 소문자로 시작하는 줄이 많음 = 설명 상자의 이어진 문구 (Franke 그림 'oil drain from' / 'oil mist separator')
     side = 0  # 같은 높이에 옆으로 나란한 다른 라벨이 있는 줄 (도식·블록도)
     for i, a in enumerate(lines):
         for j, c in enumerate(lines):
@@ -9168,7 +9556,7 @@ def parse_pages(spec: str, n: int) -> list[int]:
 # 수정 번역을 바꿔도 즉시 반영된다(→ 그래서 그 둘은 캐시 키에 넣지 않는다).
 # 안전 원칙: 키/스키마가 조금이라도 안 맞거나 역직렬화가 실패하면 그냥 다시 계산한다
 # (느려질 뿐, 결과는 절대 달라지지 않는다).
-UNITS_CACHE_SCHEMA = 128  # 128: 글자깨짐 쪽 공백 코드로 깨진 줄 앞 번호 살리기(Franke 목차 2·4장 번호만 크게 남음), 본문 단 가운데 맞춘 한 줄 글 가운데 정렬(Franke 11쪽 강조 문장), 표 항목 번호 열·';'·빈칸으로 나뉜 Tag 칸·머리 칸 문서 번호·날짜·표 행의 원문 유지 이름도 번역문 크기로 (STG 0008-0010 문서 목록) / 127: 같은 색 띠가 맞닿은 이음매는 괘선 아님(줄마다 회색 띠 NOTE! 상자 문장 잇기), 숫자 없는 대문자 낱말('NOTE!')은 줄 끝 '-' 번호의 이어짐 아님, 여러 조각으로 그린 가려진 줄·가려진 글과 같은 자리의 보이는 같은 글 (STG 0008-0010 원본 806쪽 CJC NOTE! 상자·1056쪽 운반 경고 상자 겹침) / 126: 글자깨짐 쪽 OCR 이 건너뛴 줄을 원본 줄 상자로 다시 읽기·같은 칸 줄 잇기·깨진 각주 번호 뒤 줄 따로·쪽 번호 낱말 순서 (STG 0008-0010 Franke 18·19쪽), 줄 속 아이콘 양옆 공백 허용해 문장 잇기(KTR 기호 문장), 칸 안 세로 괘선 나누기는 표 칸 경계와 맞을 때만(OIC 505 'of' 갈림), 아이콘 자체 테두리는 괘선 아님 / 125: 빈칸으로 열 맞춘 문서 번호 줄 나누기·문서 목록 행 묶지 않기·남은 원문 낱말 크기 통일 (0357 55쪽) / 124: 세로 쪽 그림의 부품 번호 범례도 원문(여러 줄 범례 묶음) (STG 0008-0009 84·103~124·142) / 123: 칸 안 세로 괘선으로 번역 단위 나누기, 값 옆 항목 이름(KKS:·Note:)이 아래 줄을 묶지 않음, 같은 열 줄 먼저 잇기, 내어쓰기 문단 가운데 정렬 오판, 아이콘 옆 설명 글 세로줄 맞춤, 가로 배치도 부품 범례 원문 (STG 0008-0009) / 122: 글자깨짐 쪽 제어문자 줄·글머리표 살려 OCR 글 넣기, OCR 뒤 표 판단 다시, 제목 줄 나누기, 안전 표지 신호어 원문, 병기 데이터 표 그림 원문 (STG 0008-0010 Franke·AEL) / 121: 주문 코드표 쪽 통째 원문(0042_1 13·25·38), 나란히 쓴 영어 조각·쌓인 언어별 머리글의 영어 낱말·깃발 칸 제목·로고 밑 상표 문구 (0042_1 55~60) / 120: 앞 공백 자리 체크박스 도형과 번역문 겹침 (0045_1 55) / 119: 스캔 표 줄무늬 행 번역 통일·OCR 상자 아래 줄 겹침 자르기 (0041 SKF 279) / 118: 제목 낱말 도면은 표제란 있을 때만, 문서 번호 표는 BOM 아님, BOM 표 통째 원문·옆 소제목 번역 (STG 5708·2307, 0045_1 565) / 117: 전부 번역 모드 보완(표제란 A3 도면 통째 원문, A4 도면은 제목·문장·Note 만, 짐작 도면 쪽은 번역, 도면 쪽 머리말 번역, 표 기호 머리글 원문 - STG 사전 점검) / 116: 전부 번역 모드 기본(데이터시트·도면·A3·인증서도 번역, 병기·BOM·Tag 열·운전 화면·안전 사유만 원문, 사용자 지시) / 115: 0045_1 누락 검토(도면 판단 쪽도 절 제목·설명 문장 번역, 문구 속 'certificates' 는 인증서 아님, 기호 범례 통일) / 114: STG 0008-0010 전 쪽 검토(Siemens 그림 번호 그림 원본, 트리 창 화면, 극소 글자, 목차 점선 �, 성적서·부품목록 제목, 데이터시트 가운데 쪽, 윤곽선 글머리표, 줄끝 하이픈 아이콘, 윤곽선 다국어 쪽 언어 판단·목차 오판·줄 잇기, 옆 단 점선 오판, 돌린 결선도 표제란, OCR 중복 줄 합치기, 작은 윤곽선 글씨 영역) / 113: 운전 화면(DCS/HMI) 캡처 쪽 원문 유지, 그림 아이콘을 문장 속으로 옮김, 프로그램 화면·기능 로직도 그림 원본, 그림에 가려진 글자 제외, Wingdings ✧ 글머리표 (STG 0008-0010) / 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
+UNITS_CACHE_SCHEMA = 129  # 129: 코드표(ToUnicode) 없는 Type0 글꼴 글자를 같은 글꼴 모양으로 풀기(WIKA 압력계 데이터시트 이어진 줄·엉터리 글자, Elmo Rietschle 글머리표 ƒ), 글자깨짐 쪽 그림 속 설명 상자 OCR(영어 줄 번역·독일어 줄 원문, Franke 사이펀 그림), 트리 창 오판(소문자 줄), 괘선 없는 2열 표에서 빈칸 하나로 붙은 두 칸 나누기(Elmo 6쪽 문서 표), 표로 못 바꾼 Wingdings 줄 앞 글자는 글머리 기호(Elmo 체크표시 '9') / 128: 글자깨짐 쪽 공백 코드로 깨진 줄 앞 번호 살리기(Franke 목차 2·4장 번호만 크게 남음), 본문 단 가운데 맞춘 한 줄 글 가운데 정렬(Franke 11쪽 강조 문장), 표 항목 번호 열·';'·빈칸으로 나뉜 Tag 칸·머리 칸 문서 번호·날짜·표 행의 원문 유지 이름도 번역문 크기로 (STG 0008-0010 문서 목록) / 127: 같은 색 띠가 맞닿은 이음매는 괘선 아님(줄마다 회색 띠 NOTE! 상자 문장 잇기), 숫자 없는 대문자 낱말('NOTE!')은 줄 끝 '-' 번호의 이어짐 아님, 여러 조각으로 그린 가려진 줄·가려진 글과 같은 자리의 보이는 같은 글 (STG 0008-0010 원본 806쪽 CJC NOTE! 상자·1056쪽 운반 경고 상자 겹침) / 126: 글자깨짐 쪽 OCR 이 건너뛴 줄을 원본 줄 상자로 다시 읽기·같은 칸 줄 잇기·깨진 각주 번호 뒤 줄 따로·쪽 번호 낱말 순서 (STG 0008-0010 Franke 18·19쪽), 줄 속 아이콘 양옆 공백 허용해 문장 잇기(KTR 기호 문장), 칸 안 세로 괘선 나누기는 표 칸 경계와 맞을 때만(OIC 505 'of' 갈림), 아이콘 자체 테두리는 괘선 아님 / 125: 빈칸으로 열 맞춘 문서 번호 줄 나누기·문서 목록 행 묶지 않기·남은 원문 낱말 크기 통일 (0357 55쪽) / 124: 세로 쪽 그림의 부품 번호 범례도 원문(여러 줄 범례 묶음) (STG 0008-0009 84·103~124·142) / 123: 칸 안 세로 괘선으로 번역 단위 나누기, 값 옆 항목 이름(KKS:·Note:)이 아래 줄을 묶지 않음, 같은 열 줄 먼저 잇기, 내어쓰기 문단 가운데 정렬 오판, 아이콘 옆 설명 글 세로줄 맞춤, 가로 배치도 부품 범례 원문 (STG 0008-0009) / 122: 글자깨짐 쪽 제어문자 줄·글머리표 살려 OCR 글 넣기, OCR 뒤 표 판단 다시, 제목 줄 나누기, 안전 표지 신호어 원문, 병기 데이터 표 그림 원문 (STG 0008-0010 Franke·AEL) / 121: 주문 코드표 쪽 통째 원문(0042_1 13·25·38), 나란히 쓴 영어 조각·쌓인 언어별 머리글의 영어 낱말·깃발 칸 제목·로고 밑 상표 문구 (0042_1 55~60) / 120: 앞 공백 자리 체크박스 도형과 번역문 겹침 (0045_1 55) / 119: 스캔 표 줄무늬 행 번역 통일·OCR 상자 아래 줄 겹침 자르기 (0041 SKF 279) / 118: 제목 낱말 도면은 표제란 있을 때만, 문서 번호 표는 BOM 아님, BOM 표 통째 원문·옆 소제목 번역 (STG 5708·2307, 0045_1 565) / 117: 전부 번역 모드 보완(표제란 A3 도면 통째 원문, A4 도면은 제목·문장·Note 만, 짐작 도면 쪽은 번역, 도면 쪽 머리말 번역, 표 기호 머리글 원문 - STG 사전 점검) / 116: 전부 번역 모드 기본(데이터시트·도면·A3·인증서도 번역, 병기·BOM·Tag 열·운전 화면·안전 사유만 원문, 사용자 지시) / 115: 0045_1 누락 검토(도면 판단 쪽도 절 제목·설명 문장 번역, 문구 속 'certificates' 는 인증서 아님, 기호 범례 통일) / 114: STG 0008-0010 전 쪽 검토(Siemens 그림 번호 그림 원본, 트리 창 화면, 극소 글자, 목차 점선 �, 성적서·부품목록 제목, 데이터시트 가운데 쪽, 윤곽선 글머리표, 줄끝 하이픈 아이콘, 윤곽선 다국어 쪽 언어 판단·목차 오판·줄 잇기, 옆 단 점선 오판, 돌린 결선도 표제란, OCR 중복 줄 합치기, 작은 윤곽선 글씨 영역) / 113: 운전 화면(DCS/HMI) 캡처 쪽 원문 유지, 그림 아이콘을 문장 속으로 옮김, 프로그램 화면·기능 로직도 그림 원본, 그림에 가려진 글자 제외, Wingdings ✧ 글머리표 (STG 0008-0010) / 111: 0009 전체 검토(A3 카탈로그 펼침면·부록 표지·부록 카탈로그 묶음·기술자료 certificate 절·병기 오경보) / 110: 스캔 카탈로그 같은 자리 큰 제목을 모두 번역으로 통일 (0009 49~51, 사용자 요청) / 109: A3 카탈로그 펼침면 번역, 스캔 카탈로그 같은 자리 큰 제목 통일 (0009) / 108: 큰 문서 목록 쪽(Document List) 번역, 카탈로그 문구 쪽과 머리말이 같은 쪽·치수표 구속력 없음 문구도 카탈로그 (0045 rev.1) / 107: 한글 줄 잇기 보완(줄바꿈된 체크리스트 문장), 한글로만 된 쪽은 다듬지 않음 / 106: 영·한 병기 문서의 영어 섞인 제조사 한글 문단을 합쳐 다듬기, 짝 영어 문단은 번역 (0009) / 105: 누리집 주소 규칙 보정 / 104: 글자깨짐 쪽 목차 오판('IP 65' 행) 수정, OCR 못 읽은 행이 섞인 표 원문, 누리집 주소 원문 (0057) / 103: 2단 머리글 부품표·스캔 쪽 부품표 원문, 스캔 표 줄을 문장으로 세지 않음, 유니코드 분수 나사 규격 (0009) / 102: 감춰진 Wingdings 'Ø' 글머리표, 나사 규격 칸·큰 코드 글자·겹친 괄호 조각·스캔 세로 글자 원문 (0009) / 101: 부품목록(Parts List) 쪽은 같은 문서 다수결로 번역하지 않음 (0041 Mayr) / 100: 글자깨짐 쪽 OCR 뒤 줄 다시 잇기·번호 줄 바로잡기, TrueType 깨진 글꼴 사설 영역 글자는 아이콘 아님, 못 읽은 줄 앞 번호 남기기, 엉터리 OCR 조각 원문 (0041 SKF LAGD, 0057 SKF 목차) / 99: 숨은 OCR 글자층 + 윤곽선·조각 그림 쪽을 스캔 쪽으로(겹침 방지), 1비트 그림은 사진 아님, OCR 표 행·단위 칸·바닥글 로고 원문, 흰 상자에 가려진 줄, 흐름도 상자 문장 잇기 (0041) / 98: 카탈로그 쪽 BOM(부품목록 표)은 원문 유지, 표 밖 머리글 줄(Nº|Part|Material) 부품·재질 목록 원문, 영·한 병기 문서(원문 한글·짝 영어) 원문 유지 / 97: 쪽 위에서 아래로 이어지는 표의 반복 머리글은 머리말로 보지 않음(부품 목록 머리글만 한글) / 96: 용어집 쪽 인증서 오판 수정, 명판 그림 원문 유지, 겹쳐 그린 중복 글 제거, 거꾸로 그린 줄 순서 바로잡기, 색인 항목 줄마다 분리, 반반 갈린 데이터시트 묶음 번역(Page 4 I 6) (KSB 0045) / 95: 빼기 기호(−) 글머리표 인식 (항목 첫 줄만 따로 떨어져 4pt 로 줄던 문제), 괘선 없는 고장 조치표(보이지 않는 흰 상자·글 밑줄을 괘선으로 보지 않음, 칸 폭은 글 폭, 가짜 열 조각 제거, 약어·절 번호 참조 잇기) / 94: 카탈로그 범위는 문구 쪽과 그 사이만, 깨진 글꼴 칸이 섞인 표는 표 전체 원문 / 93: 제조사 카탈로그 쪽 번역(밸브·부품 데이터시트), 기호 글꼴 글자 모양으로 바로잡기(≤ ≥ < > ° • ■ –), 문장 속 도형 기호(Δ), 붙은 글머리표, 굵은 머리글 아래 값 칸 분리 / 92: 윤곽선 글자 목차를 줄마다 나누고 빠진 줄 다시 읽기 / 91: 같은 장 다수결로 부품목록·도면 쪽을 번역하지 않음 / 90: 점선 없이 'Page NN' 로 쪽 번호를 적은 목차도 목차 쪽, 괘선 없는 표의 외국어 열 / 89: 병기 판단을 낱말 빈도 사전으로(핀란드어·스웨덴어 등), 언어가 바뀌는 줄은 문구를 끊음 / 88: Fahrenheit 는 독일어 근거 아님 / 87: 글자 상자가 엉터리인 Type3 글꼴 바로잡기, 글자깨짐 쪽 줄 조각 잇기 / 86: 병기 문서는 영어만 번역(독일어·북유럽어·동유럽어·키릴 문자 판단, 외국어 전용 쪽도 원문 유지) / 85: 양쪽 정렬 3낱말 가운데 줄 / 84: 각주 번호(*2)) 줄은 글머리 항목 / 83: 본문이 통째로 그림인 쪽은 그림 OCR 글도 쪽 범위 판단에 포함 / 82: 목차 밑줄 제목 번역, 각주 목록 통일 / 81: 그림·표 제목+작업 단계가 있는 도면 판정 쪽은 매뉴얼 본문으로 번역 / 80: 쪼개진 외국어 낱말은 이웃 문구를 따름 / 79: 표 그림 칸 다시 읽기 결과 검증(엉터리면 칸 원문 유지) / 78: 영어/이탈리아어 병기 매뉴얼의 외국어 원문 유지, 엉터리 OCR 표 그림 원본 유지, 오인식 수치 문장 원문 / 77: 위치 번호 열 부품 목록, 카탈로그 데이터시트 설명문 기준 / 76: 보일러 정비 매뉴얼(그림 OCR 라벨 제외 판단, 도면 그림 라벨 원문, 문서 번호 줄, 오른쪽 정렬 오판) / 75·74·73: 0009 검토(품번 열 목록, 표의 새 행, 같은 값 반복, 쉼표 줄) / 72·71·70: 최종 검토(2줄 간격 문단, 약어 줄끝, 윤곽선 전용 쪽, 괘선 없는 부품목록, 가운데 상자 글) / 69~64: 그래프 쪽·CAD 표제란 쪽 원문(설명 문장만 번역), 리스트 키워드, 괘선 기반 표 찾기 / 63: 화면 캡처 판단을 문서 낱말 기준으로 / 62: 프로그램 화면 캡처 OCR 제외 / 61: 같은 머리말 장 다수결, 기술 데이터 쪽 절 제목·표 칸 문장 기준 / 60·59: 글자별 줄 잇기 조건 보완 / 59: 글자별 줄 잇기 조건 보완 / 58: a- 목록 기호, 카탈로그 데이터시트, 표 옆 그림 선, 번호 뒤 내어쓰기 / 57: 글자별 줄 잇기, 수량+품번 부품목록 원문, Medium 굵기, 대문자 제목 분리 / 56: 오른쪽 정렬 덩어리, 목차 pag., 크기는 글자로 / 55: about·every 로 끝난 줄 잇기 / 54: 텍스트층과 같은 그림 OCR 글 제외, 줄표 목차 / 53: 그림 속 문단은 숫자 조각으로 쪼개지 않음 / 52: 여러 표가 한 표로 잡힌 경우 반복 머리글 번역, 두 줄 머리말 띠, 위치 번호 / 51: 가운데 맞춘 상자 글 잇기, 긴 빈칸 나누기, 장 항목 목록 쪽, 양식 데이터시트 칸 / 50: 매뉴얼 그림 쪽 범례·문단 기준, 하위 문서 표지 / 49: 적합성 선언서 제목·문장 번역, 데이터시트 값 칸, 쉼표로 끝난 줄 / 48: 윤곽선 글자 굵기(획 두께) / 47·46: RKSJ 단위 기호 / 45·44: 가려진 글자 제외 / 43·42: 본문 글꼴과 같은 색 글자는 검토 의견 아님 / 41: 굵기는 글자·숫자로 / 40·39: 어긋난 행 경계·짧은 범례 기호 / 38: 가로선 표 마지막 열 넓히기 / 37: 인증서·성적서 통째 제외 / 36: 칸 안 문장 많은 매뉴얼 쪽 / 35·34·33·32: 연결어로 끝난 범례 줄 잇기 / 31: 'Page k of N' 하위 문서 다수결 / 30: 검토 마크업 글자 일치로만 제외 / 29·28·27: 하위 문서 다수결·값 줄 분리·연결어 이어짐 / 26: 평면화 검토 마크업 번역 제외 / 25: 번호 항목은 오른쪽/가운데 정렬로 보지 않음 / 24: 줄표는 글머리표 붙이기 제외 / 23·22: 같은 양식 수치표 통일 / 22: 같은 양식 수치표 통일 / 21: 독일식 도면 표제란 / 20: 장 번호·그림/표 번호 줄 / 19: 부록 표지·그림 배선도 쪽, A3 문서 목록 / 18: 문장 속 네모 번호 → ①② / 17: 외곽선 굵은 글씨 / 16: U+2010 줄끝 하이픈·글머리 항목 대문자 이어짐 / 15: 따로 저장된 글머리표 줄 붙이기 / 14·13: 3줄 번호 항목·앞머리만 굵은 문장 / 12: 여백 항목 이름 분리·기호 라벨 / 11·10: 양식 칸 이름·하위 문서 통일 / 9: Wingdings 라틴 코드 변환 / 8: 그림 숫자 칸 글자만 번역 / 7: 그림 칸 합치기·한 낱말 / 6: 표·문서 그림 OCR / 2: 윤곽선 OCR / 3: 인코딩 깨짐·데이터시트 보정·수치표 70% / 4: 로고 제외 / 5: 데이터시트 표 안 설명문
 
 
 def _units_cache_key(cfg: Config, fhash: str, ocr, ocr_ok: bool, skip_pages=None):
@@ -9740,6 +10128,18 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 # 원본 줄 상자를 함께 넘긴다: 쪽 전체 OCR 이 건너뛴 표 칸 줄만 잘라 다시 읽는다 (STG 0008-0010 Franke)
                 hint_lines = [tuple(ln[:4]) for u in units for ln in (u.lines or [tuple(u.rect)])]
                 jobs.append((pno, "words", fitz.Rect(page.rect), hint_lines))
+                # 글 상자가 든 그림(Franke 사이펀 그림의 설명 상자 'oil drain from oil mist separator /
+                # Ölrücklauf vom Ölnebelabscheider'): 쪽 OCR 은 PDF 글줄에 속하지 않는 그림 속 낱말을 버린다
+                # → 보통 쪽처럼 흰 배경 그림만 따로 OCR 해 영어 줄은 번역, 독일어 줄은 병기 규칙으로 원문 (사용자 지시)
+                try:
+                    gwords = [fitz.Rect(w[:4]) for w in page.get_text("words")]
+                    for r in text_image_regions(page):
+                        if figure_id_tag(page, r):
+                            continue
+                        textimg_jobs.add(len(jobs))
+                        jobs.append((pno, "page", r, [tuple(w) for w in gwords if w.intersects(r)]))
+                except Exception as e:  # noqa: BLE001
+                    print(f"  ! p.{pno + 1} 표 그림 검출 실패: {e}", file=sys.stderr)
             else:
                 for u in units:
                     u.scope_keep = "글자깨짐 페이지 - OCR(Tesseract) 필요"
@@ -9924,6 +10324,10 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                     u.text = clean_ocr_image_text(u.text)
                     if not u.text:
                         continue
+                    if ocr_non_english(u.text):
+                        # 그림 속 독일어 줄: OCR 이 움라우트를 못 읽어('Ölrücklauf vom' → 'Olriicklauf vorn') 언어 판단을
+                        # 빠져나간다 → 영어 사전 낱말이 거의 없는 줄은 병기 외국어로 보고 원문 (Franke 사이펀 그림 설명 상자)
+                        u.scope_keep = "병기: 영어 외 언어(그림 속 글) → 원문 유지"
                     img_units.append(u)
                 per_page.setdefault(pno, []).append(u)
         for pno in {j[0] for j in (jobs[k] for k in outline_jobs)}:
@@ -10174,7 +10578,8 @@ def prepare_units(doc, cfg: Config, protector: Protector, overrides: dict[str, s
                 u.scope_keep = why
             elif cfg.scope != "om" and not ALL_SCOPE_KEEP_RE.match(u.scope_keep or ""):
                 u.scope_keep = ""  # 전부 번역: 내용 판단 원문 유지(도면 라벨·수치표·그래프 등)는 풀고, 병기·BOM·Tag 열·안전 사유만 남긴다
-            if not u.scope_keep and not u.ocr and is_garbled_text(u.text):
+            if not u.scope_keep and not u.ocr and (is_garbled_text(u.text) or any(
+                    sp.get("_cid_undecoded") for ln in (u.segs or []) for sp in ln.get("spans", []))):
                 # 글자 코드표가 깨진 글꼴: 화면엔 정상이지만 추출하면 'ĂƌďŽŶ' 같은 문자 → 다시 그리면 깨진 글자가
                 # 그대로 찍힌다. 손대지 않으면 원본 글꼴로 정상 표시되므로 원문 유지
                 u.scope_keep = "글자 인코딩 깨짐(원본 글꼴) → 원문 유지"

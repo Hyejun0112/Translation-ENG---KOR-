@@ -492,7 +492,23 @@ def untranslated_sentence(src: str, ko: str) -> bool:
         return False
     if _is_foreign(TOKEN_RE.sub(" ", src or "")):
         return False  # 영어가 아닌 글(병기 매뉴얼의 독일어 단 등)은 원문 그대로 돌려받는 게 맞다
-    return len(re.findall(r"\b[a-z]{3,}\b", re.sub(r"\[\[K\d+\]\]", " ", src))) >= 3
+    bare = re.sub(r"\[\[K\d+\]\]", " ", src)
+    if len(re.findall(r"\b[a-z]{3,}\b", bare)) >= 3:
+        return True
+    # 흔한 영어 낱말 한두 개('weekly', 'monthly', 'as required')가 그대로 돌아온 것도 번역 안 된 것
+    # (STG 0008-0010 Franke 정비 주기 표: 'monthly' 는 '매월', 'weekly' 는 영어 그대로 → 같은 표 안 통일성 깨짐)
+    # 회사·제품 이름·약어(대문자, 사전 빈도 낮은 낱말)는 해당 없음
+    ws = re.findall(r"[A-Za-z]+", bare)
+    if 1 <= len(ws) <= 2 and not re.sub(r"[A-Za-z\s.,:;()/-]", "", bare).strip() and normalize_ws(bare) == normalize_ws(ko):
+        d = _lang_dict()
+        if d:
+            en = d["words"]["en"]
+            return all(len(w) >= 4 and re.fullmatch(r"[A-Za-z][a-z]+", w) and en.get(w.lower(), 0) >= 40 for w in ws)
+    return False
+
+
+def normalize_ws(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
 
 
 def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cfg: Config,
