@@ -321,7 +321,7 @@ def output_paths(src: Path) -> tuple[Path, Path]:
 
 
 # 레이아웃 코드가 바뀌면 이 값을 올린다 → 예전에 만든 결과도 자동으로 다시 만든다
-LAYOUT_VERSION = "2026-12-16k"
+LAYOUT_VERSION = "2026-12-17a"
 
 def _glossary_in_compound(text: str, en: str) -> bool:
     """용어가 모두 복합어 안에만 쓰였으면 용어집 번역이 안 들어간 게 맞다 → GLOSSARY_MISS 경고하지 않는다.
@@ -715,7 +715,9 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     if doc_terms:
         save_doc_glossary(src, doc_terms)
 
-    flagged = sum(1 for u in units if u.notes and u.status != "SCOPE_KEEP")
+    # (글자 크기만 맞춘 안내 비고 '… 글자 크기 통일 (… 원문 그대로 다시 씀)' 은 검토할 일이 아니라 세지 않는다)
+    flagged = sum(1 for u in units if u.status != "SCOPE_KEEP"
+                  and any("글자 크기 통일" not in n for n in u.notes))
     print(f"  ✔ 완료 {time.time() - t0:.0f}초 | 번역 {cnt['TRANSLATED'] + cnt['OVERRIDE']} | "
           f"원문유지 {cnt['KEEP'] + cnt['SCOPE_KEEP']} | 실패 {cnt['FAILED']} | 검토필요 {flagged}")
     print(f"    → {dst.name}")
