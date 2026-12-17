@@ -316,6 +316,16 @@ _NEUTRAL = {
     "pdf", "ok", "ex", "led", "pc", "pcs", "st", "ca", "approx", "aisi", "din", "iso", "en",
     "atex", "ip", "pn", "dn", "psi", "kv", "cv", "bar", "rpm", "hz", "vac", "vdc", "ac", "dc", "lcd", "plc", "usb",
     "tel", "fax", "resp", "techn", "usgph", "gph", "gpm", "rev", "ed", "art", "mod",
+    # 압력 단위·재료 등급·원소 기호·줄임말: 'Air in Nm³/h (0°C; 1,013 bara)' 의 'bara'(절대압)가 스웨덴어 'bara'(오직)로,
+    # 재료 코드 'SA479 Gr.316 Ti' 가 이탈리아어로 읽혀 표 머리·재료 칸이 원문으로 남던 문제 (ARI 안전밸브 기술자료)
+    "bara", "barg", "psia", "psig", "gr", "ti", "incl", "fig", "figs", "sp",
+}
+# 플랜트·밸브 영어 기술 낱말: 철자가 같은 외국어 낱말('lever' 스웨덴어 '산다', 'vent' 프랑스어 '바람',
+# 'positioner' 스웨덴어 복수형)보다 영어로 본다 → 영어 매뉴얼 표의 'Lever, open' 이 외국어로 원문 유지되던 문제
+_EN_TECH = {
+    "lever", "levers", "vent", "vents", "bonnet", "bonnets", "positioner", "positioners", "gland", "glands",
+    "stem", "stems", "stud", "studs", "nut", "nuts", "piston", "pistons", "rotor", "rotors", "stator", "stators",
+    "damper", "dampers", "orifice", "orifices", "graphite", "gastight", "handwheel", "disk", "disks", "fan", "fans",
 }
 _LETTERS_RE = re.compile(rf"(?<![0-9{_W}])[{_W}]+(?![0-9{_W}])")  # 숫자에 붙은 글자('0xE8', 'H2O')는 빼고
 _URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+\.\w+|\b\S+\.(?:com|fi|se|de|it|fr|es|net|org)\b")
@@ -335,6 +345,8 @@ def _word_cached(w: str, cap: bool) -> tuple[float, str, bool]:
             fl, f = lg, z
     if w in _NEUTRAL:
         return 0.0, "", True
+    if w in _EN_TECH:
+        return 1.5, "", True
     if e or f:
         diff = e - f
         if e >= 3.8:
