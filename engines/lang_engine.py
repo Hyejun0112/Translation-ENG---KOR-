@@ -190,9 +190,25 @@ def _en_known(w: str) -> bool:
     return bool(d) and d["words"]["en"].get(w.lower(), 0) >= 30
 
 
+def _en_compound(w: str) -> bool:
+    """영어 낱말 둘을 붙여 쓴 낱말 ('Flangeholes' = flange + holes, KR_OM ARI 데이터시트 표 머리글): 두 조각 모두
+    4글자 이상의 흔한 영어 낱말이고 다른 나라 말보다 영어로 더 흔할 때 ('Kegelstange' 는 독일어 쪽이 흔해 아님)."""
+    d = _load()
+    low = w.lower()
+    if not d or len(low) < 8 or not low.isalpha():
+        return False
+
+    def en_part(x: str) -> bool:
+        en = d["words"]["en"].get(x, 0)
+        fo = max((d["words"][l].get(x, 0) for l in d["words"] if l != "en"), default=0)
+        return en >= 25 and en >= fo
+
+    return any(en_part(low[:k]) and en_part(low[k:]) for k in range(4, len(low) - 3))
+
+
 def _all_en_known(seg: str) -> bool:
     ws = [w for w in WORD_RE.findall(seg) if len(w) >= 3]
-    return bool(ws) and all(_en_known(w) for w in ws)
+    return bool(ws) and all(_en_known(w) or _en_compound(w) for w in ws)
 
 
 def _en_piece(seg: str) -> bool:
