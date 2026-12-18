@@ -1032,6 +1032,15 @@ NUM_HDR_RE = re.compile(r"(?i)^(?:n[º°o]\.?|pos(?:ition)?\.?|item|it\.?|nr\.?|
 
 
 PARTS_NO_HDR_RE = re.compile(r"(?i)^(?:parts?\s*(?:n[°o]\.?|number|nr\.?|#)|p/n)$")
+# 재질 열 대신 쓰는 머리글: 예비품 표시 열('Sp.p.')·형식별 재질 열('Fig. 12.901/902/911/912')
+# (STG 0008-0010 p.1644 ARI 'Parts' 표 'Pos. | Sp.p. | Description | Fig. …' - 윤곽선 표라 재질 머리글이 없어 번역됐다)
+SPARE_HDR_RE = re.compile(r"(?i)^(?:sp\.?\s?p\.?|spare\s*parts?|wear(?:ing)?\s*parts?|fig\.?\s*\d[\d.,/ ]*)$")
+
+
+def _is_hdr_word(t: str) -> bool:
+    t = re.sub(r"[:\s]+$", "", (t or "").strip())
+    return any(R.match(t) for R in (NUM_HDR_RE, QTY_HDR_RE, PARTNO_HDR_RE, PART_HDR_RE, MAT_HDR_RE, PARTS_NO_HDR_RE,
+                                     SPARE_HDR_RE))
 
 
 def mark_header_parts_lists(units: list[Unit]) -> int:
@@ -1052,17 +1061,25 @@ def mark_header_parts_lists(units: list[Unit]) -> int:
         # 2단 머리글('Material' 아래 'Type 1-T | Type 1-G', 'Parts no.' 아래 'AS2000 | AS3000'):
         # 두 줄에 걸쳐 가운데 놓인 'No.'·'Description' 과 윗줄 머리글은 기준선이 어긋난다 → 세로로 겹치면 같은 머리글 줄
         # (0009 SMC AS 시리즈 p.131 첫 부품표, 스캔 밸브 카탈로그 p.430 패킹 부품표)
+        # (세로로 겹치지 않고 여유 범위에만 걸친 조각은 머리글 낱말일 때만: 행 간격이 좁은 표에서 첫 행
+        #  'Body | EN-GJL-250 …' 까지 머리글 줄로 들어가 칸 수 8개를 넘겨 BOM 판단이 빠졌다 - STG p.1644 ARI 부품 표)
         row += [o for o in txt if o not in row and o.rect.y0 < h.rect.y1 + 0.3 * sz and o.rect.y1 > h.rect.y0 - 0.3 * sz
-                and abs(o.rect.height - h.rect.height) < 0.8 * sz]
+                and abs(o.rect.height - h.rect.height) < 0.8 * sz
+                and (min(o.rect.y1, h.rect.y1) - max(o.rect.y0, h.rect.y0) > 0.25 * min(o.rect.height, h.rect.height)
+                     or _is_hdr_word(o.text))]
         heads = [re.sub(r"[:\s]+$", "", o.text.strip()) for o in row]
         if not (any(NUM_HDR_RE.match(t) or QTY_HDR_RE.match(t) or PARTNO_HDR_RE.match(t) for t in heads)
                 and any(PART_HDR_RE.match(t) for t in heads)
-                and any(MAT_HDR_RE.match(t) or PARTS_NO_HDR_RE.match(t) for t in heads)) or len(row) > 8:
+                and any(MAT_HDR_RE.match(t) or PARTS_NO_HDR_RE.match(t) or SPARE_HDR_RE.match(t) for t in heads)) \
+                or len(row) > 8:
             continue
         if h.ocr:  # 스캔 글자 크기는 칸마다 들쭉날쭉(6~10pt) → 머리글 줄에서 가장 큰 크기 기준으로 행을 찾는다
             sz = max([sz] + [o.size or 0.0 for o in row])
         x0 = min(o.rect.x0 for o in row) - 3 * sz
         x1 = max(o.rect.x1 for o in row) + 6 * sz
+        # 마지막 열 머리글이 짧으면('Material') 칸 안 긴 값 줄('SA240 / SA479 TP 316 Ti (ANSI equiv.)')이 범위를
+        # 넘어 그 줄만 번역됐다 → 머리글 칸(표 칸)의 오른쪽 끝까지 (ARI 데이터시트)
+        x1 = max([x1] + [o.cell.x1 + 1 for o in row if getattr(o, "cell", None) is not None])
         hit = list(row)
         y = max(o.rect.y1 for o in row)
         pitch = None
@@ -1087,8 +1104,12 @@ def mark_header_parts_lists(units: list[Unit]) -> int:
             hit += line
             # (스캔 쪽: 두 행의 번호 '2 3' 이 한 조각으로 읽혀 세로로 긴 조각은 행 끝 계산에서 뺀다 - 사이 행을 건너뛰던 문제)
             y = max((o.rect.y1 for o in line if o.rect.height <= 1.8 * sz), default=max(o.rect.y1 for o in line))
-        if len(hit) - len(row) < 4:
-            continue  # 행이 거의 없으면 목록이 아님 (본문의 '재질' 문장 등)
+        # 행이 거의 없으면 목록이 아님 (본문의 '재질' 문장 등). 단 번호·이름·재질 머리글이 다 있으면 한두 행짜리 표도
+        # 부품 표 (같은 쪽 큰 부품 표는 원문인데 'Pos. | Description | Material' 1~2행 표만 번역돼 통일성이 깨졌다 - ARI)
+        strong = (any(NUM_HDR_RE.match(t) for t in heads) and any(PART_HDR_RE.match(t) for t in heads)
+                  and any(MAT_HDR_RE.match(t) for t in heads))
+        if len(hit) - len(row) < (1 if strong else 4):
+            continue
         for o in hit:
             done.add(id(o))
             if not o.scope_keep:
