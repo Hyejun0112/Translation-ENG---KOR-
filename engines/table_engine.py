@@ -1097,6 +1097,11 @@ def mark_header_parts_lists(units: list[Unit]) -> int:
             if any(PART_HDR_RE.match(re.sub(r"[:\s]+$", "", o.text.strip())) for o in line) and \
                     any(NUM_HDR_RE.match(re.sub(r"[:\s]+$", "", o.text.strip())) for o in line):
                 break  # 다음 표의 머리글 줄 → 그 머리글 기준으로 따로 (머리글 칸이 가로 범위 밖으로 빠지지 않게)
+            if any(re.match(r"^(?:\d\)|\*{1,3})\s*[A-Za-z]", o.text.strip())
+                   or re.match(r"(?i)^(?:special[\s-]*)?(?:DN|NPS)\s*(?:\d|/|$)", o.text.strip()) for o in line):
+                # 표 아래 각주('2) Special coating')·다음 치수 표 머리줄('DN1 / DN2', 'Special-DN') → 부품 표 끝.
+                # 범위가 아래 스프링 범위 표 머리줄('Spring ranges: Standard design')까지 번져 원문으로 남았다 (STG p.1644)
+                break
             gap = top - y
             if pitch is not None and gap > pitch + 1.2 * sz:
                 break

@@ -103,6 +103,8 @@ OM_Translator.pyw 더블클릭 → API 키 저장(처음 한 번) → [PDF 추�
   - 윤곽선(벡터) 글자 표도 BOM 판단: 'Pos. | Sp.p. | Description | Fig. …' 부품 표, 'Pos. | Description | Material' 1~2행 표도 원문 (STG 1644 ARI)
   - 표 칸 안의 세로 라벨('Full lift safety valve Fig. …')은 원문 그대로, 가로 OCR 에서는 지우고 읽는다 (옆 칸 값과 엉터리로 붙지 않게)
     오른쪽 괘선 대신 바로 옆에 행 값이 줄지어 있는 첫 열 세로 라벨도 원문 (STG 1646 용량 표). 색 띠 머리줄과 첫 행은 따로 읽는다 (STG 1644)
+    세로 라벨이 옆 칸 글과 한 가로 글자 영역에 통째로 들어가 있어도 세로 줄로 찾는다 (STG 1662 'Standard safety valve Fig. 921/923')
+  - 부품 표(BOM) 원문 범위는 표 아래 각주('2) Special coating')·다음 치수 표 머리줄('DN1 / DN2', 'Special-DN')에서 끝난다 (STG 1644 스프링 범위 표 머리줄이 원문으로 남던 문제)
   - 규격 번호 뒤 'Part 1'·'Teil 2'·'Sheet 3' 은 규격 이름의 일부로 원문 ('DIN ISO 228 Part 1' → '부품 1' 오역 방지)
   - 번호 열 머리글이 품번·주문 번호가 아닌 표('Datasheet' 문서 번호 - Bently Nevada)는 부품목록으로 보지 않는다 (STG 2307쪽)
 - **최종검사 '같은 양식 쪽 번역 통일'** (2026-12-15 사용자 요청, 0041 문서 목록 4쪽 원문 / 5쪽 번역):
