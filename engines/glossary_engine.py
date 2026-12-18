@@ -50,7 +50,8 @@ DEFAULT_KEEP_PATTERNS = [
     r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b",
     # 규격/표준 번호: ASME B31.1, API 610, ISO 9001, EN 10204 ...
     r"\b(?:ASME|ASTM|ANSI|API|ISO|IEC|IEEE|NFPA|AWS|NEMA|JIS|DIN|KEPIC|KS|EN|BS|UL|IP)"
-    r"\s?(?:[A-Z]{1,3}[\s\-]?)?\d[\w.\-/]*(?::\d{4})?",
+    # ('DIN ISO 228 Part 1' 의 'Part 1' 은 규격의 부 번호 - '부품 1' 로 번역됐다, STG p.1667 ARI)
+    r"\s?(?:[A-Z]{1,3}[\s\-]?)?\d[\w.\-/]*(?::\d{4})?(?:\s(?:Part|Teil|Sheet)\s?\d+)?",
     r"\b(?:ASME|ASTM|ANSI|API|ISO|IEC|IEEE|NFPA|AWS|NEMA|JIS|DIN|KEPIC)\b",
     # 도면/문서 Revision
     r"\bRev(?:ision)?\.?\s?[A-Z0-9]{1,3}\b",
