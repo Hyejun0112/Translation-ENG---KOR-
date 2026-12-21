@@ -232,6 +232,17 @@ def _par_en_pieces(segs: list[str]) -> set[int]:
         known = [i for i, x in enumerate(segs) if _all_en_known(x) and re.search(r"[A-Za-z]{4,}", x)]
         if known and len(known) < len(segs):
             idx = set(known)
+    if not idx and len(segs) == 2:
+        # 두 나라 말을 나란히 쓴 칸('Toleranz | Tolerance ± 0,2 bar', 'Verstellbarkeit | Adjustability' - LAYHER 압력
+        # 스위치 독·영 데이터시트): 한쪽이 뚜렷한 외국어(영어 근거 없음)이고 다른 쪽에 외국어 근거가 없으면 그쪽이 영어.
+        # 'tolerance'·'cone' 은 다른 나라 말과 철자가 같아 영어 점수가 약해 칸 전체가 독일어로 원문 유지됐다 (STG 0008-0010 1537·1538쪽)
+        st = [line_lang(x) for x in segs]
+        for i in (0, 1):
+            j = 1 - i
+            ws_i = re.findall(r"[A-Za-z]{4,}", segs[i])
+            if (st[j][2] == 0 and st[j][1] >= 0.75 and st[i][3] == 0 and ws_i
+                    and (st[i][0] > 0 or all(word_lang(w.lower())[0] > 0 for w in ws_i))):  # ('Adjustability': 사전에 없음)
+                idx = {i}
     return idx
 _SEG_SPLIT_RE = re.compile(r"\s+[/|]\s+|\s*;\s*|(?<=[.!?:])\s+")
 
@@ -330,6 +341,8 @@ _EN_TECH = {
     "spacer", "spacers", "hose", "hoses", "skid", "skids", "vane", "vanes", "adapter", "adapters",
     # 도장 사양 '30-40 um primer' 의 primer(스페인어 '첫째')가 외국어로 보여 원문 유지 (STG 0008-0010 1365쪽)
     "primer", "primers",
+    # Danfoss 'Interval timer' 의 timer(덴마크어·노르웨이어 '시간')가 외국어로 보여 원문 유지 (STG 0008-0010 1562쪽)
+    "timer", "timers",
 }
 _LETTERS_RE = re.compile(rf"(?<![0-9{_W}])[{_W}]+(?![0-9{_W}])")  # 숫자에 붙은 글자('0xE8', 'H2O')는 빼고
 _URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+\.\w+|\b\S+\.(?:com|fi|se|de|it|fr|es|net|org)\b")

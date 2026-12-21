@@ -39,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover
     pytesseract = None  # type: ignore
 
-OCR_VERSION = "29"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
+OCR_VERSION = "30"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
 
 DEFAULT_BULLET_RE = re.compile(
     r"^\s*(?:\*{1,3}\d{1,2}\)|[•●▪■◦○‣·*\-–—]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\d+(?:\.\d+)+\.?)\s+"
@@ -550,6 +550,8 @@ LABEL_RE = re.compile(r"^\(?\d{1,2}[.)]$|^\(?[A-Za-z][.)]$")  # '1.' '(2)' 'a)' 
 
 
 FOOTNOTE_MARK_RE = re.compile(r"\*{1,3}\d{1,2}[)\]}]{0,2}")
+TOC_PAGE_NO_RE = re.compile(r"\d{1,2}-\d{1,3}")             # 목차 쪽 번호 '2-2' '4-12'
+TOC_SECTION_NO_RE = re.compile(r"\d{1,2}(?:\.\d{1,2}){1,3}\.?")  # 절 번호 '7.1' '7.1.1.'
 
 
 def is_junk_marker(t: str, conf: float = 100.0, nxt: str = "") -> bool:
@@ -622,8 +624,18 @@ def words_to_lines(words: list[Word], gap_factor: float) -> list[Line]:
                 marker = True
             else:
                 break
-        if ws:  # 글머리표/로고 조각을 떼어낸 뒤 남는 단어가 없으면 빈 줄을 만들지 않는다
-            out.append(Line(ws, marker))  # (빈 줄은 x0/y0에서 min() 빈 인자 오류를 낸다)
+        if not ws:  # 글머리표/로고 조각을 떼어낸 뒤 남는 단어가 없으면 빈 줄을 만들지 않는다
+            continue    # (빈 줄은 x0/y0에서 min() 빈 인자 오류를 낸다)
+        # 2단 목차: 왼쪽 단의 쪽 번호('2-2') 바로 뒤에 오른쪽 단의 절 번호('7.1')가 오면 다른 단이다
+        # (STG 0008-0010 1624쪽 ARI SAFE 표지 목차 '2-2 7.1 Setting instructions 2-2' 로 묶여 번역되던 문제)
+        cut = 0
+        for i in range(1, len(ws)):
+            a, b = ws[i - 1], ws[i]
+            if (TOC_PAGE_NO_RE.fullmatch(a.text) and TOC_SECTION_NO_RE.fullmatch(b.text)
+                    and b.x0 - a.x1 >= 0.6 * max(a.h, b.h, 1.0)):
+                out.append(Line(ws[cut:i], marker if cut == 0 else False))
+                cut = i
+        out.append(Line(ws[cut:], marker if cut == 0 else False))
     return out
 
 
