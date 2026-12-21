@@ -513,6 +513,10 @@ def language_switch(a: str, b: str) -> bool:
     병기 문서에서 핀란드어 줄과 영어 줄이 한 문단으로 묶이면 외국어까지 함께 번역된다 → 문단을 끊는다."""
     if not _load():
         return False
+    ma, mb = re.search(r"([A-Za-z]{2,})-\s*$", a or ""), re.match(r"\s*([a-z]{2,})", b or "")
+    if ma and mb and _en_known(ma.group(1) + mb.group(1)):
+        return False  # 줄 끝 하이픈으로 나뉜 영어 낱말('… clean it if neces-' / 'sary.' 의 'sary' 가 폴란드어로 보여
+        #               목록 항목 끝 조각이 따로 떨어졌다 - STG 0008-0010 1150쪽)
     ea, fa, _, _, _ = line_lang(a)
     eb, fb, _, _, _ = line_lang(b)
     a_fo = fa >= 0.9 and ea <= 0.3 * fa
@@ -623,7 +627,9 @@ def foreign_words(src: str) -> list[str]:
                 continue  # 영어 줄 속의 영어 낱말이 프랑스어 낱말과 철자만 같음 ('NEXT DISPOSITION', 'PRESSURE LIMITER',
                 #           'GENERATOR EXCITER', 'oil absorber' - STG 0008-0009 병기 확인 58건 오탐)
             out.append(w)
-    if en_line and not seg_fo and len(out) == 1 and not _DIACRITIC_RE.search(out[0]):
+    if ((en_line or (l_nen >= 4 and line_lang(src)[3] <= 1)) and not seg_fo and len(out) == 1
+            and not _DIACRITIC_RE.search(out[0])):
         return []  # 영어 문장 속 낱말 하나만 외국어처럼 보임('See accordant protocol.'): 영어 문장의 드문 낱말
+        #            ('Volatile solvents such as benzine, …' 의 benzine 은 네덜란드어 사전에만 있다 - STG 0008-0010 1279쪽)
     return out
 

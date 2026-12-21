@@ -531,8 +531,17 @@ def _join_thousands(t: str) -> str:
     return _THOUSANDS_SP_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f\u2009]", "", m.group(0)), t)
 
 
+# 방폭 표시(ATEX/IECEx) 코드: 'I M2', 'II 2G', 'Ex h', 'IIC'·'IIIC'(가스·분진 그룹), 'Gb'·'Db'·'Mb'(기기 보호 등급),
+# 'T6'(온도 등급), 주위 온도 'Ta ≤ +60 °C' - 번역할 낱말이 아니다. 줄마다 번역되거나('II' → 엉뚱한 낱말)
+# 외국어로 보여 원문 유지되는 등 처리가 제각각이던 문제 (STG 0008-0010 955쪽 KTR ROTEX 방폭 표시)
+ATEX_MARK_RE = re.compile(
+    r"\b(?:Ex\s+(?:h|d|e|ia|ib|ic|ma|mb|mc|nA|nC|nR|p|px|py|pz|q|o|s|t|ta|tb|tc)\b|I{1,3}\s+M[12]\b|"
+    r"I{1,3}\s*\(?[1-3]\s*[GD]\)?|I{1,3}[ABC]?\b|M[12]\b|[1-3][GD]\b|[GD][abc]\b|M[ab]\b|T[1-6]\b|"
+    r"Ta(?=\s*[≤<≥>])|(?<=[≤<≥>]\s)Ta\b)")
+
+
 def needs_translation(ptxt: str) -> bool:
-    rem = TOKEN_RE.sub(" ", ptxt)
+    rem = ATEX_MARK_RE.sub(" ", TOKEN_RE.sub(" ", ptxt))
     if re.search(r"[가-힣]", rem) and not re.search(r"[A-Za-z]{3,}", rem):
         return False
     return bool(re.search(r"[A-Za-z]{2,}", rem))
