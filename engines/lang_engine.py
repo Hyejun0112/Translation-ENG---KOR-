@@ -328,6 +328,8 @@ _EN_TECH = {
     "damper", "dampers", "orifice", "orifices", "graphite", "gastight", "handwheel", "disk", "disks", "fan", "fans",
     # 커플링 'DKM spacer' 의 spacer(폴란드어 '산책')가 외국어로 보여 원문 유지됐다 (STG 0008-0010 938쪽)
     "spacer", "spacers", "hose", "hoses", "skid", "skids", "vane", "vanes", "adapter", "adapters",
+    # 도장 사양 '30-40 um primer' 의 primer(스페인어 '첫째')가 외국어로 보여 원문 유지 (STG 0008-0010 1365쪽)
+    "primer", "primers",
 }
 _LETTERS_RE = re.compile(rf"(?<![0-9{_W}])[{_W}]+(?![0-9{_W}])")  # 숫자에 붙은 글자('0xE8', 'H2O')는 빼고
 _URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+\.\w+|\b\S+\.(?:com|fi|se|de|it|fr|es|net|org)\b")
@@ -483,6 +485,9 @@ def _lang_score(text: str) -> tuple[int, int, int]:
     return n_en, n_fo, 0
 
 
+_EN_LABEL_RE = re.compile(r"\s*([A-Za-z][A-Za-z.]*(?: [A-Za-z.]+){0,2})\s*:\s+\S")
+
+
 def _is_foreign(text: str) -> Optional[bool]:
     """True: 영어가 아닌 글 / False: 영어(또는 영어가 섞인 글, 판단 근거 부족) / None: 판단할 낱말이 없음"""
     if not _load():
@@ -493,6 +498,10 @@ def _is_foreign(text: str) -> Optional[bool]:
     segs = [x for x in _PAR_SPLIT_RE.split(text or "") if x.strip()]
     if len(segs) >= 2 and _par_en_pieces(segs):
         return False  # 'Kv arvot | Kv Värden | Kv Value': 영어 조각이 있는 나란히 쓰기 → 영어 조각만 번역 (섞인 문구)
+    m_lab = _EN_LABEL_RE.match(text or "")
+    if m_lab and line_lang(m_lab.group(1))[0] > 0 and line_lang(m_lab.group(1))[1] == 0:
+        return False  # 영어 항목 이름 + 외국 회사명('Supplier: BOLL & KIRCH FILTERBAU'): 이름만 번역하는 섞인 문구
+        #               ('Supplier: VESCONTROL' 은 섞인 문구인데 독일어 회사명만 통째 원문 - STG 0008-0010 1371쪽)
     if fo >= 0.9 and fo > 1.5 * en:
         return True
     if en == 0 and fo >= 0.5:
