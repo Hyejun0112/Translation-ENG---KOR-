@@ -111,6 +111,11 @@ BULLET_RE = re.compile(
 
 
 LIGATURES = {"ﬁ": "fi", "ﬂ": "fl", "ﬀ": "ff", "ﬃ": "ffi", "ﬄ": "ffl"}
+# Word(Calibri)에서 PDF 로 바꿀 때 이음 글자 'ti'·'tt' 가 엉뚱한 글자 코드(Ɵ U+019F, Ʃ U+01A9)로 저장된 글:
+# 'classificaƟon', 'reproducƟon', 'permiƩed' → 번역기가 낱말을 못 알아본다 (STG 0008-0010 3쪽 기술 분류·저작권 문구)
+# 라틴 글자 사이에 있을 때만 바꾼다 (그리스 문자처럼 홀로 쓴 기호는 그대로)
+BROKEN_LIGATURE_RE = re.compile(r"(?<=[A-Za-z])([\u019f\u01a9])|([\u019f\u01a9])(?=[a-z])")
+_BROKEN_LIG = {"\u019f": "ti", "\u01a9": "tt"}
 # 줄 중간의 U+00AD: PDF 에 실제로 찍힌 글자이므로 글꼴이 그린 '보이는 하이픈'이다
 # (WinAnsi 0xAD = 하이픈 모양. 예: 모델 코드 'MTV-A5-AAA-A11-DN100-D20-B19' 가 전부 U+00AD 로 저장됨).
 # 지우면 'MTVA5AAAA11DN100D20B19' 처럼 코드가 바뀐다. 줄 끝의 U+00AD(낱말 끊김)는 join_hyphenated 에서 붙인다.
@@ -541,6 +546,8 @@ def clean_text(s: str) -> str:
     s = SOFT_HYPHEN_MID_RE.sub("-", s).replace("\u00ad", "")
     for a, b in LIGATURES.items():
         s = s.replace(a, b)
+    if "\u019f" in s or "\u01a9" in s:
+        s = BROKEN_LIGATURE_RE.sub(lambda m: _BROKEN_LIG[m.group(1) or m.group(2)], s)
     return re.sub(r"\s+", " ", s).strip()
 
 

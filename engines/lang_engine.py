@@ -326,6 +326,8 @@ _EN_TECH = {
     "lever", "levers", "vent", "vents", "bonnet", "bonnets", "positioner", "positioners", "gland", "glands",
     "stem", "stems", "stud", "studs", "nut", "nuts", "piston", "pistons", "rotor", "rotors", "stator", "stators",
     "damper", "dampers", "orifice", "orifices", "graphite", "gastight", "handwheel", "disk", "disks", "fan", "fans",
+    # 커플링 'DKM spacer' 의 spacer(폴란드어 '산책')가 외국어로 보여 원문 유지됐다 (STG 0008-0010 938쪽)
+    "spacer", "spacers", "hose", "hoses", "skid", "skids", "vane", "vanes", "adapter", "adapters",
 }
 _LETTERS_RE = re.compile(rf"(?<![0-9{_W}])[{_W}]+(?![0-9{_W}])")  # 숫자에 붙은 글자('0xE8', 'H2O')는 빼고
 _URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+\.\w+|\b\S+\.(?:com|fi|se|de|it|fr|es|net|org)\b")
@@ -362,7 +364,9 @@ def _word_cached(w: str, cap: bool) -> tuple[float, str, bool]:
             diff = max(diff, 1.0)  # 영어 사전에만 있는 낱말 (드문 낱말이라도 영어)
         if not e and f:
             diff = min(diff, -1.0)
-        if abs(diff) < 0.5:
+        if abs(diff) < 0.5 or (e >= 3.0 and -0.6 < diff < 0):
+            # (영어로도 꽤 쓰는 낱말이 외국어 쪽으로 조금만 앞서면 판단 근거가 못 된다: 절 제목 '2.1.7. Fixation'
+            #  - 영어 3.3 / 프랑스어 3.8 - 이 프랑스어로 보여 번역되지 않았다, STG 0008-0010 19·28쪽)
             return 0.0, fl, True
         return max(-3.0, min(3.0, diff)), fl, True
     if len(w) < 4 or not langs:
@@ -404,6 +408,9 @@ def sc_abbr_ok(text: str, m) -> bool:
     return not rest or not rest[:1].isupper() or m.start() > 0
 
 
+_HYPHEN_JOIN_RE = re.compile(r"\b([A-Za-z]{2,})-\s*([a-z]{2,})\b")
+
+
 @functools.lru_cache(maxsize=100000)
 def _line_cached(text: str) -> tuple[float, float, int, int, str]:
     en = fo = 0.0
@@ -411,6 +418,13 @@ def _line_cached(text: str) -> tuple[float, float, int, int, str]:
     votes: dict = {}
     text = _URL_RE.sub(" ", text)
     t2 = re.sub(r"[A-Za-z]+-\s*$", " ", text)  # 줄끝 하이픈 조각('Num-')은 빼고
+    # 줄바꿈 하이픈이 남은 낱말('tem-perature')은 이어 붙인 낱말이 사전에 있으면 붙여서 본다
+    # ('tem' 이 포르투갈어로 세져 'Min. – max. ambient tem-perature' 가 외국어로 원문 유지됐다 - STG 0008-0010 864쪽)
+    d = _load()
+    if d:
+        t2 = _HYPHEN_JOIN_RE.sub(
+                    lambda m: (m.group(1) + m.group(2)) if any(
+                        v.get((m.group(1) + m.group(2)).lower(), 0) for v in d["words"].values()) else m.group(0), t2)
     for mm in _LETTERS_RE.finditer(t2):
         r = mm.group(0)
         if len(r) <= 4 and r[:1].isupper() and t2[mm.end():mm.end() + 1] == "." and sc_abbr_ok(t2, mm):
@@ -577,8 +591,17 @@ def foreign_words(src: str) -> list[str]:
             if (s_ne == 0 and not ((en_line or not s_nf) and _all_en_known(seg))
                     and not (len(seg_ws) == 1 and s_nf <= 1 and _en_loan(seg_ws[0]))):  # 'Headquarter / Factory' (0009)
                 seg_fo.update(w for w in WORD_RE.findall(seg) if len(w) >= 2)  # 'Lkm St | Qty' 의 St 까지
+    # 줄바꿈 하이픈으로 잘린 영어 낱말의 조각('Identifica-tion' 의 'Identifica' 가 스페인어로 보임 - STG 0008-0010 905쪽)
+    hy_en: set = set()
+    d0 = _load()
+    for m in _HYPHEN_JOIN_RE.finditer(src):
+        j = (m.group(1) + m.group(2)).lower()
+        if d0["words"]["en"].get(j, 0) >= 20 and word_lang(j)[0] >= 0:
+            hy_en.update((m.group(1), m.group(2)))
     out = []
     for w in WORD_RE.findall(src):
+        if w in hy_en:
+            continue
         if w in seg_fo:
             out.append(w)
             continue

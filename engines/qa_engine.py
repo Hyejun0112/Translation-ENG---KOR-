@@ -29,13 +29,22 @@ from engines.pdf_engine import PAGE_CLASS_KO, Unit
 
 
 
-def _live_links(page) -> list:
+def _live_links(page, targets=None) -> list:
     """쪽의 링크 중 살아 있는 것만: 문서에 없는 쪽을 가리키는 내부 링크(나눠 받은 파일의 목차가 다음 파일 쪽을
-    가리키는 경우)는 저장할 때 PyMuPDF 가 버리므로 세지 않는다 (STG 0008-0010 끝쪽 목차: 35개 중 18개가 파일 밖)."""
+    가리키는 경우)는 저장할 때 PyMuPDF 가 버리므로 세지 않는다 (STG 0008-0010 끝쪽 목차: 35개 중 18개가 파일 밖).
+    targets: 일부 쪽만 처리했을 때(--pages) 결과 파일에 들어간 원본 쪽 번호(0부터). 그 밖을 가리키는 내부 링크
+    (GoTo·이름 붙은 대상)는 결과 파일에 대상 쪽이 없어 빠지므로 세지 않는다 (STG 0008-0010 858~899쪽 목차 링크가
+    904쪽 등 묶음 밖을 가리켜 150쪽씩 나눠 돈 점검에서 '주석/링크 개수 다름'으로 잘못 표시되던 문제)."""
     try:
         n = len(page.parent)
-        return [l for l in page.get_links()
-                if not (l.get("kind") == 1 and isinstance(l.get("page"), int) and not (0 <= l["page"] < n))]
+        out = []
+        for l in page.get_links():
+            tp = l.get("page")
+            if l.get("kind") in (1, 4) and isinstance(tp, int):
+                if not (0 <= tp < n) or (targets is not None and tp not in targets):
+                    continue
+            out.append(l)
+        return out
     except Exception:  # noqa: BLE001
         return []
 
@@ -119,6 +128,7 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
         try:
             o = fitz.open(src)
             pl = pages if pages is not None else list(range(len(o)))
+            sel = set(pl) if len(pl) < len(o) else None  # 일부 쪽만 처리한 결과 파일
             size_bad, img_bad, order_bad, annot_bad, draw_bad = [], [], [], [], []
             n_annot = 0
             for i, pno in enumerate(pl):
@@ -163,7 +173,7 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                 n_annot += len(ka)
                 if strip_annots:  # '마크업 전부 지우기': 마크업은 0개, 링크는 원본 그대로여야 정상
                     ka = [t for t in ka if t == "Widget"]
-                if ka != kb or len(_live_links(a)) != len(_live_links(b)):
+                if ka != kb or len(_live_links(a, sel)) != len(_live_links(b)):
                     annot_bad.append(pno + 1)
             checks.append(("페이지 순서", "OK" if not order_bad else "확인필요", "원본과 같은 순서로 저장"))
             checks.append(("페이지 크기/방향", "OK" if not size_bad else "확인필요",
