@@ -342,7 +342,7 @@ _EN_TECH = {
     # 도장 사양 '30-40 um primer' 의 primer(스페인어 '첫째')가 외국어로 보여 원문 유지 (STG 0008-0010 1365쪽)
     "primer", "primers",
     # Danfoss 'Interval timer' 의 timer(덴마크어·노르웨이어 '시간')가 외국어로 보여 원문 유지 (STG 0008-0010 1562쪽)
-    "timer", "timers",
+    "timer", "timers", "vibration", "vibrations", "sine", "formula", "formulas",
 }
 _LETTERS_RE = re.compile(rf"(?<![0-9{_W}])[{_W}]+(?![0-9{_W}])")  # 숫자에 붙은 글자('0xE8', 'H2O')는 빼고
 _URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+\.\w+|\b\S+\.(?:com|fi|se|de|it|fr|es|net|org)\b")
@@ -423,7 +423,7 @@ def sc_abbr_ok(text: str, m) -> bool:
     return not rest or not rest[:1].isupper() or m.start() > 0
 
 
-_HYPHEN_JOIN_RE = re.compile(r"\b([A-Za-z]{2,})-\s*([a-z]{2,})\b")
+_HYPHEN_JOIN_RE = re.compile(r"\b([A-Za-z]{2,})[-\u2010\u00ad]\s*([a-z]{2,})\b")
 
 
 @functools.lru_cache(maxsize=100000)
@@ -501,6 +501,9 @@ def _lang_score(text: str) -> tuple[int, int, int]:
 _EN_LABEL_RE = re.compile(r"\s*([A-Za-z][A-Za-z.]*(?: [A-Za-z.]+){0,2})\s*:\s+\S")
 
 
+_PAREN_QUOTE_RE = re.compile(r"\([^()]*\)|[\"“„][^\"“”„]*[\"”]")
+
+
 def _is_foreign(text: str) -> Optional[bool]:
     """True: 영어가 아닌 글 / False: 영어(또는 영어가 섞인 글, 판단 근거 부족) / None: 판단할 낱말이 없음"""
     if not _load():
@@ -511,6 +514,12 @@ def _is_foreign(text: str) -> Optional[bool]:
     segs = [x for x in _PAR_SPLIT_RE.split(text or "") if x.strip()]
     if len(segs) >= 2 and _par_en_pieces(segs):
         return False  # 'Kv arvot | Kv Värden | Kv Value': 영어 조각이 있는 나란히 쓰기 → 영어 조각만 번역 (섞인 문구)
+    core = _PAREN_QUOTE_RE.sub(" ", text or "")
+    if core != text and n_fo:
+        c_en, c_fo, c_ne, _, _ = line_lang(core)
+        if c_ne >= 2 and c_fo <= 0.3 * c_en:
+            return False  # 영어 글 + 괄호·따옴표 속 외국어 원어('German Institute for Standardisation (Deutsches Institut für
+            #               Normung)' - STG 0008-0010 2418쪽 약어표): 영어를 번역하고 원어는 그대로 두는 섞인 문구
     m_lab = _EN_LABEL_RE.match(text or "")
     if m_lab and line_lang(m_lab.group(1))[0] > 0 and line_lang(m_lab.group(1))[1] == 0:
         return False  # 영어 항목 이름 + 외국 회사명('Supplier: BOLL & KIRCH FILTERBAU'): 이름만 번역하는 섞인 문구
@@ -535,8 +544,11 @@ def language_switch(a: str, b: str) -> bool:
     병기 문서에서 핀란드어 줄과 영어 줄이 한 문단으로 묶이면 외국어까지 함께 번역된다 → 문단을 끊는다."""
     if not _load():
         return False
-    ma, mb = re.search(r"([A-Za-z]{2,})-\s*$", a or ""), re.match(r"\s*([a-z]{2,})", b or "")
-    if ma and mb and _en_known(ma.group(1) + mb.group(1)):
+    # (줄 끝 하이픈은 '-' 말고 U+2010 '‐'·U+00AD 도 있다: 'Factory set‐' / 'ting:', 'potentiome‐' / 'ter' - STG 2524·2554·2597)
+    ma, mb = re.search(r"([A-Za-z]{2,})[-\u2010\u00ad]\s*$", a or ""), re.match(r"\s*([a-z]{2,})", b or "")
+    if ma and mb and (_en_known(ma.group(1) + mb.group(1))
+                      # 사전에 없는 긴 영어 낱말('potentiome‐' / 'ter'): 윗줄이 영어이고 아랫줄은 그 낱말 끝 조각뿐
+                      or (len(WORD_RE.findall(b)) == 1 and line_lang(a)[0] > 0 and line_lang(a)[1] <= 0.3 * line_lang(a)[0])):
         return False  # 줄 끝 하이픈으로 나뉜 영어 낱말('… clean it if neces-' / 'sary.' 의 'sary' 가 폴란드어로 보여
         #               목록 항목 끝 조각이 따로 떨어졌다 - STG 0008-0010 1150쪽)
     ea, fa, _, _, _ = line_lang(a)

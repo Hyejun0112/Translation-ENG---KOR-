@@ -471,11 +471,16 @@ def large_brochure_page(page) -> bool:
                 t = " ".join(sp["text"] for sp in ln["spans"])
                 if len(re.findall(r"\b[a-z]{2,}\b", t)) >= 6:
                     n += 1
-                    if n >= 10:
-                        return True
+        if n < 10:
+            return False
+        # 도면 표제란 낱말(DWG NO·SCALE·DRAWN·CHECKED·APPROVED…)이 5가지 이상이면 설명 문단('GENERAL NOTES')이 많아도
+        # 도면이다 (STG 0008-0010 1828쪽 A1 P&ID 가 브로슈어로 보여 배관 라벨 하나하나가 번역되던 문제)
+        # (표제란 글이 그림·깨진 글꼴이라 낱말이 적은 P&ID 는 'P&ID' 글자와 3가지 이상으로)
+        t = page.get_text()
+        tb = sum(1 for rx in DRAWING_TB_RES if rx.search(t))
+        return not (tb >= 5 or (tb >= 3 and re.search(r"\bP\s?&\s?I\s?D\b|\bP&I\s+diagram", t)))
     except Exception:  # noqa: BLE001
         return False
-    return False
 
 
 # 도면 표제란 낱말 (A1·A2 GA 도면·P&ID 의 표제란에는 거의 다 있다)
