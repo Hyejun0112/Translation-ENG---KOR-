@@ -142,6 +142,19 @@ def _parallel_rows(a: dict, b: dict, size: float) -> bool:
         and re.search(r"[A-Za-z]{3,}", wa[0]) is not None and fa.endswith(")") and fb.endswith(")")
 
 
+def spec_value_row(t: str) -> bool:
+    """사양값 줄('max. 250 V AC/DC / 1 A / 30 W / 60 VA'): 'max.'·'min.' 이나 숫자로 시작, 숫자 3개 이상,
+    단위·약어 말고 낱말은 (대문자로 시작하는) 하나까지 (OCR 이 아래첨자 'AC/DC' 를 'Vacipo' 로 읽기도 한다)"""
+    t = t.strip()
+    if not re.match(r"(?i)(?:max|min|typ|approx|ca)\.?\s|\d", t) or re.search(r"[^\W\d_A-Za-zµΩ]", t):
+        return False  # (키릴 문자 등 다른 글자가 있으면 문장 - STG 2062쪽 러시아어 각주)
+    # 숫자가 든 낱말(빈칸·'/' 로 나뉜)이 3개 이상: 'IEC' / '60034-2-1.' 같은 규격 번호 하나는 해당 없음 (1495쪽)
+    if sum(1 for w in re.split(r"[\s/,;]+", t) if re.search(r"\d", w)) < 3:
+        return False
+    ws = [w for w in re.findall(r"[A-Za-z]{3,}", t) if w.lower() not in ("max", "min", "typ", "approx", "abs", "nom")]
+    return len(ws) <= 1 and not any(w.islower() for w in ws)
+
+
 def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     """b(아래 줄)가 a(윗줄)에서 이어지는 같은 문단/같은 칸의 글인가.
     아래 중 하나라도 해당하면 '새 항목'으로 본다 (잘못 합쳐지면 번역이 섞이고 자리가 틀어진다):
@@ -156,6 +169,11 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     if language_switch(a["_text"], b["_text"]):
         # 병기 문서: 핀란드어 줄 다음 영어 줄('Karan tiivisteet/…' / 'Gland packing/…')은 다른 문구
         # (한 문구로 묶이면 외국어 줄까지 번역된다)
+        return False
+    if (spec_value_row(a["_text"]) != spec_value_row(b["_text"]) and not WORD_CONNECTOR_END_RE.search(a["_text"])
+            and not re.search(r"[,(/-]\s*$", a["_text"])):
+        # 설명 줄('changeover contact')과 사양값 줄('max. 250 V AC/DC/1 A/30 W/60 VA')은 따로: 한 문구로 묶이면
+        # 사양값까지 번역 대상이 되어 OCR 오독('Vacipo', '380W')이 찍혔다 (STG 0008-0010 4915쪽 릴레이 접점 사양)
         return False
     part_ref = (bool(re.match(r"\s*\(\d{1,3}(?:\.\d{1,2})?\)\s+[a-z]", b["_text"])) and not TERMINAL_RE.search(a["_text"])
                 and not re.search(r"[:;]\s*$", a["_text"]) and bool(re.search(r"[a-z]{2,}\s*$", a["_text"]))
@@ -983,7 +1001,9 @@ MAT_HDR_RE = re.compile(r"^(?:materials?|mat(?:l|')?\.?)$", re.I)
 POS_HDR_RE = re.compile(r"^(?:pos(?:ition)?\.?|item|it|no\.?|nr\.?)$", re.I)
 
 
-PARTNO_VAL_RE = re.compile(r"^[A-Z0-9]{2,}(?:[-./][A-Z0-9]{1,}){1,}$|^\d{5,}$")
+# (빈칸으로 나뉜 품번 '3BSM 059474-BC'·'2219 300-3'·'XYK 210 605-LHA' 도 - ABB 부품 목록, STG 0008-0010 4440쪽)
+PARTNO_VAL_RE = re.compile(r"^[A-Z0-9]{2,}(?:[-./][A-Z0-9]{1,}){1,}$|^\d{5,}$|"
+                           r"^(?=[A-Z0-9 ]*\d)[A-Z0-9]{2,}(?: [A-Z0-9]{2,}){1,2}(?:[-./][A-Z0-9]{1,}){1,}$")
 
 
 def mark_free_parts_lists(units: list[Unit]):
@@ -1029,7 +1049,11 @@ def mark_free_parts_lists(units: list[Unit]):
                 o.scope_keep = o.scope_keep or "부품목록 표 → 원문 유지"
     for h in free:
         if not (QTY_HDR_RE.match(re.sub(r"[:\s]+$", "", h.text.strip()))):
-            continue
+            # 머리글 칸이 빈칸으로만 띄워져 한 덩어리로 읽힌 경우('Item Name' | 'Article no' | 'Qty Location' - 고정폭
+            # Courier 글꼴 ABB 부품 목록): 칸 안 낱말 중 하나가 수량 머리글이고 같은 줄에 품번 머리글이 따로 있으면 인정
+            ws_ = h.text.split()
+            if not (2 <= len(ws_) <= 4 and any(QTY_HDR_RE.match(w) for w in ws_)):
+                continue
         row = [o for o in free if abs((o.rect.y0 + o.rect.y1) / 2 - (h.rect.y0 + h.rect.y1) / 2) < 0.5 * max(h.size, 1.0)]
         heads = [re.sub(r"[:\s]+$", "", o.text.strip()) for o in row]
         if len(row) < 3 or not any(PARTNO_HDR_RE.match(t) or POS_HDR_RE.match(t) for t in heads):
@@ -1051,7 +1075,13 @@ def mark_free_parts_lists(units: list[Unit]):
             pos_row = any(re.fullmatch(r"\d{1,3}", o.text.strip()) and any(
                 o.rect.x0 < ph.rect.x1 + 8 and o.rect.x1 > ph.rect.x0 - 8 for ph in pos_h) for o in line)
             if not any(PARTNO_VAL_RE.match(o.text.strip()) for o in line) and not pos_row:
-                break
+                # 칸 안에서 줄바꿈된 행의 뒷줄('Between cooler element' / 'and connection/return' / 'header'): 바로 아래
+                # 두 줄 안에 품번 행이 다시 나오면 목록이 이어지는 것으로 본다 (끊기면 아래 행들만 번역돼 표가 반반 갈렸다)
+                yb = max(o.rect.y1 for o in line)
+                more = [o for o in free if yb - 1 <= o.rect.y0 <= yb + 2.6 * max(h.size, 1.0)
+                        and o.rect.x0 >= x0 and o.rect.x1 <= x1 and PARTNO_VAL_RE.match(o.text.strip())]
+                if not more or any(len(re.findall(r"\b[a-z]{2,}\b", o.text)) >= 7 for o in line):
+                    break
             for o in line:
                 if len(re.findall(r"\b[a-z]{2,}\b", o.text)) < 7:
                     o.scope_keep = o.scope_keep or "부품목록 표 → 원문 유지"
@@ -1183,6 +1213,15 @@ def mark_keep_tables(units: list[Unit]):
                 # 수량 + 부품 번호 열이 있는 예비품·부품 목록('PART N° | UNIT Q.TY | NOTE | PART DESCRIPTION'):
                 # 부품 이름 일부만 번역되면 '스프링 (AT045U용) + AT051U)' 처럼 섞인다 → 통째 원문 (BOM 원문 유지 원칙)
                 reason = "부품목록 표 → 원문 유지"
+        if not reason:
+            # 쪽 전체 틀이 한 표로 잡혀 머리글이 위쪽 몇 번째 행에 있고, 빈칸으로만 띄운 머리글이 한 칸에 붙은 경우
+            # ('Pcl 808314' 행들 아래 'Item Name' | 'Article no' | 'Qty Location' - ABB 부품 목록, STG 0008-0010 4440쪽)
+            for r_ in sorted({c.tkey[1] for c in cs})[:6]:
+                rc = [re.sub(r"[:\s]+$", "", c.text.strip()) for c in cs if c.tkey[1] == r_]
+                if (len(rc) >= 3 and any(PARTNO_HDR_RE.match(t) for t in rc)
+                        and any(len(t.split()) <= 3 and any(QTY_HDR_RE.match(w) for w in t.split()) for t in rc)):
+                    reason = "부품목록 표 → 원문 유지"
+                    break
         if not reason:
             continue
         need = 7 if reason.startswith("부품목록") else 4  # 부품 목록의 짧은 비고('only for protec. level "E" and "F"')도 원문

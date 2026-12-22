@@ -31,7 +31,8 @@ from engines.pdf_engine import PAGE_CLASS_KO, Unit
 
 def _live_links(page, targets=None) -> list:
     """쪽의 링크 중 살아 있는 것만: 문서에 없는 쪽을 가리키는 내부 링크(나눠 받은 파일의 목차가 다음 파일 쪽을
-    가리키는 경우)는 저장할 때 PyMuPDF 가 버리므로 세지 않는다 (STG 0008-0010 끝쪽 목차: 35개 중 18개가 파일 밖).
+    가리키는 경우)와 문서에 없는 이름 대상을 가리키는 링크는 저장할 때 PyMuPDF 가 버리므로 세지 않는다
+    (STG 0008-0010 끝쪽 목차: 35개 중 18개가 파일 밖).
     targets: 일부 쪽만 처리했을 때(--pages) 결과 파일에 들어간 원본 쪽 번호(0부터). 그 밖을 가리키는 내부 링크
     (GoTo·이름 붙은 대상)는 결과 파일에 대상 쪽이 없어 빠지므로 세지 않는다 (STG 0008-0010 858~899쪽 목차 링크가
     904쪽 등 묶음 밖을 가리켜 150쪽씩 나눠 돈 점검에서 '주석/링크 개수 다름'으로 잘못 표시되던 문제)."""
@@ -40,6 +41,10 @@ def _live_links(page, targets=None) -> list:
         out = []
         for l in page.get_links():
             tp = l.get("page")
+            if l.get("kind") == 4 and l.get("nameddest") and not isinstance(tp, int):
+                # 문서에 없는 이름 대상('G10.229440')을 가리키는 죽은 링크: 대상 쪽을 못 찾아 저장할 때 빠진다
+                # (STG 0008-0010 5071·5073·5144·6039·6041·6112·6404쪽 - 합친 원본 문서의 끊어진 링크)
+                continue
             if l.get("kind") in (1, 4) and isinstance(tp, int):
                 if not (0 <= tp < n) or (targets is not None and tp not in targets):
                     continue
