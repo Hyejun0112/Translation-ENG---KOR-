@@ -39,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover
     pytesseract = None  # type: ignore
 
-OCR_VERSION = "30"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
+OCR_VERSION = "31"  # OCR 로직이 바뀌면 올려서 캐시를 무효화
 
 DEFAULT_BULLET_RE = re.compile(
     r"^\s*(?:\*{1,3}\d{1,2}\)|[•●▪■◦○‣·*\-–—]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)]|\d+(?:\.\d+)+\.?)\s+"
@@ -573,6 +573,30 @@ def is_junk_marker(t: str, conf: float = 100.0, nxt: str = "") -> bool:
     return alnum == 0 or (alnum <= 1 and len(t) - alnum >= 2)
 
 
+def drop_tall_junk(words: list[Word]) -> list[Word]:
+    """본문 글자보다 훨씬 큰 엉터리 낱말 빼기: 번호 세로줄('1…9' 를 세로로 읽은 'OANDABRWDN' 신뢰도 0, 높이 88pt)과
+    경고 삼각형 아이콘('AN' 78, 'A' 65)이 옆 줄들을 한 줄로 삼켜 목차 'GENERAL NOTES' 가 사라지고 상자 경고문 두 줄이
+    아래 문단과 섞여 5.8pt 로 줄었다 (STG 0008-0010 2460쪽 Cella NI-221E 스캔 매뉴얼).
+    큰 제목은 신뢰도가 높고 낱말이 길어 남는다."""
+    hs = [w.h for w in words if w.conf >= 70 and len(re.findall(r"[A-Za-z]", w.text)) >= 2]
+    if len(hs) < 8:
+        return words
+    hm = median(hs)
+    out = []
+    for w in words:
+        if w.h > 2.5 * hm:
+            n_al = len(re.findall(r"[A-Za-z0-9]", w.text))
+            # (한 글자: 신뢰도가 높아도 아이콘 - 2463쪽 경고 삼각형 'A' 95, 높이 34pt 가 상자 경고문 첫 줄과 묶였다)
+            if w.conf < 50 or (w.conf < 85 and n_al <= 3) or n_al <= 1:
+                continue
+            # 세로 글자(도면 번호 '13-29-E20044AT' 를 세로로 쓴 것)를 가로 낱말 하나로 읽은 상자: 폭보다 훨씬 높다.
+            # 옆 문장 줄과 묶여 그 줄 상자가 40pt 로 커지고 번역문이 겹쳤다 (2465쪽). 세로 글자는 원래 원문 유지
+            if w.h > 1.5 * (w.x1 - w.x0):
+                continue
+        out.append(w)
+    return out
+
+
 def words_to_lines(words: list[Word], gap_factor: float) -> list[Line]:
     """단어를 줄로 묶는다. 왼쪽에서 오른쪽으로, 바로 왼쪽에 있는(세로로 겹치고 간격이 좁은) 단어 뒤에 이어 붙인다.
     페이지 전체 폭으로 행을 만들지 않는다 → 2단 편집에서 옆 단의 글자(기준선이 조금 다름) 때문에
@@ -639,6 +663,60 @@ def words_to_lines(words: list[Word], gap_factor: float) -> list[Line]:
     return out
 
 
+def merge_justified_rows(lines: list[Line]) -> list[Line]:
+    """양쪽 맞춤 줄(낱말 사이가 넓게 벌어진 줄)이 낱말마다 따로 끊긴 것을 한 줄로 되붙인다.
+    ('6.4 SPECIAL   NOTE   FOR   INSTALLATION   OF' 가 다섯 조각으로 끊겨 'NOTE', 'FOR' 가 영어로 남았다
+     - STG 0008-0010 2463쪽 Cella NI-221E 스캔 매뉴얼)
+    3조각 이상이고 간격이 고르며(최대/최소 ≤ 1.6, 글자 높이 3.2배 이내), 바로 위·아래 줄이 같은 x 에서 시작해
+    거의 같은 오른쪽 끝까지 가는 경우만 (2단 편집의 단 사이 간격은 한 번뿐이고 위아래 줄도 단을 넘지 않는다)."""
+    used: set = set()
+    out: list[Line] = []
+    order = sorted(range(len(lines)), key=lambda i: (lines[i].x0, lines[i].y0))
+    for i in order:
+        if i in used or not lines[i].words:
+            continue
+        chain = [i]
+        while True:
+            a = lines[chain[-1]]
+            ha = max(a.h, 1.0)
+            nxt = None
+            for j in order:
+                if j in used or j in chain or not lines[j].words:
+                    continue
+                b = lines[j]
+                gap = b.x0 - a.x1
+                ov = min(a.y1, b.y1) - max(a.y0, b.y0)
+                if 0 < gap <= 3.2 * ha and ov >= 0.6 * min(a.y1 - a.y0, b.y1 - b.y0) and abs(b.h - a.h) <= 0.3 * ha:
+                    if nxt is None or b.x0 < lines[nxt].x0:
+                        nxt = j
+            if nxt is None:
+                break
+            chain.append(nxt)
+        ok = False
+        if len(chain) >= 3:
+            ls = [lines[k] for k in chain]
+            gaps = [ls[k + 1].x0 - ls[k].x1 for k in range(len(ls) - 1)]
+            h = median([l.h for l in ls])
+            x0, x1 = ls[0].x0, ls[-1].x1
+            y0, y1 = min(l.y0 for l in ls), max(l.y1 for l in ls)
+            if min(gaps) >= 1.2 * h and max(gaps) <= 1.6 * min(gaps):
+                for m in lines:
+                    if m in ls or not m.words:
+                        continue
+                    near = (0 <= m.y0 - y1 <= 1.8 * h) or (0 <= y0 - m.y1 <= 1.8 * h)
+                    if (near and abs(m.x0 - x0) <= 0.8 * h and x1 - 4.0 * h <= m.x1 <= x1 + 1.0 * h
+                            and abs(m.h - h) <= 0.3 * h):
+                        ok = True
+                        break
+        if ok:
+            used.update(chain)
+            out.append(Line([w for k in chain for w in lines[k].words], lines[chain[0]].marker))
+        else:
+            used.add(i)
+            out.append(lines[i])
+    return out
+
+
 CONT_WORD_RE = re.compile(r"(?:of|and|or|for|to|in|on|at|by|with|from|when|where|which|that|the|as|into|"
                           r"than|while|during|under|over|between|via|per|without|within)\b")
 CONT_END_RE = re.compile(r"(?:\b(?:of|and|or|for|to|in|on|at|by|with|from|the|a|an)|[,&/-])$", re.I)
@@ -666,7 +744,29 @@ def _line_break_intended(last: Line, ln: Line, right: float) -> bool:
         return False  # 'Low cost / of ownership' 처럼 일부러 줄을 나눈 제목: 새 항목이 of/and… 로 시작하지 않는다
     if CONT_END_RE.search(t) and re.match(r"[\"'(\[]*[a-z]", n):
         return False
+    if t.endswith(",") and right - last.x0 <= 12.0 * max(last.h, 1.0):
+        return False  # 좁은 칸의 쉼표로 끝난 줄: 'unreduced,' / 'PN 40' 은 한 칸 글이다 (2906쪽 써모웰 표 왼쪽 칸)
     return not (soft and (filled or avail < 2.0 * fw))
+
+
+def _formula_line(t: str) -> bool:
+    """수식 줄('material 1.4541: f [Hz] ≈ 0.4585 x t[°C] + 2420.2'): 소수 2개 이상 + 연산 기호 2개 이상
+    (줄표 '-' 는 범위 '4.5 bar - 5.5 bar' 라 세지 않음), 긴 낱말은 2개 이하"""
+    nums = re.findall(r"\d+[.,]\d+", t)
+    ops = re.findall(r"(?<=\s)[=≈~+×x*](?=\s)", t)
+    return len(nums) >= 2 and len(ops) >= 2 and len(re.findall(r"[A-Za-z]{4,}", t)) <= 2
+
+
+def _hanging_title_line(last: Line, ln: Line) -> bool:
+    """'TABLE 15 - OVERVIEW OF … WITH' / '           SEALING SCREW': 제목 번호 뒤 글 시작 위치에 맞춘 둘째 줄.
+    따로 떨어져 'SCREW' 만 영어로 남고 번역문과 겹쳤다 (STG 0008-0010 2906쪽 써모웰 카탈로그 표 제목)"""
+    ws = sorted(last.words, key=lambda w: w.x0)[:6]
+    h = max(last.h, 1.0)
+    for k in range(1, len(ws)):
+        if ws[k - 1].text in ("-", "–", "—", ":") or ws[k - 1].text.endswith(":"):
+            # (둘째 줄이 줄표 자리에서 시작하기도 한다: 'TABLE 15 - …' 의 '-' 128pt / 'SEALING SCREW' 128pt)
+            return min(abs(ln.x0 - ws[k].x0), abs(ln.x0 - ws[k - 1].x0)) <= 0.8 * h
+    return False
 
 
 def _subheader_row(ln: Line, last: Line, lines: list[Line]) -> bool:
@@ -707,8 +807,13 @@ def lines_to_blocks(lines: list[Line], bullet_re, merge_all: bool = False,
                 aligned = (abs(ln.x0 - last.x0) <= 1.5 * last.h
                            or abs((ln.x0 + ln.x1) / 2 - (last.x0 + last.x1) / 2) <= 1.5 * last.h
                            or (xov > 0.5 * min(ln.x1 - ln.x0, last.x1 - last.x0)
-                               and abs(ln.x0 - last.x0) <= 3.5 * last.h))
-                if -0.3 * last.h <= gap <= 0.9 * last.h and 0.7 <= hr <= 1.45 and xov > 0 and aligned \
+                               and abs(ln.x0 - last.x0) <= 3.5 * last.h)
+                           or _hanging_title_line(last, ln))
+                # 표 칸 안: 스캔 상태가 나빠 줄 상자 높이가 들쭉날쭉하다('Cylindrical' 12pt / 'thermowell' 6pt - 2906쪽)
+                hr_lo, hr_hi = (0.45, 2.2) if right is not None else (0.7, 1.45)
+                if _formula_line(last.text) != _formula_line(ln.text):
+                    continue  # 수식 줄과 설명 문장은 따로 (2895쪽: 한 문단으로 묶여 4.5pt 로 줄었다)
+                if -0.3 * last.h <= gap <= 0.9 * last.h and hr_lo <= hr <= hr_hi and xov > 0 and aligned \
                         and not _subheader_row(ln, last, lines):
                     # 오른쪽 한계: 같은 시작점의 줄 중 가장 긴 줄. 더 작은 글자 줄(제목 아래 본문)은 제목의 폭 기준이 아님
                     lim = right if right is not None else max(
@@ -1148,6 +1253,9 @@ class OcrEngine:
             words += [w for w in extra
                       if w.conf >= max(min_conf, 60) and not NOISE_RE.match(w.text) and 5 <= w.h < Hh * 0.2]
             words += self._leftover_lines(gray, words)
+            # 다시 읽은 줄이 신뢰도 낮은 첫 인식 낱말과 겹쳐 두 번 들어가지 않게 ('Water steam and air air [m/s] [m/s]'
+            # 표 칸이 4.9pt 로 줄던 문제 - STG 0008-0010 2895쪽 써모웰 카탈로그 스캔)
+            words = drop_tall_junk(dedupe_words(words))
 
         # 이미 원본 텍스트가 있는 영역(그림 위 벡터 글자)은 제외
         if exclude_pt:
@@ -1181,6 +1289,12 @@ class OcrEngine:
             ws = self._ocr_crop(crop, psm=6)
             ws = [Word(a + 3 + w.x0, b + 3 + w.y0, a + 3 + w.x1, b + 3 + w.y1, w.text, w.conf)
                   for w in ws if w.conf >= min_conf and not NOISE_RE.match(w.text)]
+            # 칸 밖(가운데가 칸 밖)으로 이미 읽은 낱말과 겹치는 것은 빼기: 같은 글이 두 번 번역돼 겹쳤다
+            # ('THERMOWELL OF SHAPE 4' / 'THERNOWELL OF SHAPE 4' - STG 0008-0010 2902쪽 써모웰 그림 표)
+            ws = [w for w in ws if not any(
+                (min(w.x1, v.x1) - max(w.x0, v.x0)) * (min(w.y1, v.y1) - max(w.y0, v.y0))
+                >= 0.4 * max(1.0, min((w.x1 - w.x0) * w.h, (v.x1 - v.x0) * v.h))
+                and min(w.x1, v.x1) > max(w.x0, v.x0) for v in words)]
             if ws:
                 cell_words[i] = ws
 
@@ -1190,7 +1304,10 @@ class OcrEngine:
             lns = words_to_lines(ws, gap_factor=3.0)  # 셀 안에서는 넓은 간격도 같은 줄
             for b in lines_to_blocks(lns, self.bullet_re, merge_all=False, right=cells[i][2] - 3):
                 groups.append((b, cells[i]))
-        for b in absorb_row_fragments(lines_to_blocks(words_to_lines(free, gap_factor=gap), self.bullet_re)):
+        free_lines = words_to_lines(free, gap_factor=gap)
+        if mode == "page":
+            free_lines = merge_justified_rows(free_lines)
+        for b in absorb_row_fragments(lines_to_blocks(free_lines, self.bullet_re)):
             groups.append((b, None))
 
         # 낮은 신뢰도 줄 재인식

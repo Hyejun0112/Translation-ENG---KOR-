@@ -112,6 +112,36 @@ WORD_CONNECTOR_END_RE = re.compile(r"\b(?:and|or|of|the|a|an|to|with|for|in|on|b
 VALUE_LINE_RE = re.compile(r"^\s*[-+–−±≤≥<>~]?\s*\d[\d.,]*\s*(?:[^\s\d][^\d]{0,12})?(?:\s*(?:up\s+to|to|bis|-|–|~)\s*[-+–−]?\d[\d.,]*\s*\S{0,6})?\s*$", re.I)
 
 
+_ROW_CODE_RE = re.compile(r"(?=[A-Z0-9./_-]*\d)(?=[A-Z0-9./_-]*[A-Z])[A-Z0-9][A-Z0-9./_-]{3,}")
+
+
+def _parallel_rows(a: dict, b: dict, size: float) -> bool:
+    """옆 열이 있는 표의 행이 줄마다 같은 모양으로 되풀이: 한 문단으로 묶지 않는다.
+    ('A5S0DD3' / 'A5S0DD4', '(1x speed / 1x direction,' / '(2x speed, phase shifted, …)',
+     'signal range 0 Hz…25 kHz)' / 'signal range 0 Hz…12 kHz)' 가 묶여 번역문이 칸을 넘어 겹쳤다
+     - STG 0008-0010 2415쪽 Baumer 속도 센서 주문 코드)"""
+    if not (a.get("_rowmate") or b.get("_rowmate")):
+        return False
+    fa, fb = a["_text"].strip(), b["_text"].strip()
+    if not fa or not fb or WORD_CONNECTOR_END_RE.search(fa):
+        return False
+    wa, wb = fa.split(), fb.split()
+    if (len(wb) >= 3 and fa.endswith(")") and fb.endswith(")") and re.search(r"[A-Za-z]{3,}", wb[0])
+            and " ".join(wb[:2]).lower() in fa.lower() and abs(a["bbox"][2] - b["bbox"][2]) <= 0.6 * size):
+        return True  # 오른쪽 끝이 같고 같은 말('signal range …)')이 되풀이: 긴 행 아래 다음 행의 오른쪽 칸
+    if abs(a["bbox"][0] - b["bbox"][0]) > 0.6 * size:
+        return False
+    if fa[0] == "(" and fb[0] == "(":
+        return True
+    if (LEGEND_ENTRY_RE.match(fa) and not LEGEND_ENTRY_RE.match(fb) and not re.search(r"[,;]\s*$", fa)
+            and not re.match(r"[a-z]", fa.split("=", 1)[1].strip()[:1] or "x")):
+        return True  # 코드 범례 행('e = 5818 : 5/8“-18' | '(inch)') 다음의 설명 줄('other threads … on request')은 다른 행 (2426쪽)
+    if _ROW_CODE_RE.fullmatch(wa[0]) and _ROW_CODE_RE.fullmatch(wb[0]):
+        return True
+    return len(wa) >= 3 and len(wb) >= 3 and [w.lower() for w in wa[:2]] == [w.lower() for w in wb[:2]] \
+        and re.search(r"[A-Za-z]{3,}", wa[0]) is not None and fa.endswith(")") and fb.endswith(")")
+
+
 def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     """b(아래 줄)가 a(윗줄)에서 이어지는 같은 문단/같은 칸의 글인가.
     아래 중 하나라도 해당하면 '새 항목'으로 본다 (잘못 합쳐지면 번역이 섞이고 자리가 틀어진다):
@@ -216,6 +246,8 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
             return False
         return True
     if abs(a["_size"] - b["_size"]) > 0.6:
+        return False
+    if _parallel_rows(a, b, size):
         return False
     sa, sb = _line_style(a), _line_style(b)
     if sa and sb and sa[0] != sb[0] and sa[1] != sb[1]:
