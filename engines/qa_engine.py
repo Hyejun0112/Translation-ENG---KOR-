@@ -167,7 +167,13 @@ def verify_output(dst: Path, expect_pages: int, translated_pages: set[int],
                             return c
                         # 원본의 선·도형이 결과에 그대로 있는지 하나씩 비교 (새로 그린 배경 패치·밑줄은 '추가'라 상관없음).
                         # 빠진 것이 프로그램이 일부러 지운 수(원래 밑줄·네모 번호 테두리·마크업)보다 많으면 확인필요
-                        lost = sum((sig(a) - sig(b)).values())
+                        sa_, sb_ = sig(a), sig(b)
+                        gone_, extra_ = sa_ - sb_, sb_ - sa_
+                        lost = sum(gone_.values())
+                        # 채움+선 도형 하나('fs')를 채움('f')·선('s') 둘로 나눠 저장한 것은 빠진 것이 아니다
+                        # (모양·색·굵기는 그대로 - STG 0008-0010 9781쪽 언어 표시 타원 'D'·'EN'·'F')
+                        for k_ in [k for k in gone_ if k[4] == "fs"]:
+                            lost -= min(gone_[k_], extra_[k_[:4] + ("f",)], extra_[k_[:4] + ("s",)])
                         if lost > (draw_removed or {}).get(pno, 0) and not visually_same(a, b):
                             draw_bad.append(pno + 1)
                     except Exception:  # noqa: BLE001

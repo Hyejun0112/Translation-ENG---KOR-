@@ -595,6 +595,31 @@ def _en_loan(w: str) -> bool:
     return en >= 20 and en >= fo - 5
 
 
+def interleaved_languages(text: str) -> bool:
+    """나란한 언어별 단이 줄마다 번갈아 섞여 읽힌 글인가 ('Nur fur statische Einsatzbedin- | Suitable for static operating |
+    gungen geeignet. …' - STG 0008-0010 9793쪽 Rittal 3개 언어 설명서). 영어 → 외국어 → 다시 영어로
+    되돌아오면 섞인 것이다. 언어별로 한 번씩 이어 쓴 병기('Montage … Assembly … Notice …')와 빗금으로 나눈 병기
+    ('Schutzart/Protection category/Indice')는 해당 없음 (영어 조각만 번역한다)."""
+    if not _load():
+        return False
+    ws = [w for w in WORD_RE.findall(text or "") if len(w) >= 2]
+    if len(ws) < 10 or (text or "").count("/") >= 2:
+        return False
+    runs: list = []  # [언어(True=영어), 점수 합, 낱말 수]
+    for w in ws:
+        sc = word_lang(w)[0]
+        if abs(sc) < 1.0:
+            continue  # 여러 언어에 다 있는 낱말
+        if runs and runs[-1][0] == (sc > 0):
+            runs[-1][1] += abs(sc)
+            runs[-1][2] += 1
+        else:
+            runs.append([sc > 0, abs(sc), 1])
+    strong = [r[0] for r in runs if r[1] >= 3.0 and r[2] >= 2]
+    seq = [x for i, x in enumerate(strong) if i == 0 or strong[i - 1] != x]
+    return seq.count(True) >= 2  # (독일어 → 영어 → 프랑스어로 한 번씩 이어 쓴 병기는 영어가 한 번뿐)
+
+
 def foreign_words(src: str) -> list[str]:
     """원문 속 외국어 낱말(번역문에 원문 그대로 남아야 하는 낱말): 사전·글자 묶음으로 외국어인 낱말,
     그리고 ' / ' · 문장 단위로 나눈 조각이 통째로 외국어면 그 조각의 3글자 이상 낱말."""

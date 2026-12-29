@@ -210,6 +210,14 @@ def continues(a: dict, b: dict, hedges=None, imperative: bool = True) -> bool:
     if (re.search(r"\b[A-Z]{1,4}-[\w.]*(?:-[\w.]+){2,}\s*$", a["_text"]) and re.match(r"[A-Z]", b["_text"].strip())
             and not WORD_CONNECTOR_END_RE.search(a["_text"])):
         return False  # 문서 번호로 끝난 줄 다음의 대문자 줄은 다음 문서 ('… Metal bellows VP-…-0005' / 'Operation & …')
+    # 같은 낱말로 시작하는 짧은 줄이 이어지거나('ammeters ≤ 60 A' / 'ammeters 100 A'), 윗줄 끝 낱말로 아랫줄이 시작하면
+    # ('voltmeters and ammeters' / 'ammeters ≤ 60 A') 나란한 목록 항목이다 - 한 문구로 묶여 'voltmeters and ammeters ammeters
+    # ammeters 100 A' 가 되고 5pt 로 줄었다 (STG 0008-0010 9659쪽 WEIGEL 계기 단자, 글자깨짐→OCR 쪽)
+    wa_, wb_ = re.findall(r"[A-Za-z]{2,}", a["_text"]), re.findall(r"[A-Za-z]{2,}", b["_text"])
+    if (wa_ and wb_ and len(wb_[0]) >= 4 and len(wa_) <= 4 and len(wb_) <= 4 and not TERMINAL_RE.search(a["_text"])
+            and not WORD_CONNECTOR_END_RE.search(a["_text"]) and (
+            wb_[0].lower() == wa_[0].lower() or (wb_[0].lower() == wa_[-1].lower() and re.search(r"[A-Za-z]\s*$", a["_text"])))):
+        return False
     lab = re.compile(r"[A-Z][a-z]+(?: [a-z]+)?:\s+\S")
     if lab.match(b["_text"].strip()) and lab.match(a["_text"].strip()):
         return False  # 'Green: spark detector is …' / 'Yellow: spark detector has …' 처럼 항목 이름이 줄마다
