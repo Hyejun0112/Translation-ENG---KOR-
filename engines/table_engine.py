@@ -460,6 +460,14 @@ def _same_col(lb, sb) -> bool:
             or abs((lb[0] + lb[2]) / 2 - (sb[0] + sb[2]) / 2) < 1.5)
 
 
+def _beside(a: dict, b: dict) -> bool:
+    """b 가 a 의 아랫줄이 아니라 옆(가로로 안 겹침)에 반 줄쯤 어긋나 놓인 조각인가 (색 띠 머리글의 2줄 'Thickness / (mm)'
+    옆 '120ZK': 이어지는 문장으로 붙이면 '120ZK (mm)' 이 되어 'Thickness' 와 겹쳤다 - STG 0008-0010 10019쪽)"""
+    sz = max(a["_size"], b["_size"], 1.0)
+    return (not same_row(a, b) and (b["bbox"][0] >= a["bbox"][2] or b["bbox"][2] <= a["bbox"][0])
+            and min(a["bbox"][3], b["bbox"][3]) - max(a["bbox"][1], b["bbox"][1]) > 0.25 * sz)
+
+
 def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]:
     """괘선 없는 표(세로선 없이 열이 나뉜 칸 포함): '행' 단위로 판단한다.
     - 맨 왼쪽 열(표의 첫 열)이 새 항목이면 → 행 전체가 새 행 (기호 | 설명 목록이 한 문단으로 합쳐지지 않게)
@@ -491,7 +499,8 @@ def column_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict
                         continue
                     g[-1]["_grp_text"] = " ".join(x["_text"] for x in g)
                     g[-1]["_item"] = bool(g[0].get("_marker"))
-                    ok = _same_col(g[-1]["bbox"], s["bbox"]) if pass_ == 0 else (len(row) == 1 and x_ok(g, s))
+                    ok = _same_col(g[-1]["bbox"], s["bbox"]) if pass_ == 0 else (len(row) == 1 and x_ok(g, s)
+                                                                               and not _beside(g[-1], s))
                     if ok and continues(g[-1], s, hedges):
                         hit = g
                         break
@@ -674,7 +683,18 @@ def cell_merge(segs: list[dict], hedges: list | None = None) -> list[list[dict]]
             last = groups[-1][-1]
             last["_grp_text"] = " ".join(x["_text"] for x in groups[-1])
             last["_item"] = bool(groups[-1][0].get("_marker"))
-            if same_row(last, s) or continues(last, s, None):
+            # 아래 줄이 아니라 옆 열에 반 줄 어긋나 놓인 조각(색 띠 머리글의 2줄 'Thickness / (mm)' 옆 '120ZK')은
+            # 문장 이어짐으로 붙이지 않는다 (STG 0008-0010 10019쪽: '120ZK (mm)' 로 묶여 'Thickness' 와 겹쳤다)
+            far = same_row(last, s) and s["bbox"][0] - last["bbox"][2] > 4.0 * max(last["_size"], s["_size"], 1.0)
+            if far:
+                # 같은 줄이지만 멀리 떨어진 조각('Type' ……… 'to'): 바로 위에 같은 가로 자리의 조각('Flanged')이 있으면
+                # 그 아랫줄이다 (나눠 쓴 머리글 칸 'Flanged / to' 옆의 'Type' - STG 0008-0010 2368쪽 증기 트랩 치수표)
+                up = [g for g in groups[:-1] if not _beside(g[-1], s) and g[-1]["bbox"][0] < s["bbox"][2]
+                      and s["bbox"][0] < g[-1]["bbox"][2] and g[-1]["_oy"] < s["_oy"]]
+                if up:
+                    up[-1].append(s)
+                    continue
+            if same_row(last, s) or (not _beside(last, s) and continues(last, s, None)):
                 groups[-1].append(s)
                 continue
         groups.append([s])
@@ -1030,6 +1050,21 @@ def mark_free_parts_lists(units: list[Unit]):
             if hdr_ and not re.search(r"(?i)part|order|article|\bart\.?|item|code|ident|p/n|\bno\.?\b|number|\bnr\.?|n[°º]|bestell|sach",
                                       hdr_[0].text):
                 continue
+        # 1씩 늘어나는 번호(통신 주소 '40853, 40854, …')는 품번이 아니다 (STG 0008-0010 9930쪽 신호 목록 MODBUS ADDRESS 열)
+        vals_ = sorted(int(re.match(r"\d+", n_.text.strip()).group(0)) for n_ in col)
+        if sum(1 for a_, b_ in zip(vals_, vals_[1:]) if 0 < b_ - a_ <= 2) >= 0.6 * max(len(vals_) - 1, 1):
+            continue
+        if not any(n_.tkey for n_ in col):
+            # 표로 못 잡은 번호 열: 바로 위 머리글이 품번·주문 번호가 아니면('MODBUS ADDRESS') 부품 목록이 아니다
+            top_ = min(col, key=lambda o: o.rect.y0)
+            cx0_, cx1_ = min(o.rect.x0 for o in col), max(o.rect.x1 for o in col)
+            hs_ = [u for u in alltext if u.rect.y1 <= top_.rect.y0 + 1 and u.rect.y1 >= top_.rect.y0 - 6 * max(top_.size or 8.0, 1.0)
+                   and u.rect.x1 > cx0_ - 2 and u.rect.x0 < cx1_ + 2 and re.search(r"[A-Za-z]{3,}", u.text)]
+            if hs_:
+                h_ = max(hs_, key=lambda o: o.rect.y1)
+                if not re.search(r"(?i)part|order|article|\bart\.?|item|code|ident|p/n|\bno\.?\b|number|\bnr\.?|n[°º]|bestell|sach",
+                                 h_.text):
+                    continue
         ys = sorted((n_.rect.y0 + n_.rect.y1) / 2 for n_ in col)
         gaps = sorted(b_ - a_ for a_, b_ in zip(ys, ys[1:]))
         sz_ = max(col[0].size or 10.0, 1.0)
