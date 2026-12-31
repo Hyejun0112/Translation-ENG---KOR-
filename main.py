@@ -140,7 +140,7 @@ from engines.pdf_engine import (  # noqa: E402
 from engines.lang_engine import foreign_dropped, line_lang  # noqa: E402
 from engines.qa_engine import bilingual_rows, form_consistency, form_signatures, load_overrides, verify_output, write_glossary_xlsx, write_log_xlsx  # noqa: E402
 from engines.translation_engine import (  # noqa: E402
-    MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, build_doc_terms, file_sha, make_client, tm_get,
+    MODEL_PRICES, AnthropicBackend, Cache, FatalAPIError, MockBackend, SavedOnlyBackend, build_doc_terms, file_sha, make_client, tm_get,
     untranslated_sentence, has_stray_hanja, korean_mixed_words,
     tm_put, translate_texts,
 )
@@ -314,9 +314,10 @@ def check_env() -> int:
 # ============================================================================
 # 4. 한 파일 처리
 # ============================================================================
-def output_paths(src: Path) -> tuple[Path, Path]:
-    dst = config.OUTPUT_DIR / f"{src.stem}{config.OUTPUT_SUFFIX}.pdf"
-    log = config.OUTPUT_DIR / f"{src.stem}{config.LOG_SUFFIX}.xlsx"
+def output_paths(src: Path, partial: bool = False) -> tuple[Path, Path]:
+    tag = config.PARTIAL_TAG if partial else ""  # 중간본은 완성본과 다른 이름으로 (완성본을 덮어쓰지 않게)
+    dst = config.OUTPUT_DIR / f"{src.stem}{tag}{config.OUTPUT_SUFFIX}.pdf"
+    log = config.OUTPUT_DIR / f"{src.stem}{tag}{config.LOG_SUFFIX}.xlsx"
     return dst, log
 
 
@@ -399,9 +400,12 @@ def needs_processing(src: Path, force: bool, cfg: Optional[Config] = None) -> bo
 def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Protector,
                 cache: Cache, ocr) -> dict:
     t0 = time.time()
-    dst, log_path = output_paths(src)
+    dst, log_path = output_paths(src, cfg.saved_only)
     # 번역 로그의 '수정 번역(입력)' 열 → 이번 실행에 반영
-    overrides = load_overrides(str(log_path)) if log_path.exists() else {}
+    fix_log = output_paths(src)[1]
+    overrides = load_overrides(str(fix_log)) if fix_log.exists() else {}
+    if cfg.saved_only and log_path.exists():
+        overrides.update(load_overrides(str(log_path)))
     if overrides:
         print(f"  수정 번역 {len(overrides)}건 반영 (번역 로그 엑셀)")
 
@@ -463,6 +467,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     # 번역 메모리 먼저 (같은 문구는 다시 API 호출하지 않음)
     use_tm = backend.name != "mock"
     from_tm = 0
+    older: dict[int, str] = {}  # 용어가 바뀌어 다시 번역할 문구의 예전 번역 (중간본에서만 쓴다)
     if use_tm:
         for u in all_units:
             if u.status == "PENDING":
@@ -475,6 +480,7 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
                     #             한자가 섞인 예전 번역('상부 및 通電 시' - 0028 9쪽) → 다시 번역
                 if hit is not None and any(ko not in hit for en, ko, note in tgloss.find(u.text)
                                            if note in ("문서 용어(자동)", "장비 용어", "문서 구성") and ko != "KEEP"):
+                    older[id(u)] = hit
                     hit = None  # 예전 번역이 문서 용어·장비 용어와 다르게 옮겨졌다 → 다시 번역해 용어를 맞춘다
                     #             ('문서 구성': 목차의 'Appendix A – …' 가 'Appendix A' 로 남고 표지는 '부록 A' - 0009)
                 # (예전엔 아래 두 줄이 위 if 안에 들어가 있어, 다시 번역해야 할 문구가 '번역 없음'인 채
@@ -493,13 +499,22 @@ def process_pdf(src: Path, cfg: Config, backend, gloss: Glossary, protector: Pro
     for u in all_units:
         if u.status == "PENDING":
             ko = res.get(u.ptxt)
-            if not ko:
+            if not ko and cfg.saved_only:
+                if id(u) in older:
+                    u.ko, u.status = older[id(u)], "FROM_TM"
+                    u.notes.append("예전 번역 사용(문서 용어가 바뀌어 다음 번역 때 다시 번역)")
+                else:
+                    u.status = "FAILED"
+                    u.notes.append("아직 번역 안 됨(저장된 번역만으로 만든 중간본) → 원문 영어 유지")
+                    continue
+            elif not ko:
                 u.status = "FAILED"
                 u.notes.append("번역 실패/보호 토큰 불일치 → 원문 영어 유지")
                 continue
-            u.ko = fix_particles(restore_tokens(ko, u.tokens))  # 'PUB002-041을(를)' → 'PUB002-041을'
-            if use_tm:
-                tm_put(cache, u.text, u.ko)
+            if ko:
+                u.ko = fix_particles(restore_tokens(ko, u.tokens))  # 'PUB002-041을(를)' → 'PUB002-041을'
+                if use_tm:
+                    tm_put(cache, u.text, u.ko)
         elif u.status == "OVERRIDE":
             tm_put(cache, u.text, u.ko)
         if u.status in ("PENDING", "FROM_TM", "OVERRIDE") and u.ko is not None:
@@ -859,6 +874,7 @@ class Runner:
         if args.text_scale:
             self.cfg.text_scale = min(100, max(60, args.text_scale)) / 100.0
         self.cfg.force = args.force
+        self.cfg.saved_only = bool(getattr(args, "saved_only", False))
         self.cfg.strip_annots = bool(getattr(args, "strip_annots", False))
         self.gloss = Glossary.load(str(config.glossary_path()) if config.glossary_path() else None)
         self.protector = Protector(load_keep_patterns(str(config.KEEP_PATTERNS_FILE)
@@ -872,14 +888,18 @@ class Runner:
     def prepare(self):
         if self.cfg.backend == "mock":
             self.backend = MockBackend()
+        elif self.cfg.saved_only:
+            self.backend = SavedOnlyBackend()  # API 키·크레딧 필요 없음
         else:
             os.environ["ANTHROPIC_API_KEY"] = ensure_api_key()
             self.backend = AnthropicBackend(self.cfg.model, effort=config.TRANSLATION_EFFORT,
                                             max_tokens=config.MAX_OUTPUT_TOKENS)
         self.ocr = ensure_tesseract(self.cfg, build_ocr_engine(self.cfg))
+        if self.cfg.saved_only:
+            print("  ※ 저장된 번역만으로 중간본을 만듭니다 (API 사용 없음, 비용 0원). 아직 번역 안 된 문구는 영어로 남습니다.")
         ocr_desc = ("꺼짐" if self.ocr is None else
                     (f"사용 ({self.ocr.dpi}dpi)" if self.ocr.available else "사용 불가"))
-        print(f"  번역: {'레이아웃 테스트(mock)' if self.cfg.backend == 'mock' else 'Claude API ' + self.cfg.model}"
+        print(f"  번역: {'레이아웃 테스트(mock)' if self.cfg.backend == 'mock' else '저장된 번역만' if self.cfg.saved_only else 'Claude API ' + self.cfg.model}"
               f" | 용어집 {len(self.gloss.trans)}개(영어유지 {len(self.gloss.keep)}) | OCR {ocr_desc}"
               f" | 범위 {'데이터시트·도면은 문장만' if self.cfg.scope == 'om' else '전부 번역(병기·BOM·Tag·운전화면 원문)'}")
         print("-" * 72)
@@ -888,7 +908,7 @@ class Runner:
         todo = []
         for f in files:
             # 페이지를 지정한 실행은 항상 새로 만든다 (확인용)
-            if not needs_processing(f, self.cfg.force or bool(self.args.pages), self.cfg):
+            if not needs_processing(f, self.cfg.force or self.cfg.saved_only or bool(self.args.pages), self.cfg):
                 continue
             if self.failed.get(str(f)) == f.stat().st_mtime:
                 continue
@@ -907,11 +927,11 @@ class Runner:
                 doc.close()
                 self.cfg.pages = parse_pages(self.args.pages, n) if self.args.pages else None
                 process_pdf(src, self.cfg, self.backend, self.gloss, self.protector, self.cache, self.ocr)
-                if not self.cfg.pages:  # 일부 페이지만 만든 결과는 '완료'로 기록하지 않음
+                if not self.cfg.pages and not self.cfg.saved_only:  # 일부 페이지만 만든 결과는 '완료'로 기록하지 않음
                     save_stamp(src, self.cfg)
                 n_ok += 1
                 self.failed.pop(str(src), None)
-                if config.MOVE_DONE_INPUTS:
+                if config.MOVE_DONE_INPUTS and not self.cfg.saved_only:
                     done = config.INPUT_DIR / config.PROCESSED_DIRNAME
                     done.mkdir(exist_ok=True)
                     shutil.move(str(src), str(done / src.name))
@@ -1091,6 +1111,8 @@ def main(argv=None) -> int:
     ap.add_argument("--once", action="store_true", help="일괄 처리 후 종료 (폴더 감시 안 함)")
     ap.add_argument("--watch", action="store_true", help="일괄 처리 후 input\\pdf 폴더 감시 (기본 동작)")
     ap.add_argument("--force", action="store_true", help="이미 번역된 파일도 다시 생성")
+    ap.add_argument("--saved-only", action="store_true",
+                    help="API 를 쓰지 않고 이미 저장된 번역만으로 중간본 PDF 만들기 (크레딧 부족으로 멈췄을 때)")
     ap.add_argument("--pages", help="일부 페이지만 처리 (예: 1-5,12)")
     ap.add_argument("--mock", action="store_true", help="API 없이 레이아웃 테스트")
     ap.add_argument("--model", help="Claude 모델 (기본: config.DEFAULT_MODEL)")
@@ -1143,7 +1165,7 @@ def main(argv=None) -> int:
 
     if runner.fatal:
         return 1
-    if args.once or args.pages:
+    if args.once or args.pages or args.saved_only:
         return 0
 
     print("\n" + "=" * 72)

@@ -109,6 +109,15 @@ class MockBackend:
         return {i: "[번역] " + t for i, t in items}
 
 
+class SavedOnlyBackend:
+    """API 를 부르지 않는 번역기: 저장된 번역(번역 캐시·번역 메모리)이 있는 문구만 쓰고 나머지는 원문으로 둔다."""
+    name = "saved"
+    in_tokens = out_tokens = cache_read = cache_write = calls = refusals = 0
+
+    def translate(self, items, glossary_entries, tone, context="", note=""):
+        return {}
+
+
 class FatalAPIError(RuntimeError):
     """계속해 봐야 모든 호출이 실패하는 오류 (키/권한/잔액/모델/네트워크) → 번역 작업 전체를 멈춘다"""
 
@@ -525,8 +534,8 @@ def translate_texts(texts: list[str], backend, gloss: Glossary, cache: Cache, cf
             results[t] = hit
         else:
             missing.append(t)
-    if not missing:
-        return results
+    if not missing or getattr(backend, "name", "") == "saved":
+        return results  # (저장된 번역만 쓰는 중간본: 없는 문구는 묻지 않고 원문으로 둔다)
     chunks = make_chunks(missing, cfg)
     done = [0]
 
@@ -693,6 +702,8 @@ def build_doc_terms(texts: list[str], backend, gloss: Glossary, cache: "Cache", 
             done[en] = hit
         else:
             ask.append(en)
+    if getattr(backend, "name", "") == "saved":
+        ask = []
     for i in range(0, len(ask), 60):
         part = ask[i:i + 60]
         items = [(str(k), en) for k, en in enumerate(part)]

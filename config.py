@@ -45,6 +45,7 @@ CACHE_FILE = CACHE_DIR / "translation_cache.sqlite"
 ENV_FILE = BASE_DIR / ".env"
 
 OUTPUT_SUFFIX = "_KR_O&M"                       # 원본파일명_KR_O&M.pdf
+PARTIAL_TAG = "_부분번역"                        # 저장된 번역만으로 만든 중간본: 원본파일명_부분번역_KR_O&M.pdf
 LOG_SUFFIX = "_Translation_Log"                 # 원본파일명_Translation_Log.xlsx
 GLOSSARY_XLSX_NAME = "Plant_O&M_Glossary.xlsx"  # 결과 폴더의 누적 용어집
 PROCESSED_DIRNAME = "_done"                     # (선택) 처리 끝난 원본을 옮길 하위 폴더 이름
@@ -148,6 +149,7 @@ class Config:
     font_bold: str = ""
     pages: Optional[list[int]] = None
     force: bool = False
+    saved_only: bool = False     # True: API 를 쓰지 않고 이미 저장된 번역만으로 중간본 PDF 를 만든다 (크레딧 부족 등)
     strip_annots: bool = False   # True: PDF 마크업(주석)을 결과에서 전부 지운다 (복원 생략)
 
 

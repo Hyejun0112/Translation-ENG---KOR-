@@ -217,6 +217,8 @@ class App(tk.Tk):
         self.btn_est.pack(side="left")
         self.btn_dbg = ttk.Button(f3, text="레이아웃 점검", command=self.debug_layout)
         self.btn_dbg.pack(side="left", padx=8)
+        self.btn_part = ttk.Button(f3, text="번역된 데까지 저장", command=self.save_partial)
+        self.btn_part.pack(side="left")
         ttk.Button(f3, text="결과 폴더", command=lambda: open_path(config.OUTPUT_DIR)).pack(side="right")
         ttk.Button(f3, text="번역 로그 열기", command=self.open_log).pack(side="right", padx=6)
         ttk.Button(f3, text="한국어 PDF 열기", command=self.open_pdf).pack(side="right")
@@ -421,6 +423,15 @@ class App(tk.Tk):
             return
         self._run(self._base_args() + ["--estimate"] + self.files, "estimate")
 
+    def save_partial(self):
+        """크레딧 부족 등으로 멈췄을 때: 이미 저장된 번역만으로 중간본 PDF 를 만든다 (API 사용 없음, 비용 0원)"""
+        if self.running:
+            return
+        if not self.files:
+            messagebox.showwarning("PDF 없음", "[PDF 추가]로 PDF를 선택하세요.")
+            return
+        self._run(self._base_args() + ["--saved-only"] + self.files, "translate", total_files=len(self.files))
+
     def debug_layout(self):
         """번역 없이(무료) 문구 인식 상자를 그린 점검 PDF 생성 → 글자 겹침 원인 확인용"""
         if self.running:
@@ -441,7 +452,7 @@ class App(tk.Tk):
             pb["value"] = 0
         self.v_all.set("")
         self.v_cur.set("")
-        for b in (self.btn_run, self.btn_est, self.btn_dbg):
+        for b in (self.btn_run, self.btn_est, self.btn_dbg, self.btn_part):
             b.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self._log_clear()
@@ -553,7 +564,7 @@ class App(tk.Tk):
 
     def _on_done(self, rc: int):
         self.running = False
-        for b in (self.btn_run, self.btn_est, self.btn_dbg):
+        for b in (self.btn_run, self.btn_est, self.btn_dbg, self.btn_part):
             b.configure(state="normal")
         self.btn_stop.configure(state="disabled")
         el = int(time.time() - self.t0)
